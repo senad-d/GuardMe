@@ -17,7 +17,6 @@ const FD_DUPLICATION = /^\d?>&$/u;
 const FD_NUMBER = /^\d$/u;
 const REDIRECTION_START = /^(?:\d*|&)[<>]/u;
 const UNRESOLVED_PATH = /[$`~*?[\]{}]/u;
-const SUBSTITUTION_ASSIGNMENT = /^[A-Za-z_]\w*=\$$/u;
 
 export function isHarmlessShellSegment(segment: ExecutableCommandSegment, resolveProjectPath: ProjectPathResolver): boolean {
   if (segment.hardDenied || segment.dangerous || segment.requiresUserDecision || segment.credentialAccess) {
@@ -27,7 +26,7 @@ export function isHarmlessShellSegment(segment: ExecutableCommandSegment, resolv
   if (hasFileRedirection(tokens)) {
     return false;
   }
-  const commandTokens = withoutSubstitutionAssignment(withoutFdDuplications(tokens));
+  const commandTokens = withoutFdDuplications(tokens);
   const [name = "", ...args] = commandTokens;
   if (name === "set") {
     // Bare `set` prints every shell variable, environment included.
@@ -53,12 +52,6 @@ function hasFileRedirection(tokens: readonly string[]): boolean {
 
 function withoutFdDuplications(tokens: readonly string[]): readonly string[] {
   return tokens.filter((token, index) => !FD_DUPLICATION.test(token) && !(FD_NUMBER.test(token) && FD_DUPLICATION.test(tokens[index - 1] ?? "")));
-}
-
-// `output=$(./hello.sh)` leaves the fragment `output=$ ( ./hello.sh`: the
-// substituted command, which is also checked as its own segment.
-function withoutSubstitutionAssignment(tokens: readonly string[]): readonly string[] {
-  return SUBSTITUTION_ASSIGNMENT.test(tokens[0] ?? "") && tokens[1] === "(" ? tokens.slice(2) : tokens;
 }
 
 function isProjectDirectoryChange(args: readonly string[], resolveProjectPath: ProjectPathResolver): boolean {

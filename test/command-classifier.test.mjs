@@ -514,3 +514,41 @@ test("credential keyword matching uses word boundaries", () => {
   assert.equal(classifyShellCommand("cat api-tokens.txt").credentialAccess, true);
   assert.equal(classifyShellCommand("cat my-secret.yaml").credentialAccess, true);
 });
+
+test("an unquoted substitution stays inside the outer command's segment", () => {
+  const segmentsOf = (command) => extractExecutableCommandSegments(command).map((segment) => [segment.sourceKind, segment.normalizedText, segment.commandName]);
+
+  assert.deepEqual(segmentsOf("ps -g $(head -n 1 /tmp/x/forge.pid) -o pid,ppid,stat,comm"), [
+    ["substitution", "head -n 1 /tmp/x/forge.pid", "head"],
+    ["top-level", 'ps -g "$(head -n 1 /tmp/x/forge.pid)" -o pid,ppid,stat,comm', "ps"],
+  ]);
+  assert.deepEqual(segmentsOf("ps -g `head -n 1 x` -o pid"), [
+    ["backtick-substitution", "head -n 1 x", "head"],
+    ["top-level", 'ps -g "`head -n 1 x`" -o pid', "ps"],
+  ]);
+  assert.deepEqual(segmentsOf("echo $(ls $(pwd)) done"), [
+    ["substitution", "pwd", "pwd"],
+    ["substitution", 'ls "$(pwd)"', "ls"],
+    ["top-level", 'echo "$(ls $(pwd))" done', "echo"],
+  ]);
+  assert.deepEqual(segmentsOf("$(which node) app.mjs"), [
+    ["substitution", "which node", "which"],
+    ["top-level", '"$(which node)" app.mjs', "$(which node)"],
+  ]);
+  // `;` inside backticks belongs to the substituted commands, which are still checked.
+  assert.deepEqual(segmentsOf("echo `ls; rm x` y"), [
+    ["backtick-substitution", "ls", "ls"],
+    ["backtick-substitution", "rm x", "rm"],
+    ["top-level", 'echo "`ls; rm x`" y', "echo"],
+  ]);
+  for (const command of ["ps -g $(head -n 1 /tmp/x/forge.pid) -o pid,ppid,stat,comm", "$(which node) app.mjs", "echo `ls; rm x` y"]) {
+    assert.ok(!extractExecutableCommandSegments(command).some((segment) => segment.commandName?.startsWith("-")), command);
+  }
+
+  const find = extractExecutableCommandSegments("find $(cat dir.txt) -delete");
+  assert.deepEqual(find.map((segment) => [segment.sourceKind, segment.normalizedText, segment.action]), [
+    ["substitution", "cat dir.txt", "read"],
+    ["top-level", 'find "$(cat dir.txt)" -delete', "delete"],
+  ]);
+  assert.equal(classifyShellCommand("find $(cat dir.txt) -delete").primaryAction, "delete");
+});

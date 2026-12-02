@@ -826,6 +826,9 @@ function advanceShellTokenizer(command: string, state: ShellTokenizerState): voi
   if (consumeAnsiCQuotePrefix(command, state, character)) {
     return;
   }
+  if (consumeUnquotedSubstitution(command, state, character)) {
+    return;
+  }
   if (consumeShellOperatorToken(command, state, character)) {
     return;
   }
@@ -913,6 +916,29 @@ function consumeAnsiCQuotePrefix(command: string, state: ShellTokenizerState, ch
   state.quote = quote;
   state.ansiCQuote = quote === "'";
   state.index += 2;
+  return true;
+}
+
+// `ps -g $(cat pid) -o pid`, `echo `ls; pwd` x`: an unquoted substitution stays
+// part of its word, as a quoted one does, so its `)` or `;` does not end the
+// outer command. The substituted command is checked as its own segment.
+function consumeUnquotedSubstitution(command: string, state: ShellTokenizerState, character: string): boolean {
+  if (state.quote) {
+    return false;
+  }
+  let endIndex: number | undefined;
+  if (character === "$" && command[state.index + 1] === "(" && command[state.index + 2] !== "(") {
+    endIndex = readBalancedParenthesizedSubcommand(command, state.index + 2)?.endIndex;
+  } else if (character === "`") {
+    endIndex = readBacktickSubcommand(command, state.index + 1)?.endIndex;
+  } else {
+    return false;
+  }
+  if (endIndex === undefined) {
+    return false;
+  }
+  state.current += command.slice(state.index, endIndex + 1);
+  state.index = endIndex + 1;
   return true;
 }
 

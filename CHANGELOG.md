@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2 - Unreleased
+
+- An unquoted `$(...)` or backtick substitution stays one word of the command it sits in, as a quoted one already did. Before, its `)` (or a `;` inside backticks) ended the command: `ps -g $(head -n 1 pid) -o pid` became a second command `-o pid` that asked for approval and offered to save `-o *`, and `find $(cat dir.txt) -delete` lost `-delete`, so it was not classified as a delete. The substituted command is still classified as its own segment.
+
 ## 0.4.1 - Unreleased
 
 - Coaching tells the agent how to ask the user: retry the identical call, which opens the approval prompt; only a refused retry asks for an allowCommands rule. Before, "ask the user for approval" made agents hand off without reaching the prompt.

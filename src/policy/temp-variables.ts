@@ -33,8 +33,8 @@ export interface MktempVariableEnvironment {
 
 // Absolute, no quotes, spaces or expansions: safe to write back into command text.
 const SAFE_PATH_VALUE = /^\/[\w@%+=:,./-]*$/u;
-const ASSIGNMENT_TOKEN = /^([A-Za-z_]\w*)=\$$/u;
-const QUOTED_ASSIGNMENT_TOKEN = /^([A-Za-z_]\w*)=\$\((.*)\)$/su;
+// `d=$(mktemp)` and `d="$(mktemp)"` are both one token.
+const SUBSTITUTION_ASSIGNMENT_TOKEN = /^([A-Za-z_]\w*)=\$\((.*)\)$/su;
 const LITERAL_ASSIGNMENT_TOKEN = /^([A-Za-z_]\w*)=(\/.*)$/su;
 // What follows `name=` in the command text for each kind of assignment.
 const MKTEMP_VALUE_START = String.raw`"?\$\(\s*mktemp\b`;
@@ -154,23 +154,14 @@ function depthChange(tokens: readonly string[], index: number): number {
 }
 
 function readMktempAssignment(tokens: readonly string[], index: number): { readonly name: string; readonly args: readonly string[] } | undefined {
-  const token = tokens[index] ?? "";
-  const quoted = QUOTED_ASSIGNMENT_TOKEN.exec(token);
-  if (quoted) {
-    const inner = tokenizeShellCommand(quoted[2] ?? "");
-    return inner[0] === "mktemp" && followsWithSeparator(tokens, index + 1)
-      ? { name: quoted[1] ?? "", args: inner.slice(1) }
-      : undefined;
-  }
-  const bare = ASSIGNMENT_TOKEN.exec(token);
-  if (!bare || tokens[index + 1] !== "(" || tokens[index + 2] !== "mktemp") {
+  const substitution = SUBSTITUTION_ASSIGNMENT_TOKEN.exec(tokens[index] ?? "");
+  if (!substitution) {
     return undefined;
   }
-  const close = tokens.indexOf(")", index + 3);
-  if (close < 0 || !followsWithSeparator(tokens, close + 1)) {
-    return undefined;
-  }
-  return { name: bare[1] ?? "", args: tokens.slice(index + 3, close) };
+  const inner = tokenizeShellCommand(substitution[2] ?? "");
+  return inner[0] === "mktemp" && followsWithSeparator(tokens, index + 1)
+    ? { name: substitution[1] ?? "", args: inner.slice(1) }
+    : undefined;
 }
 
 // `log=/tmp/run/server.log`: the token holds the value with its quotes removed,
