@@ -552,3 +552,23 @@ test("an unquoted substitution stays inside the outer command's segment", () => 
   ]);
   assert.equal(classifyShellCommand("find $(cat dir.txt) -delete").primaryAction, "delete");
 });
+
+test("arithmetic expansion is a word, not a command boundary", () => {
+  const segments = (command) => extractExecutableCommandSegments(command).map((part) => [part.sourceKind, part.commandName, part.normalizedText]);
+  assert.deepEqual(segments("echo $((1+2)) done"), [["top-level", "echo", 'echo "$((1+2))" done']]);
+  assert.deepEqual(segments("sleep $((RANDOM % 5)); ls"), [["top-level", "sleep", 'sleep "$((RANDOM % 5))"'], ["top-level", "ls", "ls"]]);
+  assert.deepEqual(segments("x=$((a*b))"), []);
+  assert.deepEqual(segments("x=$((a*b)) && rm -rf build"), [["top-level", "rm -rf", "rm -rf build"]]);
+  assert.equal(classifyShellCommand("x=$((a*b)) && rm -rf build").primaryAction, "delete");
+  assert.deepEqual(segments("kill $(( $(cat pid) + 0 ))"), [
+    ["substitution", "cat", "cat pid"], ["top-level", "kill", 'kill "$(( $(cat pid) + 0 ))"'],
+  ]);
+  for (const word of ['pre$((2 * (3+4)))post', '"pre$((2 * (3+4)))post"']) {
+    assert.deepEqual(tokenizeShellCommand(`echo ${word} end`), ["echo", "pre$((2 * (3+4)))post", "end"]);
+  }
+  const [head] = extractExecutableCommandSegments("head -n $((n+1)) file.txt");
+  assert.equal(head.commandName, "head");
+  assert.equal(head.action, "read");
+  assert.deepEqual(head.targetPaths, ["file.txt"]);
+  assert.deepEqual(classifyShellCommand("head -- -n file.txt").targetPaths, ["-n", "file.txt"]);
+});

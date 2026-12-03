@@ -107,6 +107,7 @@ interface ShellSubcommand {
 interface ShellTokenizerState {
   tokens: string[];
   current: string;
+  quotedWord?: boolean;
   quote?: ShellQuote;
   ansiCQuote: boolean;
   escaped: boolean;
@@ -899,6 +900,7 @@ function consumeShellQuoteBoundary(state: ShellTokenizerState, character: string
     return true;
   }
   if (character === state.quote) {
+    state.quotedWord = true;
     state.quote = undefined;
     state.ansiCQuote = false;
     state.index += 1;
@@ -947,8 +949,15 @@ function consumeUnquotedSubstitution(command: string, state: ShellTokenizerState
     return false;
   }
   let endIndex: number | undefined;
-  if (character === "$" && command[state.index + 1] === "(" && command[state.index + 2] !== "(") {
-    endIndex = readBalancedParenthesizedSubcommand(command, state.index + 2)?.endIndex;
+  if (character === "$" && command[state.index + 1] === "(") {
+    const arithmetic = command[state.index + 2] === "(";
+    const parsed = readBalancedParenthesizedSubcommand(command, state.index + (arithmetic ? 3 : 2));
+    // Only consume an arithmetic expression with a matched `))`. A subshell
+    // inside a command substitution can also start with `$((`.
+    if (!parsed || (arithmetic && command[parsed.endIndex + 1] !== ")")) {
+      return false;
+    }
+    endIndex = parsed.endIndex + (arithmetic ? 1 : 0);
   } else if (character === "`") {
     endIndex = readBacktickSubcommand(command, state.index + 1)?.endIndex;
   } else {
@@ -1013,9 +1022,10 @@ function readFileDescriptorRedirectionOperator(command: string, index: number): 
 }
 
 function pushShellTokenizerCurrent(state: ShellTokenizerState): void {
-  if (state.current !== "") {
+  if (state.current !== "" || state.quotedWord) {
     state.tokens.push(state.current);
     state.current = "";
+    state.quotedWord = false;
   }
 }
 
@@ -1153,7 +1163,7 @@ function createSegmentClassificationContext(
 ): SegmentClassificationContext {
   const commandName = unwrapped.commandName;
   const args = unwrapped.args;
-  const operandPaths = extractLikelyPathOperands(commandName, args, segmentTokens);
+  const operandPaths = extractLikelyPathOperands(commandName, args);
   const inputRedirectionTargets = extractInputRedirectionTargets(segmentTokens);
   const targetPaths = uniqueStrings([...operandPaths, ...inputRedirectionTargets]);
   const credentialAccess = targetPaths.some(isCredentialLikePath);
@@ -1944,7 +1954,16 @@ function joinTokensAsRuleCommand(tokens: readonly string[]): string | undefined 
     : undefined;
 }
 
+// Analysis text is tokenized again (including shell -c bodies). Keep actual
+// line breaks rather than turning them into the two JSON characters `\n`.
+export function quoteCommandToken(token: string): string {
+  if (!tokenNeedsShellQuoting(token)) return token;
+  const escaped = token.replace(/[\\"]/gu, String.raw`\$&`);
+  return `"${escaped}"`;
+}
+
 function tokenNeedsShellQuoting(token: string): boolean {
+  if (token === "") return true;
   for (const character of token) {
     if (isShellWhitespace(character) || SHELL_QUOTED_TOKEN_CHARS.has(character)) {
       return true;
@@ -1953,7 +1972,7 @@ function tokenNeedsShellQuoting(token: string): boolean {
   return false;
 }
 
-const SHELL_QUOTED_TOKEN_CHARS = new Set([";", "&", "|", "<", ">", "$", "(", ")", "`"]);
+const SHELL_QUOTED_TOKEN_CHARS = new Set([";", "&", "|", "<", ">", "$", "(", ")", "`", "'", '"', "\\"]);
 
 function collapseWhitespace(value: string): string {
   return collapseByCharacter(value, isShellWhitespace);
@@ -2752,7 +2771,7 @@ function findExecCommandText(args: readonly string[]): string | undefined {
       index += 1;
     }
 
-    const command = joinTokensAsCommand(commandTokens);
+    const command = joinTokensAsCommand(commandTokens.filter((token) => token !== "{}" && token !== "{}+"));
     if (command) {
       commands.push(command);
     }
@@ -2933,10 +2952,7 @@ function firstNonOptionIndex(args: readonly string[], optionsWithValues: Readonl
 }
 
 function joinTokensAsCommand(tokens: readonly string[]): string | undefined {
-  const meaningfulTokens = tokens.filter((token) => token !== "{}" && token !== "{}+");
-  return meaningfulTokens.length > 0
-    ? meaningfulTokens.map((token) => tokenNeedsShellQuoting(token) ? JSON.stringify(token) : token).join(" ")
-    : undefined;
+  return tokens.length > 0 ? tokens.map(quoteCommandToken).join(" ") : undefined;
 }
 
 function inlineCodeSnippets(commandName: string | undefined, args: readonly string[]): readonly string[] {
@@ -2980,45 +2996,50 @@ function hardDeniedDiskReason(commandName: string, args: readonly string[]): str
   return undefined;
 }
 
-function extractLikelyPathOperands(commandName: string | undefined, args: readonly string[], segmentTokens: readonly string[]): readonly string[] {
+function extractLikelyPathOperands(commandName: string | undefined, args: readonly string[]): readonly string[] {
   if (!commandName) {
     return [];
   }
-  const argsWithoutRedirections = stripRedirectionOperands(args);
+  const operands = stripRedirectionOperands(args);
   if (GREP_COMMANDS.has(commandName)) {
-    return grepPathOperands(argsWithoutRedirections, commandName === "rg");
-  }
-  if (commandName === "find") {
-    return findPathOperands(argsWithoutRedirections);
-  }
-  if (commandName === "cd") {
-    // cd changes where later relative paths resolve, so its operand goes through
-    // the path checks; a bare cd or cd - goes home, which is outside the project.
-    const operands = argsWithoutRedirections.filter((arg) => arg !== "-" && !arg.startsWith("-"));
-    return operands.length > 0 ? operands : ["~"];
-  }
-  if (commandName === "tee") {
-    return argsWithoutRedirections.filter((arg) => !arg.startsWith("-"));
-  }
-  if (commandName === "sed") {
-    return sedPathOperands(argsWithoutRedirections);
-  }
-  if (commandName === "awk") {
-    return awkPathOperands(argsWithoutRedirections);
-  }
-  if (commandName === "dd") {
-    return ddPathOperands(argsWithoutRedirections);
-  }
-  if (commandName === "shasum") {
-    return checksumPathOperands(argsWithoutRedirections);
-  }
-  if (commandName === "curl") {
-    const access = curlFileAccess(argsWithoutRedirections);
-    return uniqueStrings([...access.reads, ...access.writes]);
+    return grepPathOperands(operands, commandName === "rg");
   }
   if (TEST_COMMANDS.has(commandName)) {
-    return testPathOperands(argsWithoutRedirections);
+    return testPathOperands(operands);
   }
+  switch (commandName) {
+    case "find":
+      return findPathOperands(operands);
+    case "cd": {
+      // A bare cd or cd - still requires a path check.
+      const directories = operands.filter((arg) => !arg.startsWith("-"));
+      return directories.length > 0 ? directories : ["~"];
+    }
+    case "tee":
+      return operands.filter((arg) => !arg.startsWith("-"));
+    case "head": {
+      // A computed line/byte count is not a path. Filenames after it still are.
+      const first = firstNonOptionIndex(operands, HEAD_COUNT_OPTIONS);
+      return first === undefined ? [] : operands.slice(first);
+    }
+    case "sed":
+      return sedPathOperands(operands);
+    case "awk":
+      return awkPathOperands(operands);
+    case "dd":
+      return ddPathOperands(operands);
+    case "shasum":
+      return checksumPathOperands(operands);
+    case "curl": {
+      const access = curlFileAccess(operands);
+      return uniqueStrings([...access.reads, ...access.writes]);
+    }
+    default:
+      return genericPathOperands(commandName, operands);
+  }
+}
+
+function genericPathOperands(commandName: string, args: readonly string[]): readonly string[] {
   if (
     READ_COMMANDS.has(commandName) ||
     ADDITIONAL_READ_COMMANDS.has(commandName) ||
@@ -3029,7 +3050,7 @@ function extractLikelyPathOperands(commandName: string | undefined, args: readon
     METADATA_EDIT_COMMANDS.has(commandName) ||
     PATH_MUTATION_COMMANDS.has(commandName)
   ) {
-    return argsWithoutRedirections.filter((arg) => !arg.startsWith("-") && !isShellControlToken(arg) && !arg.includes("="));
+    return args.filter((arg) => !arg.startsWith("-") && !isShellControlToken(arg) && !arg.includes("="));
   }
   return [];
 }
@@ -3073,6 +3094,8 @@ function stripRedirectionOperands(args: readonly string[]): readonly string[] {
 function isFileRedirectionTarget(token: string): boolean {
   return token !== "&" && !token.startsWith("&") && token !== "-";
 }
+
+const HEAD_COUNT_OPTIONS = new Set(["-n", "--lines", "-c", "--bytes"]);
 
 function grepPathOperands(args: readonly string[], recursiveByDefault = false): readonly string[] {
   const split = splitGrepArgs(args, recursiveByDefault);

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.4 - Unreleased
+
+- Arithmetic expansion (`$((...))`) stays in its shell word. Trailing arguments and nested commands are checked, and `head -n` no longer treats its count as a file.
+- Script inspection preserves subprocess argument boundaries, so wrappers such as `xvfb-run` check the actual child executable even when an option value contains spaces.
+
 ## 0.4.3 - Unreleased
 
 - `unshare` is a wrapper like `xvfb-run`: `unshare --user --map-current-user --net -- npm --version` is judged as `npm --version`, and approval no longer offers `unshare *` (every unshare command). `unshare` without a command is judged as `sh`; `--root`, `--wd` and namespace files (`--net=FILE`) need approval.

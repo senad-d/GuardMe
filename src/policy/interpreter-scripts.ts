@@ -4,6 +4,7 @@ import {
   containsCredentialStoreLiteral,
   containsProtectedEnvReference,
   extractExecutableCommandSegments,
+  quoteCommandToken,
   tokenizeShellCommand,
 } from "./commands.ts";
 import type { ExtractedScriptCommand } from "./script-content.ts";
@@ -135,7 +136,7 @@ function interpreterExecutionsFromTokens(tokens: readonly string[]): readonly In
   const requireExtension = multiFile || EXTENSION_REQUIRED_INTERPRETERS.has(interpreter);
   const eligible = requireExtension ? positionals.filter(hasScriptExtension) : positionals;
   const files = multiFile ? eligible : eligible.slice(0, 1);
-  const invocation = tokens.join(" ");
+  const invocation = tokens.map(quoteCommandToken).join(" ");
   return files
     .filter((file) => file !== "-" && !file.startsWith("<"))
     .map((rawPath) => ({ rawPath, invocation, language: EXTENSION_LANGUAGES[extname(rawPath).toLowerCase()] ?? language }));
@@ -208,7 +209,7 @@ export function analyzeInterpreterScript(content: string, language: ScriptLangua
   }
   for (const call of subprocessCalls(content, language, subprocessContext)) {
     const line = lineNumberAt(content, call.argsStart);
-    const resolved = subprocessCommand(content, call);
+    const resolved = subprocessCommand(content, call, language);
     if (resolved === undefined) {
       findings.push(finding("dangerous", `Script runs a command GuardMe cannot read (${call.api} with a computed argument)`, line, lineText(content, line), call.api));
       continue;
@@ -441,45 +442,102 @@ function maskComments(content: string, language: ScriptLanguage): string {
 
 // Builds the shell command a call would run from literal arguments. Returns
 // undefined when the command itself is computed.
-function subprocessCommand(content: string, call: CallMatch): string | undefined {
+function subprocessCommand(content: string, call: CallMatch, language: ScriptLanguage): string | undefined {
   const window = content.slice(call.argsStart, call.argsStart + MAX_CALL_ARGUMENT_CHARS);
   const args = topLevelArguments(call.parenthesized ? window : window.split("\n")[0] ?? "");
   const first = args[0]?.trim();
   if (first === undefined || first === "") {
     return undefined;
   }
-  const program = literalWords(first);
-  if (program === undefined) {
-    return undefined;
+  const programList = first.startsWith("[");
+  const list = programList ? first : args[1]?.trim();
+  if (!list?.startsWith("[")) {
+    // exec("...") and run("...", shell=True) already contain shell text.
+    return literalText(first) ?? EXECUTABLE_EXPRESSIONS.get(first);
   }
-  const second = args[1]?.trim();
-  const rest = second?.startsWith("[") ? (literalWords(second) ?? ["$ARG"]) : [];
-  return [...program, ...rest].join(" ");
+  if (!list.endsWith("]")) return undefined;
+  const words = literalArgv(list, language);
+  if (!programList) {
+    const executable = literalArgvWord(first, language);
+    if (executable === undefined) return undefined;
+    words.unshift(executable);
+  }
+  if (!words[0]) return undefined;
+  // With a shell, argv is not necessarily a list of literal shell words.
+  // Python runs its first element as shell text; Node joins them with spaces.
+  const shell = subprocessShellMode(language, args.slice(programList ? 1 : 2));
+  if (shell === undefined) return undefined;
+  if (shell) return language === "python" ? words[0] : words.join(" ");
+  return words.map((word) => word === "$ARG" ? word : quoteCommandToken(word)).join(" ");
 }
 
-const EXECUTABLE_EXPRESSIONS: Readonly<Record<string, string>> = { "process.execPath": "node", "sys.executable": "python3" };
+const EXECUTABLE_EXPRESSIONS = new Map([["process.execPath", "node"], ["sys.executable", "python3"]]);
 
-function literalWords(argument: string): readonly string[] | undefined {
-  const executable = EXECUTABLE_EXPRESSIONS[argument];
-  if (executable) {
-    return [executable];
+// An opaque options object can enable shell parsing too. When we can't tell
+// which representation to inspect, use the existing uninspectable-call path.
+function subprocessShellMode(language: ScriptLanguage, options: readonly string[]): boolean | undefined {
+  if (language === "python") return pythonSubprocessShellMode(options);
+  const object = options[0]?.trim();
+  return language === "javascript" && object ? javascriptSubprocessShellMode(object) : false;
+}
+
+function pythonSubprocessShellMode(options: readonly string[]): boolean | undefined {
+  if (options.some((arg) => arg.trimStart().startsWith("**"))) return undefined;
+  for (const option of options) {
+    const equals = option.indexOf("=");
+    if (equals < 0 || option.slice(0, equals).trim() !== "shell") continue;
+    const value = option.slice(equals + 1).trim();
+    if (value === "True") return true;
+    return value === "False" ? false : undefined;
   }
-  if (argument.startsWith("[")) {
-    const inner = argument.slice(1, argument.lastIndexOf("]"));
-    return topLevelArguments(inner).map((element) => literalText(element.trim()) ?? EXECUTABLE_EXPRESSIONS[element.trim()] ?? "$ARG");
+  return false;
+}
+
+function javascriptSubprocessShellMode(object: string): boolean | undefined {
+  if (!object.startsWith("{") || !object.endsWith("}")) return undefined;
+  let shell = false;
+  for (const entry of topLevelArguments(object.slice(1, -1)).map((value) => value.trim()).filter(Boolean)) {
+    // Simple named properties and shorthand only: a spread, computed key or
+    // accessor may supply a shell option we cannot resolve statically.
+    const colon = entry.indexOf(":");
+    const key = colon < 0 ? entry : entry.slice(0, colon).trimEnd();
+    const name = /^["']?([\w$]+)["']?$/u.exec(key)?.[1];
+    if (!name || name === "__proto__") return undefined;
+    if (name !== "shell") continue;
+    const value = colon < 0 ? undefined : entry.slice(colon + 1).trimStart();
+    if (value !== "true" && value !== "false") return undefined;
+    shell = value === "true";
   }
-  const text = literalText(argument);
-  return text === undefined ? undefined : [text];
+  return shell;
+}
+
+function literalArgv(list: string, language: ScriptLanguage): string[] {
+  const inner = list.slice(1, -1);
+  return topLevelArguments(inner).map((arg) => arg.trim()).filter(Boolean).map((arg) => literalArgvWord(arg, language) ?? "$ARG");
+}
+
+function literalArgvWord(argument: string, language: ScriptLanguage): string | undefined {
+  return EXECUTABLE_EXPRESSIONS.get(argument) ?? literalText(argument, language);
 }
 
 // A quoted literal, an f-string or a template literal with placeholders
 // replaced by $ARG; anything else is computed.
-function literalText(argument: string): string | undefined {
+function literalText(argument: string, argvLanguage?: ScriptLanguage): string | undefined {
   const match = /^[fFrRbBuU]{0,2}(["'`])([\s\S]*)\1$/u.exec(argument);
   if (!match) {
     return undefined;
   }
-  return replaceBracedInterpolations(match[2] ?? "", ["$", ""]).replaceAll(String.raw`\n`, "\n");
+  const body = match[2] ?? "";
+  if (!argvLanguage) return replaceBracedInterpolations(body, ["$", ""]).replaceAll(String.raw`\n`, "\n");
+  // Braces in regular Python/JS strings (e.g. inline code) are literal.
+  const plain = (argvLanguage === "python" && !/^[rbfu]*f/iu.test(argument)) || (argvLanguage === "javascript" && match[1] !== "`");
+  const prefixes = argvLanguage === "javascript" ? ["$"] : ["$", ""];
+  const text = plain ? body : replaceBracedInterpolations(body, prefixes);
+  if (/^[fbu]*r/iu.test(argument)) return text;
+  return text.replace(/\\([\\'"`nt])/gu, (_, escape: string) => {
+    if (escape === "n") return "\n";
+    return escape === "t" ? "\t" : escape;
+  });
 }
 
 // Scan each placeholder once, including malformed/nested input, without

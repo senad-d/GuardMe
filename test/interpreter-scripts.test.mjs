@@ -6,6 +6,7 @@ import { outsideRoot } from "./support/outside-root.mjs";
 
 import { evaluateGuardedToolCall } from "../src/events/register-guard.ts";
 import { startGuardMeSession, stopGuardMeSession } from "../src/events/register-lifecycle.ts";
+import { extractExecutableCommandSegments, tokenizeShellCommand } from "../src/policy/commands.ts";
 import { analyzeInterpreterScript, detectInterpreterScriptExecutions, interpreterScriptLanguage } from "../src/policy/interpreter-scripts.ts";
 
 function summary(code, language) {
@@ -58,6 +59,65 @@ test("ordinary application and test code produces no findings", () => {
   ].join("\n"), "javascript"), { findings: [], commands: ["node --test $ARG"], paths: [] });
 });
 
+test("subprocess argv keeps wrapper option values and computed arguments in position", () => {
+  for (const [language, code, wrapperArgs, child] of [
+    ["python", 'subprocess.run(["/usr/bin/xvfb-run", "-a", "-n", "110", "-s", "-screen 0 1280x900x24 -nolisten tcp", "/usr/bin/python3", sys.argv[1]], check=True)',
+      ["-a", "-n", "110", "-s", "-screen 0 1280x900x24 -nolisten tcp"], ["/usr/bin/python3", "$ARG"]],
+    ["javascript", 'child_process.spawn("/usr/bin/xvfb-run", ["-a", "-s", "-screen 0 1280x900x24", "node", "x.mjs"])',
+      ["-a", "-s", "-screen 0 1280x900x24"], ["node", "x.mjs"]],
+  ]) {
+    const [command] = summary(code, language).commands;
+    assert.deepEqual(tokenizeShellCommand(command), ["/usr/bin/xvfb-run", ...wrapperArgs, ...child]);
+    const segments = extractExecutableCommandSegments(command);
+    assert.deepEqual(segments.map((part) => part.sourceKind), ["top-level", "wrapper"]);
+    assert.deepEqual(tokenizeShellCommand(segments[1].originalText), child);
+    if (language === "python") assert.ok(command.endsWith(" $ARG"));
+  }
+});
+
+test("script argv paths, empty words and shell command strings keep their boundaries", () => {
+  const [command] = summary(`subprocess.run(["cat", "reports/team's results.txt"])`, "python").commands;
+  assert.deepEqual(extractExecutableCommandSegments(command)[0].targetPaths, ["reports/team's results.txt"]);
+  const [invocation] = detectInterpreterScriptExecutions('node "team results/app.js"');
+  assert.deepEqual(tokenizeShellCommand(invocation.invocation), ["node", "team results/app.js"]);
+  const [empty] = summary('child_process.spawn("echo", ["", "two words", arg,])', "javascript").commands;
+  assert.deepEqual(tokenizeShellCommand(empty), ["echo", "", "two words", "$ARG"]);
+  for (const [language, code] of [
+    ["python", `subprocess.run("echo 'two words'; pwd", shell=True)`],
+    ["python", `subprocess.run(["echo 'two words'; pwd"], shell=True)`],
+    ["javascript", `child_process.exec("echo 'two words'; pwd")`],
+    ["javascript", `child_process.spawn("echo", ["'two words'; pwd"], {shell: true})`],
+  ]) {
+    assert.deepEqual(summary(code, language).commands, ["echo 'two words'; pwd"]);
+  }
+  const [braces] = summary('subprocess.run(["xvfb-run", "echo", "{}", "{two words}"])', "python").commands;
+  assert.deepEqual(tokenizeShellCommand(extractExecutableCommandSegments(braces)[1].originalText), ["echo", "{}", "{two words}"]);
+  const [shell] = summary(String.raw`child_process.spawn("sh", ["-c", "echo ok\npwd"])`, "javascript").commands;
+  assert.deepEqual(extractExecutableCommandSegments(shell).map((part) => part.commandName), ["echo", "pwd"]);
+});
+
+test("subprocess shell options distinguish literal argv from shell text and opaque options", () => {
+  for (const [language, code, commands, findings] of [
+    ["python", 'subprocess.run(["echo two words", "unused"], shell  =  True)', ["echo two words"], []],
+    ["python", 'subprocess.run(["echo", "two words"], shell  =  False)', ['echo "two words"'], []],
+    ["python", 'subprocess.run(["echo", "two words"], shell=enabled)', [], ["dangerous:run"]],
+    ["python", 'subprocess.run(["echo", "two words"], **options)', [], ["dangerous:run"]],
+    ["javascript", 'child_process.spawn("echo", ["two words"], {"shell" : true, env: {label: "a:b"}})', ["echo two words"], []],
+    ["javascript", 'child_process.spawn("echo", ["two words"], {shell: false, env})', ['echo "two words"'], []],
+    ["javascript", 'child_process.spawn("echo", ["two words"], {shell})', [], ["dangerous:spawn"]],
+    ["javascript", 'child_process.spawn("echo", ["two words"], options)', [], ["dangerous:spawn"]],
+  ]) {
+    assert.deepEqual(summary(code, language), { commands, findings, paths: [] }, code);
+  }
+});
+
+test("literal argv retains decoded tab, quote and backslash characters", () => {
+  const [command] = summary(String.raw`child_process.spawn("echo", ["a\tb", "a\"b", "a\\b"])`, "javascript").commands;
+  assert.deepEqual(tokenizeShellCommand(command), ["echo", "a\tb", 'a"b', String.raw`a\b`]);
+  const [raw] = summary(String.raw`subprocess.run(["echo", r"a\nb"])`, "python").commands;
+  assert.deepEqual(tokenizeShellCommand(raw), ["echo", String.raw`a\nb`]);
+});
+
 test("dangerous script behavior is reported", () => {
   assert.deepEqual(summary([
     "import os, shutil, subprocess",
@@ -95,7 +155,7 @@ test("split subprocess patterns preserve source order and ignore comments and de
       "new Deno.Command('ls', ['-l']);",
       "spawnSync('echo', ['a,b', 'x\\\\y'], { env: { X: '1' } });",
       "const methods = { async exec(command, args) { return command; } };",
-    ].join("\n"), ["pwd", "git status", "ls -l", "echo a,b x\\\\y"]],
+    ].join("\n"), ["pwd", "git status", "ls -l", 'echo a,b "x\\\\y"']],
     ["python", "# subprocess.run('aws s3 ls')\npty.spawn(['pwd'])\nos.system('ls')\nsubprocess.run(['git', 'status'])\nasyncio.create_subprocess_shell('echo ok')", ["pwd", "ls", "git status", "echo ok"]],
     ["ruby", "# system 'aws s3 ls'\nOpen3.capture2('pwd')\nsystem 'ls'\nIO.popen('git status')", ["pwd", "ls", "git status"]],
     ["perl", "# system 'aws s3 ls'\nsystem('pwd');\nexec 'ls';", ["pwd", "ls"]],
