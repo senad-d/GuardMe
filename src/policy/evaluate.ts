@@ -26,6 +26,7 @@ import {
   isEnvAssignment,
   segmentRunsCodeFromInput,
   tokenizeShellCommand,
+  withoutOutputRedirections,
 } from "./commands.ts";
 import { type NormalizedPolicyPath, isAnchoredPolicyPathPattern, isPathInside, matchPolicyPathPattern, toPosixPath } from "./paths.ts";
 import { isHarmlessShellSegment } from "./harmless-segments.ts";
@@ -318,17 +319,6 @@ function isAllowedRootWrite(request: PolicyRequest, rawPath: string): boolean {
   }
   const relativePath = allowedRootRelativePath(request, rawPath);
   return relativePath !== undefined && relativePath !== "." && relativePath !== ".git" && !relativePath.startsWith(".git/");
-}
-
-const OUTPUT_REDIRECTION_OPERATOR = /^\d?>>?\|?$/u;
-
-// Drops `> file`, `>> file`, `2> file` and `>| file`; descriptor duplications stay.
-function withoutOutputRedirections(text: string): string {
-  const tokens = tokenizeShellCommand(text);
-  return tokens
-    .filter((token, index) => !OUTPUT_REDIRECTION_OPERATOR.test(token) && !OUTPUT_REDIRECTION_OPERATOR.test(tokens[index - 1] ?? ""))
-    .map((token) => JSON.stringify(token))
-    .join(" ");
 }
 
 function builtinApprovalReason(trackedRemoval: string | undefined, runnerVariable: string | undefined, codeFromInput: boolean): string | undefined {
@@ -1360,7 +1350,9 @@ function coachableDecision(options: {
   const commandSegment = options.request.command ? normalizeCommandText(options.request.command) : undefined;
   // Dangerous, delete, move and script segments are only ever allowed by an exact rule.
   const generalise = options.reasonCode === "policy-missing-command" && options.risk === "medium" && !options.request.requiresExactCommandAllow;
-  const suggestedCommandRule = commandSegment && generalise ? suggestCommandRule(commandSegment) : commandSegment;
+  // The saved rule leaves out `> a.log 2>&1`: a session approval then holds when only the log file changes.
+  const ruleText = commandSegment && !commandHasMultipleShellSegments(commandSegment) ? withoutOutputRedirections(commandSegment) || commandSegment : commandSegment;
+  const suggestedCommandRule = ruleText && generalise ? suggestCommandRule(ruleText) : ruleText;
   if (options.warnedFingerprints?.has(fingerprint)) {
     return {
       outcome: "needs-user-decision",

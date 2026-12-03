@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { outsideRoot } from "./support/outside-root.mjs";
 
-import { createBuiltInDefaultPolicy } from "../src/config/schema.ts";
+import { createBuiltInDefaultPolicy, createEmptyPolicyConfig } from "../src/config/schema.ts";
 import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-policy.ts";
 import { evaluateGuardedToolCall, mapToolCallToPolicyRequest } from "../src/events/register-guard.ts";
 import { startGuardMeSession, stopGuardMeSession } from "../src/events/register-lifecycle.ts";
@@ -401,4 +401,48 @@ test("wrappers: setsid is judged by the command it starts, like nohup", async ()
     assert.equal((await typed(wrapped, cwd)).outcome, "allow", wrapped);
   }
   assert.notEqual((await typed("setsid rm -rf /", cwd)).outcome, "allow");
+});
+
+// Mission snote-rerun3 2026-12-03: checks run network-isolated under unshare asked every time.
+test("wrappers: unshare is judged by the command it runs", async () => {
+  const cwd = await project("guardme-unshare-");
+  for (const [wrapped, plain] of [
+    ["unshare --user --map-current-user --net -- /usr/bin/npm --version", "npm --version"],
+    ["PYTHONDONTWRITEBYTECODE=1 /usr/bin/unshare -rn npm --version", "npm --version"],
+    ["unshare --user --map-current-user --net -- node --test --test-reporter=dot test/x.test.mjs", "node --test --test-reporter=dot test/x.test.mjs"],
+    ["unshare --net -- cowsay hi", "cowsay hi"],
+    ["unshare --net -- rm -rf /", "rm -rf /"],
+  ]) {
+    assert.equal((await typed(wrapped, cwd)).outcome, (await typed(plain, cwd)).outcome, wrapped);
+  }
+  assert.equal((await typed("unshare --help", cwd)).outcome, "allow");
+  assert.equal((await typed("unshare --net -- npm --version", cwd)).outcome, "allow");
+  // Without a command it starts a shell; a new root, working directory or a namespace file asks.
+  for (const command of ["unshare --user", "unshare -w /etc -- rm passwd", "unshare --root=/srv ls", "unshare --net=/tmp/ns true"]) {
+    assert.notEqual((await typed(command, cwd)).outcome, "allow", command);
+  }
+});
+
+test("rules: a saved command rule holds whatever its output redirect, and the redirect target is still checked", async () => {
+  await withSessionTmpdir(async (sessionTmp) => {
+    const cwd = await project("guardme-redirect-rule-");
+    const first = await typed(`cowsay hi > ${sessionTmp}/first.log 2>&1`, cwd);
+    assert.notEqual(first.outcome, "allow");
+    assert.equal(first.suggestedCommandRule, "cowsay hi");
+    const withRule = mergePolicyConfigs([
+      sourcePolicyConfig("builtin", createBuiltInDefaultPolicy()),
+      sourcePolicyConfig("session", { ...createEmptyPolicyConfig(), allowCommands: [{ pattern: first.suggestedCommandRule }] }),
+    ]).config;
+    const decide = async (command) => {
+      const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
+      assert.ok("request" in mapped, JSON.stringify(mapped));
+      return evaluatePolicyRequest({ policy: withRule, ...mapped }).outcome;
+    };
+    for (const command of ["cowsay hi", `cowsay hi > ${sessionTmp}/first.log 2>&1`, `cowsay hi > ${sessionTmp}/debug.log 2>&1`, "cowsay hi >> out.log"]) {
+      assert.equal(await decide(command), "allow", command);
+    }
+    for (const command of ["cowsay hi > /etc/guardme-test.log", "cowsay hi > .env", "cowsay hi > ~/.ssh/config", "cowsay bye > out.log"]) {
+      assert.notEqual(await decide(command), "allow", command);
+    }
+  });
 });

@@ -281,17 +281,37 @@ export function commandRuleMatchCandidates(command: string): readonly string[] {
 export function commandSegmentRuleMatchCandidates(command: string): readonly string[] {
   const candidates = new Set<string>();
   addCommandRuleCandidate(candidates, command);
-  for (const segment of segmentsWithFunctionCallsExpanded(stripFunctionDefinitionHeaders(tokenizeShellCommand(command)))) {
-    const leadingWrapperCommand = leadingWrapperInvokedCommandText(segment);
-    if (leadingWrapperCommand) {
-      addCommandRuleCandidate(candidates, leadingWrapperCommand);
-    }
-    const strippedCommand = leadingWordsStrippedText(segment);
-    if (strippedCommand) {
-      addCommandRuleCandidate(candidates, strippedCommand);
+  for (const fullSegment of segmentsWithFunctionCallsExpanded(stripFunctionDefinitionHeaders(tokenizeShellCommand(command)))) {
+    // `cmd > a.log 2>&1` also meets a rule saved for `cmd`: the redirect
+    // targets are checked by path policy on their own, not by the command rule.
+    const bare = outputRedirectionsRemoved(fullSegment);
+    for (const segment of bare.length === fullSegment.length ? [fullSegment] : [fullSegment, bare]) {
+      if (segment !== fullSegment) {
+        addCommandRuleCandidate(candidates, joinTokensAsRuleCommand(segment) ?? "");
+      }
+      const leadingWrapperCommand = leadingWrapperInvokedCommandText(segment);
+      if (leadingWrapperCommand) {
+        addCommandRuleCandidate(candidates, leadingWrapperCommand);
+      }
+      const strippedCommand = leadingWordsStrippedText(segment);
+      if (strippedCommand) {
+        addCommandRuleCandidate(candidates, strippedCommand);
+      }
     }
   }
   return [...candidates];
+}
+
+// `>`, `>>`, `>|`, `2>`, `>&`, `2>&`: an output redirect or descriptor duplication; its target is the next token.
+const OUTPUT_REDIRECTION_OPERATOR = /^\d?>>?[|&]?$/u;
+
+function outputRedirectionsRemoved(tokens: readonly string[]): readonly string[] {
+  return tokens.filter((token, index) => !OUTPUT_REDIRECTION_OPERATOR.test(token) && !OUTPUT_REDIRECTION_OPERATOR.test(tokens[index - 1] ?? ""));
+}
+
+/** The command without its output redirects and descriptor duplications (`> a.log 2>&1`). */
+export function withoutOutputRedirections(text: string): string {
+  return joinTokensAsRuleCommand(outputRedirectionsRemoved(tokenizeShellCommand(text))) ?? "";
 }
 
 export function extractExecutableCommandSegments(command: string): readonly ExecutableCommandSegment[] {
@@ -2503,6 +2523,20 @@ function riskyWrapperCommandClassification(
   args: readonly string[],
   depth: number,
 ): CommandClassification | undefined {
+  if (commandName === "unshare" && unshareMovesCommand(args)) {
+    return classification({
+      rawCommand,
+      kind: "dangerous",
+      primaryAction: "shell",
+      risk: "dangerous",
+      reason: "unshare changes the root or working directory of the command it runs, or mounts a namespace onto a file, so its paths cannot be checked.",
+      matchedPatterns: ["unshare"],
+      targetPaths: [],
+      hardDenied: false,
+      dangerous: true,
+      requiresUserDecision: true,
+    });
+  }
   const invokedCommand = wrapperInvokedCommandText(commandName, args);
   if (!invokedCommand) {
     return undefined;
@@ -2557,6 +2591,9 @@ function wrapperInvokedCommandText(commandName: string, args: readonly string[])
   if (commandName === "xvfb-run") {
     return commandTextAfterOptions(args, XVFB_RUN_OPTIONS_WITH_VALUES);
   }
+  if (commandName === "unshare") {
+    return unshareCommandText(args);
+  }
   if (commandName === "script") {
     return scriptCommandText(args);
   }
@@ -2572,6 +2609,11 @@ function wrapperInvokedCommandText(commandName: string, args: readonly string[])
 const EMPTY_OPTIONS_WITH_VALUES = new Set<string>();
 const SCRIPT_OPTIONS_WITH_VALUES = new Set(["-t", "-T", "-I", "-O", "-B", "-E", "-m", "-o", "--log-in", "--log-out", "--log-io", "--log-timing", "--timing", "--echo", "--logging-format", "--output-limit"]);
 const XVFB_RUN_OPTIONS_WITH_VALUES = new Set(["-n", "-s", "-f", "-e", "-p", "-w", "--server-num", "--server-args", "--auth-file", "--error-file", "--xauth-protocol", "--wait"]);
+// util-linux unshare options that take a separate value; namespace flags (`--net`, `--user`, `-r`) take none.
+const UNSHARE_OPTIONS_WITH_VALUES = new Set(["-S", "--setuid", "-G", "--setgid", "-R", "--root", "-w", "--wd", "--map-user", "--map-group", "--map-users", "--map-groups", "--propagation", "--setgroups", "--monotonic", "--boottime"]);
+// Options that move the wrapped command to another root or directory (its relative paths would
+// no longer mean project paths) or bind-mount a namespace onto a file (`--net=FILE`).
+const UNSHARE_RISKY_OPTION = /^(?:-[A-Za-z]*[Rw]|--(?:root|wd)(?:=|$)|--(?:mount|uts|ipc|net|pid|user|cgroup|time)=)/u;
 const UVX_OPTIONS_WITH_VALUES = new Set(["--from", "--with", "--with-editable", "--with-requirements", "--python", "-p", "--index", "--index-url", "--extra-index-url", "--default-index", "--cache-dir", "--directory", "--project", "--config-file"]);
 const EXEC_OPTIONS_WITH_VALUES = new Set(["-a"]);
 const WRAPPER_OPTIONS_WITH_VALUES = new Set(["-I", "-i", "-E", "-n", "-L", "-s", "-P", "-d", "--replace", "--eof", "--max-args", "--max-lines", "--max-chars", "--max-procs", "--delimiter"]);
@@ -2773,6 +2815,21 @@ function scriptCommandText(args: readonly string[]): string | undefined {
 function terminalCommandText(args: readonly string[]): string | undefined {
   const index = args.indexOf("-e");
   return index < 0 ? undefined : joinTokensAsCommand(args.slice(index + 1));
+}
+
+// unshare runs the command in new namespaces (`--net` takes the network away),
+// so it is judged by the command it runs. Without one it starts a shell, judged
+// as a bare `sh`; `--help` and `--version` only print.
+function unshareCommandText(args: readonly string[]): string | undefined {
+  const command = commandTextAfterOptions(args, UNSHARE_OPTIONS_WITH_VALUES);
+  if (command) {
+    return command;
+  }
+  return args.some((arg) => ["-h", "--help", "-V", "--version"].includes(arg)) ? undefined : "sh";
+}
+
+function unshareMovesCommand(args: readonly string[]): boolean {
+  return args.slice(0, firstNonOptionIndex(args, UNSHARE_OPTIONS_WITH_VALUES)).some((arg) => UNSHARE_RISKY_OPTION.test(arg));
 }
 
 function timeoutCommandText(args: readonly string[]): string | undefined {

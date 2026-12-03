@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.3 - Unreleased
+
+- `unshare` is a wrapper like `xvfb-run`: `unshare --user --map-current-user --net -- npm --version` is judged as `npm --version`, and approval no longer offers `unshare *` (every unshare command). `unshare` without a command is judged as `sh`; `--root`, `--wd` and namespace files (`--net=FILE`) need approval.
+- Output redirects (`> a.log`, `2>&1`) are no longer part of the rule an approval saves, and a command rule also matches the command with its output redirects removed. A session approval of `cmd > a.log 2>&1` now holds for `cmd > b.log` and plain `cmd`. Redirect targets are still checked by path policy.
+
 ## 0.4.2 - Unreleased
 
 - An unquoted `$(...)` or backtick substitution stays one word of the command it sits in, as a quoted one already did. Before, its `)` (or a `;` inside backticks) ended the command: `ps -g $(head -n 1 pid) -o pid` became a second command `-o pid` that asked for approval and offered to save `-o *`, and `find $(cat dir.txt) -delete` lost `-delete`, so it was not classified as a delete. The substituted command is still classified as its own segment.

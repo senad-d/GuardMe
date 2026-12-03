@@ -420,6 +420,7 @@ export function createBuiltInDefaultPolicy(): GuardMePolicyConfig {
       { pattern: "lscpu *", reason: "CPU details." },
       { pattern: "uptime *", reason: "Load and uptime." },
       { pattern: "xvfb-run *", reason: "Virtual display for Electron, browser and draw.io runs; the wrapped command is still checked segment by segment." },
+      { pattern: "unshare *", reason: "Run a command in new namespaces, such as without network; the wrapped command is still checked segment by segment, and a changed root or working directory needs approval." },
       { pattern: "uvx *", reason: "Run a Python tool package like npx; the tool it runs is still checked segment by segment." },
       { pattern: "script *", reason: "Pseudo-terminal for terminal UI runs; the wrapped command is still checked segment by segment." },
       { pattern: "zutty *", reason: "Terminal window for terminal UI captures; the command after -e is still checked segment by segment." },
