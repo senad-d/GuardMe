@@ -36,7 +36,7 @@ GuardMe is a Pi extension for LLM tool-call safety. It checks Pi shell and files
 - **Pi-native:** install globally, project-locally, from git, or from a source checkout.
 - **Configurable:** use `/guardme`, `~/.pi/agent/guardme.yaml`, and `.pi/guardme.yaml`.
 
-> **Security:** pi packages run with your full system permissions. GuardMe reduces accidental or model-requested access inside Pi sessions, but it is not an OS sandbox or privilege boundary. It can read/write GuardMe policy, settings, and state files under `~/.pi/agent/` and `.pi/agent/`. Read [`SECURITY.md`](SECURITY.md).
+> **Security:** pi packages run with your full system permissions. GuardMe reduces accidental or model-requested access inside Pi sessions, but it is not an OS sandbox or privilege boundary. It can read and write GuardMe files, including `.pi/guardme.yaml` and the settings and state under `.pi/agent/` or `~/.pi/agent/`. Read [`SECURITY.md`](SECURITY.md).
 
 ## Table of Contents
 
@@ -290,7 +290,7 @@ Interactive approval choices are allow or deny, each in one of four scopes:
 | Allow for project / Deny for project | always, in this project | `.pi/guardme.yaml` of the main checkout |
 | Allow globally / Deny globally | always, everywhere | `~/.pi/agent/guardme.yaml` |
 
-The prompt shows what a saved choice writes on its `Saves:` line. It is the kind of command, not the literal text: `pdftotext -v` saves `pdftotext *`, `git push origin x` saves `git push *`. Dangerous, delete, move and script commands save the exact command. A command with secret-like values offers only the two "once" choices. The deny choices are listed first unless the risk is low, so the cursor never starts on an allow for a risky call. Details: [docs/POLICY.md](docs/POLICY.md#approval-choices).
+The prompt's `Saves:` line previews the rules. An ordinary policy-missing command saves a command family: `pdftotext -v` saves `pdftotext *`, and `git push origin x` saves `git push *`. Dangerous commands and inspected script findings use exact rules. For a compound or wrapped command, a saved allow also writes the eligible rules listed under `an allow also saves`; a saved deny writes only the primary rule. If a proposed rule contains secret-like values, only the two "once" choices are shown. The deny choices are listed first unless the risk is low. Details: [docs/POLICY.md](docs/POLICY.md#approval-choices).
 
 Saved decisions append YAML rules and record redacted state. A running session reloads its policy when a policy file changes, so a rule saved by another Pi process applies without a restart. GuardMe refuses to save allow rules for hard-denied actions.
 

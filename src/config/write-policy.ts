@@ -35,6 +35,8 @@ export interface PersistUserDecisionRuleOptions {
   readonly scope: PolicyWriteScope;
   readonly decision: UserDecision;
   readonly request: PolicyRequest;
+  /** Other command patterns covered by the same saved allow. */
+  readonly additionalCommandRules?: readonly string[];
   readonly hardDenied?: boolean;
   /** Save the path as written instead of its directory. */
   readonly exactPath?: boolean;
@@ -104,7 +106,7 @@ function rejectedDecisionResult(
   };
 }
 
-function prepareDecisionRule(options: PersistUserDecisionRuleOptions, path: string): PreparedDecisionRule {
+function prepareDecisionRule(options: PersistUserDecisionRuleOptions, path: string, command: string | undefined): PreparedDecisionRule {
   if (isAllowDecision(options.decision) && options.hardDenied) {
     return {
       ok: false,
@@ -118,7 +120,7 @@ function prepareDecisionRule(options: PersistUserDecisionRuleOptions, path: stri
     };
   }
 
-  const rule = ruleFromDecision(options);
+  const rule = ruleFromDecision(options, command);
   if (!rule) {
     return {
       ok: false,
@@ -141,13 +143,23 @@ export async function persistUserDecisionRule(
   options: PersistUserDecisionRuleOptions,
 ): Promise<PersistUserDecisionRuleResult> {
   const path = options.policyPath ?? policyPathForScope(options.scope, options.cwd, options.homeDir);
-  const preparedRule = prepareDecisionRule(options, path);
+  const preparedRule = prepareDecisionRule(options, path, options.request.command);
   if (!preparedRule.ok) {
     return preparedRule.result;
   }
   const rule = preparedRule.rule;
+  const rules = [rule];
+  if (rule.section === "allowCommands") {
+    for (const command of options.additionalCommandRules ?? []) {
+      const additional = prepareDecisionRule(options, path, command);
+      if (!additional.ok) {
+        return additional.result;
+      }
+      rules.push(additional.rule);
+    }
+  }
   if (path === SESSION_MEMORY_PATH) {
-    setSessionMemoryPolicy(appendRule(getSessionMemoryPolicy(), rule.section, rule.rule));
+    setSessionMemoryPolicy(appendRulesToConfig(getSessionMemoryPolicy(), rules, 0).config);
     return { saved: true, path, section: rule.section, diagnostics: [] };
   }
 
@@ -175,8 +187,8 @@ export async function persistUserDecisionRule(
   }
 
   const baseConfig = loaded.found ? loaded.config : createEmptyPolicyConfig(POLICY_VERSION);
-  const config = appendRule(baseConfig, rule.section, rule.rule);
-  if (config === baseConfig) {
+  const { config, addedRules } = appendRulesToConfig(baseConfig, rules, 0);
+  if (addedRules.length === 0) {
     return {
       saved: true,
       path,
@@ -188,7 +200,7 @@ export async function persistUserDecisionRule(
 
   const text = loaded.found ? await readFile(path, "utf8") : "";
   const nextText = loaded.found && text.trim().length > 0
-    ? appendRulesToPolicyYamlText(text, [{ section: rule.section, rule: rule.rule }])
+    ? appendRulesToPolicyYamlText(text, addedRules)
     : renderPolicyConfigYaml(config);
   await writePolicyTextAtomically(path, nextText, { cwd: options.cwd, homeDir: options.homeDir, scope: options.scope });
 
@@ -586,6 +598,8 @@ export interface ApprovalRule {
   /** True when the pattern is the literal request and could not be generalised. */
   readonly exact: boolean;
   readonly scopes: readonly ApprovalScope[];
+  /** Rules for the other unapproved segments of the command; a saved allow writes them too. */
+  readonly alsoAllows?: readonly string[];
 }
 export type ApprovalScope = "once" | "session" | "project" | "global";
 
@@ -596,12 +610,14 @@ export function approvalRule(request: PolicyRequest, decision: PolicyDecision, p
     const pattern = decision.suggestedCommandRule ?? request.command.trim().replaceAll(/\s+/g, " ");
     const exact = !hasCommandGlob(pattern);
     // A command with secret-like values is never written to a policy file.
-    const secret = redactSensitiveText(pattern) !== pattern;
+    const alsoAllows = decision.additionalCommandRules ?? [];
+    const secret = [pattern, ...alsoAllows].some((rule) => redactSensitiveText(rule) !== rule);
     return {
       pattern: redactSensitiveText(pattern),
       covers: exact ? "this exact command" : `every ${pattern.slice(0, -2)} command`,
       exact,
       scopes: secret ? ["once"] : saveScopes,
+      ...(alsoAllows.length > 0 ? { alsoAllows: alsoAllows.map(redactSensitiveText) } : {}),
     };
   }
   const target = request.targets.find((candidate): candidate is PathTarget => candidate.kind === "path");
@@ -630,7 +646,7 @@ type DecisionRuleResult =
       readonly reason: string;
     };
 
-function ruleFromDecision(options: PersistUserDecisionRuleOptions): DecisionRuleResult | undefined {
+function ruleFromDecision(options: PersistUserDecisionRuleOptions, command: string | undefined): DecisionRuleResult | undefined {
   const allow = isAllowDecision(options.decision);
   const deny = isDenyDecision(options.decision);
   if (!allow && !deny) {
@@ -638,8 +654,8 @@ function ruleFromDecision(options: PersistUserDecisionRuleOptions): DecisionRule
   }
 
   const reason = options.reason ?? `Saved from GuardMe approval decision '${options.decision}'.`;
-  if (options.request.command) {
-    const commandPattern = options.request.command.trim().replaceAll(/\s+/g, " ");
+  if (command) {
+    const commandPattern = command.trim().replaceAll(/\s+/g, " ");
     if (redactSensitiveText(commandPattern) !== commandPattern) {
       return {
         rejected: true,

@@ -153,3 +153,38 @@ test("a linked git worktree uses the project policy of its main checkout", async
   assert.equal(projectPolicyRoot(main), main);
   assert.equal(resolvePolicyConfigPaths(worktree, root).localPolicyPath, join(main, ".pi", "guardme.yaml"));
 });
+
+test("a saved deny writes only the primary rule for a wrapped command", async () => {
+  const sessionPolicy = join(await mkdtemp(join(tmpdir(), "guardme-session-file-")), "guard-session.yaml");
+  const { ctx } = await startSession("Deny for session", { GUARDME_SESSION_POLICY: sessionPolicy });
+  const wrapped = bash("nice -n 5 acme-render --headless");
+
+  assert.equal((await evaluateGuardedToolCall(wrapped, ctx))?.block, true);
+  assert.equal((await evaluateGuardedToolCall(wrapped, ctx))?.block, true);
+  const yaml = await readFile(sessionPolicy, "utf8");
+  assert.match(yaml, /denyCommands:\n\s+- pattern: "nice \*"/);
+  assert.doesNotMatch(yaml, /acme-render/);
+  stopGuardMeSession(ctx);
+});
+
+test("one approval covers the wrapper and the command it wraps, and a wrapper rule allows no other wrapped command", async () => {
+  const sessionPolicy = join(await mkdtemp(join(tmpdir(), "guardme-session-file-")), "guard-session.yaml");
+  const { ctx, prompts } = await startSession("Allow for session", { GUARDME_SESSION_POLICY: sessionPolicy });
+  const wrapped = "nice -n 5 acme-render --headless";
+
+  assert.equal((await evaluateGuardedToolCall(bash(wrapped), ctx))?.block, true);
+  assert.equal(await evaluateGuardedToolCall(bash(wrapped), ctx), undefined);
+  assert.equal(await evaluateGuardedToolCall(bash("nice -n 5 acme-render --check"), ctx), undefined);
+
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0].title, /Additional unapproved segment: acme-render --headless\./);
+  assert.match(prompts[0].title, /Saves: nice \* \(every nice command\); an allow also saves: acme-render \*/);
+  // The saved wrapper rule does not cover another wrapped command, and a deny rule on the wrapped command is final.
+  assert.equal((await evaluateGuardedToolCall(bash("nice -n 5 acme-other"), ctx))?.block, true);
+  await writeFile(sessionPolicy, `${await readFile(sessionPolicy, "utf8")}\ndenyCommands:\n  - pattern: "acme-render *"\n`, "utf8");
+  const denied = await evaluateGuardedToolCall(bash(wrapped), ctx);
+  assert.equal(denied?.block, true);
+  assert.doesNotMatch(denied.reason, /GuardMe coaching/);
+  assert.equal(prompts.length, 1);
+  stopGuardMeSession(ctx);
+});

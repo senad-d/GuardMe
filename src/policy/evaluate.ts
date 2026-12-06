@@ -650,6 +650,9 @@ function commandSegmentsAllowedReason(segments: readonly ExecutableCommandSegmen
   return `All ${segments.length} shell command segments are allowed by GuardMe command policy.`;
 }
 
+// One approval answers the whole call: `timeout 30 tool` fails as the wrapper
+// and as the wrapped command, and a saved allow writes a rule for each segment
+// the prompt lists. A dangerous segment keeps its own prompt and reason.
 function commandSegmentFailureDecision(
   request: PolicyRequest,
   failures: readonly CommandSegmentFailure[],
@@ -657,6 +660,26 @@ function commandSegmentFailureDecision(
 ): PolicyDecision {
   const selectedFailure = selectHighestRiskSegmentFailure(failures);
   const reason = appendAdditionalFailureSummary(selectedFailure.reason, selectedFailure, failures);
+  const decision = segmentFailureDecision(request, selectedFailure, reason, warnedFingerprints);
+  const additionalCommandRules = uniqueStrings(
+    failures
+      .filter((failure) => failure !== selectedFailure)
+      .slice(0, MAX_LISTED_ADDITIONAL_FAILURES)
+      .filter((failure) => failure.kind === "policy-missing" && failure.risk !== "dangerous")
+      .map((failure) => segmentFailureDecision(request, failure, failure.reason, undefined).suggestedCommandRule)
+      .filter((rule): rule is string => rule !== undefined && rule !== decision.suggestedCommandRule),
+  );
+  return additionalCommandRules.length > 0 ? { ...decision, additionalCommandRules } : decision;
+}
+
+const MAX_LISTED_ADDITIONAL_FAILURES = 3;
+
+function segmentFailureDecision(
+  request: PolicyRequest,
+  selectedFailure: CommandSegmentFailure,
+  reason: string,
+  warnedFingerprints: ReadonlySet<string> | undefined,
+): PolicyDecision {
   if (selectedFailure.kind === "low-risk") {
     return coachableDecision({
       request: { ...selectedFailure.request, policyMissingReason: reason },
@@ -1201,7 +1224,7 @@ function appendAdditionalFailureSummary(
   if (additional.length === 0) {
     return reason;
   }
-  const labels = additional.slice(0, 3).map((failure) => redactSensitiveText(failure.segment.normalizedText));
+  const labels = additional.slice(0, MAX_LISTED_ADDITIONAL_FAILURES).map((failure) => redactSensitiveText(failure.segment.normalizedText));
   const suffix = additional.length > labels.length ? ` and ${additional.length - labels.length} more` : "";
   return `${reason} Additional unapproved segment${additional.length === 1 ? "" : "s"}: ${labels.join(", ")}${suffix}.`;
 }

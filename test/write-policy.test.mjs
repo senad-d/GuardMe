@@ -145,6 +145,35 @@ test("persistent command rules refuse secret-like command values", async () => {
   await assert.rejects(access(paths.globalPolicyPath));
 });
 
+test("a saved allow validates every command rule before updating an existing policy", async () => {
+  const root = await mkdtemp(join(tmpdir(), "guardme-write-command-batch-"));
+  const homeDir = join(root, "home");
+  const cwd = join(root, "project");
+  await mkdir(cwd, { recursive: true });
+  const { globalPolicyPath } = resolvePolicyConfigPaths(cwd, homeDir);
+  await mkdir(join(homeDir, ".pi", "agent"), { recursive: true });
+  const original = 'version: 1\n\nallowCommands:\n  - pattern: "acme-existing *" # keep this comment\n';
+  await writeFile(globalPolicyPath, original, "utf8");
+  const options = {
+    cwd, homeDir, scope: "global", decision: "allow-global",
+    request: { toolName: "bash", action: "shell", cwd, command: "nice *", targets: [] },
+  };
+
+  const rejected = await persistUserDecisionRule({ ...options, additionalCommandRules: ["acme-render *", "node script.mjs --token secret-value"] });
+  assert.equal(rejected.saved, false);
+  assert.equal(rejected.diagnostics[0]?.code, "policyWrite.secretCommandRejected");
+  assert.equal(await readFile(globalPolicyPath, "utf8"), original);
+
+  const batch = { ...options, additionalCommandRules: ["acme-render *", "nice *", "acme-render *"] };
+  assert.equal((await persistUserDecisionRule(batch)).saved, true);
+  const { config } = await loadPolicyConfigFile(globalPolicyPath, "global");
+  assert.deepEqual(config.allowCommands.map(({ pattern }) => pattern), ["acme-existing *", "nice *", "acme-render *"]);
+  const saved = await readFile(globalPolicyPath, "utf8");
+  assert.match(saved, /# keep this comment/);
+  assert.match((await persistUserDecisionRule(batch)).reason, /already exists/);
+  assert.equal(await readFile(globalPolicyPath, "utf8"), saved);
+});
+
 test("local policy writes refuse symlinked project config directories", async () => {
   const root = await mkdtemp(join(tmpdir(), "guardme-write-symlink-"));
   const home = join(root, "home");

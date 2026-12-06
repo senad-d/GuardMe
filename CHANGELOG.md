@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.5 - Unreleased
+
+- A saved allow for a compound or wrapped command now writes the primary rule and the additional eligible segment rules shown in the prompt, in one policy update. A saved deny still writes only the primary rule. Wrapped commands remain independently checked.
+
 ## 0.4.4 - Unreleased
 
 - Arithmetic expansion (`$((...))`) stays in its shell word. Trailing arguments and nested commands are checked, and `head -n` no longer treats its count as a file.

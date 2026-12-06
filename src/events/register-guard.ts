@@ -1333,6 +1333,7 @@ export async function persistApprovalRuleIfRequested(
     scope,
     decision: userDecision,
     request: persistenceRequest,
+    additionalCommandRules: policyDecision.additionalCommandRules,
     hardDenied: policyDecision.risk === "hard-denied",
     exactPath: policyDecision.risk === "dangerous",
     reason: `Saved from GuardMe approval decision '${userDecision}'.`,

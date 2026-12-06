@@ -177,6 +177,8 @@ interface PolicyDecisionBase {
   readonly suggestedCommandRule?: string;
   /** The failing shell segment as written, when suggestedCommandRule generalises it. */
   readonly commandSegment?: string;
+  /** Rules for the other unapproved segments of the same command, which one saved allow writes too. */
+  readonly additionalCommandRules?: readonly string[];
 }
 
 export interface AllowPolicyDecision extends PolicyDecisionBase {

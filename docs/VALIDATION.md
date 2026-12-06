@@ -35,7 +35,7 @@ The command above loads only this checkout as an explicit extension, disables di
 Focused approval, agent-mode, and state checks:
 
 ```bash
-node --test test/approval-mode.test.mjs test/approval-ui.test.mjs test/policy-evaluate.test.mjs test/tool-guard.test.mjs test/warning-state.test.mjs
+node --test test/approval-mode.test.mjs test/approval-rules.test.mjs test/approval-ui.test.mjs test/policy-evaluate.test.mjs test/tool-guard.test.mjs test/warning-state.test.mjs
 ```
 
 The RPC e2e includes a deterministic `agent` scenario with duplicate tool calls in one assistant response and an identical retry after Pi emits the next real `turn_start`. It verifies that no approval dialog is requested, one automatic audit record is written, and no YAML rule is created.
@@ -78,7 +78,7 @@ Manual/interactive smoke scenarios for TUI sessions:
 24. Segment-aware starter allows such as `pwd *` and `ls *` allow `pwd && ls -lh`, while `pwd && unknown-tool` blocks as policy-missing and names the missing segment.
 25. Broad validation command allows such as `npm test*` do not approve appended guarded segments, for example `npm test && rm -rf build/*.txt`, `npm test && cat /etc/passwd`, or wrapped denied commands such as `env -- sudo ls`.
 26. Deny command rules catch absolute executable paths and slash-containing arguments, for example `/usr/bin/sudo ls`, `sudo /bin/ls`, `/usr/bin/sudoedit /etc/hosts`, and `chmod 777 /tmp/file`.
-27. Broad `grep`/`ggrep`/`rg`/`find` discovery over a directory containing direct protected descendants blocks, including absolute executable paths and discovery segments appended to another command; each discovery segment checks only its own normalized roots. Direct built-in `grep`/`find` with a safe `glob`/pattern remains allowed, constrained `bash` commands such as `find . -name '*.ts'` may run only when their command segment is allowed, and `find -L` requires exact review or approval because followed symlinks may leave the requested root.
+27. Broad content searches can run in a directory containing protected files, but direct protected-file reads stay blocked. Credential-seeking searches such as `find . -name '*secret*'` require approval. Each discovery segment checks its own roots, and `find -L` requires exact review or approval because followed symlinks may leave the requested root.
 28. Broad destructive shell commands aimed at a directory containing protected metadata block, for example `find . -delete` when `.git` is present or `rm -rf vendor` when a nested `vendor/module/.git` is present.
 29. Exact command allows for compound commands do not approve outside-project path access; for example `rm -rf build && cat /etc/passwd` still blocks instead of turning the outside read into an approved destructive command.
 30. Writing or editing a command-bearing script that invokes `.env`, `~/.aws`, `~/.azure`, SSH keys, cloud CLIs, dangerous commands, or unknown commands blocks before mutation while Insecure edits is off.
@@ -86,3 +86,4 @@ Manual/interactive smoke scenarios for TUI sessions:
 32. Running package-manager scripts such as `npm test`, `npm run test`, `pnpm run build`, `yarn test`, or `bun run test` inspects the relevant `package.json` script and matching `pre*`/`post*` scripts, including cwd/prefix variants such as `npm --prefix packages/app test`, `npm test --prefix packages/app`, `pnpm -C packages/app run build`, `yarn --cwd packages/app test`, and `bun --cwd packages/app run test`; cloud CLIs, credential reads, dangerous commands, and outside-project path access inside those scripts block before execution.
 33. Generic browser/GUI launchers such as `brave ...` or `open -a Brave ...` block as policy-missing on first attempt and require approval on repeat.
 34. With `GUARDME_APPROVAL_MODE=agent` in RPC/JSON/print, the first in-process attempt and same-turn duplicate block, an identical later-turn fingerprint is automatically allowed once, the next execution starts a new block/retry cycle, and state contains `automatic-decision` rather than user `decision` audit records. Restart the child with persisted warning state and verify its first attempt still blocks. Hard denials, explicit deny rules, protected credentials/paths, and outside-project denials must remain blocked across turns.
+35. A repeated policy-missing wrapper call shows its primary rule and any additional eligible rules under `an allow also saves`. `Allow for session` saves both the wrapper and its child when both appear there; a different unapproved child still blocks. `Deny for session` saves only the primary rule.

@@ -57,7 +57,11 @@ export function approvalChoices(risk: PolicyDecision["risk"], scopes: readonly A
 
 /** "Saves: ..." line of the prompt. */
 export function savedRuleSummary(rule: ApprovalRule): string {
-  return rule.scopes.length > 1 ? `Saves: ${rule.pattern} (${rule.covers})` : "Saves: nothing, this request can only be answered once";
+  if (rule.scopes.length <= 1) {
+    return "Saves: nothing, this request can only be answered once";
+  }
+  const also = rule.alsoAllows?.length ? `; an allow also saves: ${rule.alsoAllows.join(", ")}` : "";
+  return `Saves: ${rule.pattern} (${rule.covers})${also}`;
 }
 
 const MAX_APPROVAL_TARGET_WIDTH = 512;
