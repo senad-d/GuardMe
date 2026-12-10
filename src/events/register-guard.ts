@@ -813,7 +813,8 @@ async function evaluateScriptContentInspection(
     if (source.allowCommandDefaultDeny && isCommandDefaultDenyDecision(decision) && !runsCodeFromInput(derived.request.command ?? "")) {
       continue;
     }
-    const handled = await handleScriptCommandDecision(state, ctx, derived.request, decision, source.approvedSegments);
+    const asked = askNowAfterAnApproval(state, derived, decision, source.approvedSegments);
+    const handled = await handleScriptCommandDecision(state, ctx, derived.request, asked, source.approvedSegments);
     if (handled) {
       return block(formatScriptContentBlockReason(source.sourceKind, source.sourcePath, command, handled.reason));
     }
@@ -826,6 +827,28 @@ async function evaluateScriptContentInspection(
   }
 
   return undefined;
+}
+
+// A segment's first sighting is coached and only its retry asks the user. Once the user has
+// approved a segment of this tool call they are at the dialog, so the next unknown segment asks at
+// once: coaching each one costs the agent a rerun of the whole script per segment. Agent approval
+// mode keeps its own first-attempt rule.
+function askNowAfterAnApproval(
+  state: GuardMeSessionState,
+  derived: { readonly request: PolicyRequest; readonly commandClassification: ReturnType<typeof classifyShellCommand> },
+  decision: PolicyDecision,
+  approvedSegments: Set<string> | undefined,
+): PolicyDecision {
+  if (decision.outcome !== "coach" || (approvedSegments?.size ?? 0) === 0 || usesAgentApprovalMode(state)) {
+    return decision;
+  }
+  const retried = evaluatePolicyRequest({
+    policy: state.config.config,
+    request: derived.request,
+    commandClassification: derived.commandClassification,
+    warnedFingerprints: new Set([...currentWarnedFingerprints(state), decision.fingerprint]),
+  });
+  return retried.outcome === "needs-user-decision" ? retried : decision;
 }
 
 // The same segment from the same shell directory asks once per tool call:
