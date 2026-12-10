@@ -27,12 +27,17 @@ export interface StartGuardMeSessionOptions {
   readonly environment?: Readonly<Record<string, string | undefined>>;
 }
 
+/** Emitted on `pi.events` once the session's policy is loaded. A failed start never emits it. */
+export const GUARDME_READY_EVENT = "guardme:ready";
+
 /** Register GuardMe session lifecycle handlers. */
 export function registerLifecycle(pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx) => {
     // Session rules end with the session they were approved in.
     setSessionMemoryPolicy();
-    await startGuardMeSession(ctx, {});
+    const state = await startGuardMeSession(ctx, {});
+    // Pi hides a throwing session_start from other extensions: this is an orchestrator's only proof that the guard started.
+    pi.events?.emit(GUARDME_READY_EVENT, { enabled: state.enabled, degraded: state.degraded });
   });
 
   pi.on("session_shutdown", (_event, ctx) => {

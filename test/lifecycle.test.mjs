@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { EXTENSION_STATUS_KEY } from "../src/constants.ts";
 import { writeGuardMeRuntimeSettings } from "../src/config/runtime-settings.ts";
-import { registerLifecycle, startGuardMeSession, stopGuardMeSession } from "../src/events/register-lifecycle.ts";
+import { GUARDME_READY_EVENT, registerLifecycle, startGuardMeSession, stopGuardMeSession } from "../src/events/register-lifecycle.ts";
 import { getGuardMeSessionState } from "../src/events/session-store.ts";
 import { appendWarningRecord, resolveStatePaths } from "../src/state/warnings.ts";
 
@@ -154,4 +154,20 @@ test("registerLifecycle wires session_start and session_shutdown handlers", asyn
 
   assert.equal(typeof handlers.get("session_start"), "function");
   assert.equal(typeof handlers.get("session_shutdown"), "function");
+});
+
+test("session_start announces a started guard on pi.events, and a failed start announces nothing", async () => {
+  const root = await mkdtemp(join(tmpdir(), "guardme-lifecycle-ready-"));
+  const handlers = new Map();
+  const emitted = [];
+  registerLifecycle({
+    on: (name, handler) => handlers.set(name, handler),
+    events: { emit: (name, data) => emitted.push([name, data]) },
+  });
+
+  await handlers.get("session_start")({}, createContext(root, false).ctx);
+  assert.deepEqual(emitted, [[GUARDME_READY_EVENT, { enabled: true, degraded: false }]]);
+
+  await assert.rejects(handlers.get("session_start")({}, {}));
+  assert.equal(emitted.length, 1);
 });
