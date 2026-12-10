@@ -126,6 +126,16 @@ test("G1: an unresolved variable in a metadata test asks at low risk and the dia
   });
 });
 
+test("a script with several unknown commands asks for all of them in the one retry", async () => {
+  const cwd = await project("guardme-script-one-call-", { "server.sh": "pid=1\nfirst-unknown-tool $pid\nsecond-unknown-tool $pid\nthird-unknown-tool $pid" });
+  await withGuard(cwd, async (run, dialogs) => {
+    assert.ok((await run("sh tests/server.sh"))?.block, "the first sighting is coached, with no dialog");
+    assert.deepEqual(dialogs, []);
+    assert.equal(await run("sh tests/server.sh"), undefined, "the retry runs after its dialogs");
+    assert.equal(dialogs.length, 3);
+  });
+});
+
 test("G1: unresolvable assignments and non-metadata tests keep today's guard", async () => {
   const cwd = await project("guardme-g1-guarded-");
   const outside = outsideRoot("guardme-g1-outside-");

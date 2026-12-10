@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0 - Unreleased
+
+- After the first interactive approval for an inspected script, subsequent commands that still need approval prompt in the same retry instead of making the agent rerun the script for each command. Agent approval mode keeps its existing retry behavior.
+
 ## 0.5.0 - Unreleased
 
 - Emit `guardme:ready` on `pi.events` after session policy initialization, with the guard's `enabled` and `degraded` state. Failed initialization does not emit the event.
