@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0 - Unreleased
+
+- Emit `guardme:ready` on `pi.events` after session policy initialization, with the guard's `enabled` and `degraded` state. Failed initialization does not emit the event.
+
 ## 0.4.5 - Unreleased
 
 - A saved allow for a compound or wrapped command now writes the primary rule and the additional eligible segment rules shown in the prompt, in one policy update. A saved deny still writes only the primary rule. Wrapped commands remain independently checked.
