@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0 - Unreleased
+
+From Mission's potluck run 2026-12-11: one tester script (start the app under test, poll for its port, call it with curl, stop it) took 52 approval prompts, one per line. The same text typed as a command took one.
+
+- A shell script inside the project or the session scratch folder is judged as its text typed as one command: the same rules as a typed command, one decision, at most one prompt. Before, every line needed an exact `allowCommands` rule, so default rules such as `sleep *`, `curl *` and `awk *` did not count and each line asked on its own. A script outside those folders and proposed file content keep the line-by-line check. The scripts a script runs are still inspected.
+- `for ((i=0; i<10; i++))` and `((count++))` are arithmetic, not commands: `i<10` was read as a command `i` with input from a file named `10`. A `$(...)` inside the expression is still checked.
+- A call to a function defined in the same command is judged by its body also when the body starts with a plain `shift` (`show() { local label="$1"; shift; curl "$@"; }`): the arguments left after the shift take the place of `$@`. A `shift` in a branch or loop, `set` and `getopts` keep the call unmapped.
+
 ## 0.6.0 - Unreleased
 
 - After the first interactive approval for an inspected script, subsequent commands that still need approval prompt in the same retry instead of making the agent rerun the script for each command. Agent approval mode keeps its existing retry behavior.

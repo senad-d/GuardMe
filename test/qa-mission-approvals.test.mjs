@@ -55,8 +55,11 @@ test("I15a: a call to a function defined in the command is judged by its body wi
   const define = 'compose() { docker compose -p x "$@"; }; ';
   assert.equal((await decide(`${define}compose port linkbox 3000`, cwd, policy)).outcome, "allow");
   assert.notEqual((await decide(`${define}compose push`, cwd, policy)).outcome, "allow");
-  // shift changes what $1 means, so the call is not mapped onto the body.
-  assert.notEqual((await decide('f() { shift; docker compose -p x port "$1"; }; f a b', cwd, policy)).outcome, "allow");
+  // A plain shift is followed: $1 is then the call's second argument.
+  assert.equal((await decide('f() { shift; docker compose -p x port "$1"; }; f a b', cwd, policy)).outcome, "allow");
+  assert.notEqual((await decide('f() { shift; "$@"; }; f a unknown-tool', cwd, policy)).outcome, "allow");
+  // A shift in a branch drops a number of arguments the call cannot tell, so the call is not mapped onto the body.
+  assert.notEqual((await decide('f() { if true; then shift; fi; docker compose -p x port "$1"; }; f a b', cwd, policy)).outcome, "allow");
 });
 
 test("I15b: the shell no-op guard passes while its substitutions and redirects are still judged", async () => {

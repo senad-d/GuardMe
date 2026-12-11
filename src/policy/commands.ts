@@ -213,6 +213,7 @@ const LOOP_HEADER_CONTROL_WORDS = new Set(["for", "select", "case"]);
 const SHELL_HARD_SEGMENT_BOUNDARY_TOKENS = new Set([";", "&&", "||", "|", "&"]);
 const SHELL_COMMAND_POSITION_BOUNDARY_TOKENS = new Set(["(", "{", "then", "do", "else", "elif", "fi", "done", "esac"]);
 const SHELL_CLOSING_SEGMENT_BOUNDARY_TOKENS = new Set([")", "}"]);
+const ARITHMETIC_COMMAND_POSITION_TOKENS = new Set([";", "&&", "||", "|", "&", "{", "then", "do", "else", "elif", "if", "while", "until", "!"]);
 const OUTPUT_REDIRECTION_TOKENS = new Set([">", ">>", ">|", "1>", "1>>", "1>|", "2>", "2>>", "2>|", "<>", "0<>"]);
 // Read/write redirections must satisfy both read and write path policy.
 const INPUT_REDIRECTION_TOKENS = new Set(["<", "0<", "<>", "0<>"]);
@@ -577,7 +578,9 @@ const SHELL_FUNCTION_NAME = /^[A-Za-z_][A-Za-z0-9_-]*$/u;
 // mapping (shift, set, getopts); a body with those keeps today's path.
 const FUNCTION_POSITIONAL = /\$(?:\{([1-9])\}|([1-9]))/gu;
 const FUNCTION_UNMAPPED_POSITIONAL = /\$(?:#|\{[#@*]|\{[1-9][^}])/u;
-const FUNCTION_POSITIONAL_CHANGERS: ReadonlySet<string> = new Set(["shift", "set", "getopts"]);
+const FUNCTION_POSITIONAL_CHANGERS: ReadonlySet<string> = new Set(["set", "getopts"]);
+// A `shift` in a branch or loop drops a number of arguments the call cannot tell.
+const FUNCTION_BRANCH_WORDS: ReadonlySet<string> = new Set(["if", "case", "for", "while", "until", "select", "&&", "||"]);
 
 interface ShellFunctionDefinitions {
   readonly tokens: readonly string[];
@@ -667,7 +670,18 @@ function compoundCommandEnd(tokens: readonly string[], start: number): number | 
 }
 
 function isExpandableFunctionBody(body: readonly string[]): boolean {
-  return !body.some((token) => FUNCTION_POSITIONAL_CHANGERS.has(token) || FUNCTION_UNMAPPED_POSITIONAL.test(token));
+  if (body.some((token) => FUNCTION_POSITIONAL_CHANGERS.has(token) || FUNCTION_UNMAPPED_POSITIONAL.test(token))) {
+    return false;
+  }
+  // `local label="$1"; shift; curl "$@"`: a plain `shift [n]` statement is followed through.
+  return !body.includes("shift") || (!body.some((token) => FUNCTION_BRANCH_WORDS.has(token)) && splitCommandSegments(body).every((segment) => !segment.includes("shift") || shiftCount(segment) !== undefined));
+}
+
+function shiftCount(segment: readonly string[]): number | undefined {
+  if (segment[0] !== "shift" || segment.length > 2) {
+    return undefined;
+  }
+  return segment.length === 1 ? 1 : /^\d+$/u.test(segment[1] ?? "") ? Number(segment[1]) : undefined;
 }
 
 function functionCallName(segment: readonly string[]): string | undefined {
@@ -687,8 +701,18 @@ function expandFunctionCall(segment: readonly string[], bodies: ReadonlyMap<stri
   const call = segment.slice(index + 1);
   const args = stripRedirectionOperands(call);
   const redirections = call.filter((token, position) => REDIRECTION_TOKENS_WITH_TARGET.has(token) || REDIRECTION_TOKENS_WITH_TARGET.has(call[position - 1] ?? ""));
-  const expanded = body.flatMap((token) => (token === "$@" || token === "$*" ? args : [token.replaceAll(FUNCTION_POSITIONAL, (_match, braced?: string, bare?: string) => args[Number(braced ?? bare) - 1] ?? "")]));
-  return [...splitCommandSegments(expanded), ...(redirections.length > 0 ? [redirections] : [])];
+  let remaining = args;
+  const expanded: (readonly string[])[] = [];
+  for (const statement of splitCommandSegments(body)) {
+    const shifted = shiftCount(statement);
+    if (shifted !== undefined) {
+      remaining = remaining.slice(shifted);
+      continue;
+    }
+    const current = remaining;
+    expanded.push(statement.flatMap((token) => (token === "$@" || token === "$*" ? current : [token.replaceAll(FUNCTION_POSITIONAL, (_match, braced?: string, bare?: string) => current[Number(braced ?? bare) - 1] ?? "")])));
+  }
+  return [...expanded, ...(redirections.length > 0 ? [redirections] : [])];
 }
 
 function segmentsWithFunctionCallsExpanded(definitions: ShellFunctionDefinitions): readonly (readonly string[])[] {
@@ -850,6 +874,9 @@ function advanceShellTokenizer(command: string, state: ShellTokenizerState): voi
   if (consumeUnquotedSubstitution(command, state, character)) {
     return;
   }
+  if (consumeArithmeticCommand(command, state, character)) {
+    return;
+  }
   if (consumeShellOperatorToken(command, state, character)) {
     return;
   }
@@ -968,6 +995,31 @@ function consumeUnquotedSubstitution(command: string, state: ShellTokenizerState
   }
   state.current += command.slice(state.index, endIndex + 1);
   state.index = endIndex + 1;
+  return true;
+}
+
+// `for ((i=0; i<10; i++))` and `((count++))` evaluate arithmetic and run no command: the
+// `<` is a comparison, not a redirect, and the `;` separate expressions, not commands. The
+// expression stays one word (a `$(...)` inside it is still checked as its own segment), and
+// the command or loop header is judged as the no-op `: ((...))`. Only a matched `))` counts:
+// `((a); b)` is a subshell in a subshell.
+function consumeArithmeticCommand(command: string, state: ShellTokenizerState, character: string): boolean {
+  if (state.quote || state.current !== "" || character !== "(" || command[state.index + 1] !== "(") {
+    return false;
+  }
+  const previous = state.tokens.at(-1);
+  if (previous !== undefined && previous !== "for" && !ARITHMETIC_COMMAND_POSITION_TOKENS.has(previous)) {
+    return false;
+  }
+  const parsed = readBalancedParenthesizedSubcommand(command, state.index + 2);
+  if (!parsed || command[parsed.endIndex + 1] !== ")") {
+    return false;
+  }
+  if (previous === "for") {
+    state.tokens.pop();
+  }
+  state.tokens.push(":", command.slice(state.index, parsed.endIndex + 2));
+  state.index = parsed.endIndex + 2;
   return true;
 }
 
