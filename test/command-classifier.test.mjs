@@ -553,6 +553,18 @@ test("an unquoted substitution stays inside the outer command's segment", () => 
   assert.equal(classifyShellCommand("find $(cat dir.txt) -delete").primaryAction, "delete");
 });
 
+test("an arithmetic command or for-loop header runs no command, and a substitution inside it is still judged", () => {
+  const segments = (command) => extractExecutableCommandSegments(command).map((part) => [part.sourceKind, part.commandName, part.normalizedText]);
+  assert.deepEqual(segments("for ((try=0; try<100; try++)); do sleep 0.05; done").map(([, name]) => name), [":", "sleep"]);
+  assert.deepEqual(classifyShellCommand("for ((try=0; try<100; try++)); do sleep 0.05; done").targetPaths, []);
+  assert.deepEqual(segments("((count++)); ls").map(([, name]) => name), [":", "ls"]);
+  assert.deepEqual(segments("if ((n > 3)); then ls; fi").map(([, name]) => name), [":", "ls"]);
+  assert.equal(classifyShellCommand("((x = $(rm -rf build)))").primaryAction, "delete");
+  assert.equal(classifyShellCommand("for ((i=$(rm -rf build); i<3; i++)); do :; done").primaryAction, "delete");
+  // A subshell in a subshell is not arithmetic.
+  assert.equal(classifyShellCommand("((rm -rf build); ls)").primaryAction, "delete");
+});
+
 test("arithmetic expansion is a word, not a command boundary", () => {
   const segments = (command) => extractExecutableCommandSegments(command).map((part) => [part.sourceKind, part.commandName, part.normalizedText]);
   assert.deepEqual(segments("echo $((1+2)) done"), [["top-level", "echo", 'echo "$((1+2))" done']]);

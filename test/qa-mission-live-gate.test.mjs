@@ -112,27 +112,28 @@ test("G1: a variable resolved to an in-project path passes test, cd and script r
   });
 });
 
-test("G1: an unresolved variable in a metadata test asks at low risk and the dialog starts on Allow once", async () => {
+test("G1: an unresolved variable in a metadata test asks at low risk where every line needs an exact rule", async () => {
   const cwd = await project("guardme-g1-unresolved-", { "loop.sh": 'for x in scripts/hello.sh; do\n  test -x "$x"\ndone' });
   for (const command of ['test -x "$x"', '[ -f "$x" ]', "[[ -d ${x}/sub ]]", 'test ! -e "$x"']) {
     const decision = await scriptSegment(command, cwd);
     assert.notEqual(decision.outcome, "allow", command);
     assert.equal(decision.risk, "low", command);
   }
+  // The agent's own script is judged as its text typed as a command, which this loop passes.
   await withGuard(cwd, async (run, dialogs) => {
-    assert.ok((await run("sh tests/loop.sh"))?.block, "first sighting is coached");
     assert.equal(await run("sh tests/loop.sh"), undefined);
-    assert.deepEqual(dialogs, ["allow-once"]);
+    assert.equal(await run('for x in scripts/hello.sh; do\n  test -x "$x"\ndone'), undefined);
+    assert.deepEqual(dialogs, []);
   });
 });
 
-test("a script with several unknown commands asks for all of them in the one retry", async () => {
+test("a script with several unknown commands asks for all of them in one dialog", async () => {
   const cwd = await project("guardme-script-one-call-", { "server.sh": "pid=1\nfirst-unknown-tool $pid\nsecond-unknown-tool $pid\nthird-unknown-tool $pid" });
   await withGuard(cwd, async (run, dialogs) => {
     assert.ok((await run("sh tests/server.sh"))?.block, "the first sighting is coached, with no dialog");
     assert.deepEqual(dialogs, []);
-    assert.equal(await run("sh tests/server.sh"), undefined, "the retry runs after its dialogs");
-    assert.equal(dialogs.length, 3);
+    assert.equal(await run("sh tests/server.sh"), undefined, "the retry runs after its dialog");
+    assert.equal(dialogs.length, 1);
   });
 });
 
@@ -146,9 +147,13 @@ test("G1: unresolvable assignments and non-metadata tests keep today's guard", a
     assert.notEqual(decision.outcome, "allow", command);
     assert.notEqual(decision.risk, "low", command);
   }
+  await writeScript(join(cwd, "tests", "runs-outside.sh"), `#!/bin/sh\ntarget=${outside}/x.sh\n"$target"\n`);
   await withGuard(cwd, async (run) => {
-    const result = await run("sh tests/outside.sh");
-    assert.ok(result?.block, "a variable resolving outside the project stays guarded");
+    // A metadata test of an outside path passes as the typed command does; running the outside script does not.
+    assert.equal(await run("sh tests/outside.sh"), undefined);
+    assert.equal(await run(`test -x ${outside}/x.sh`), undefined);
+    const result = await run("sh tests/runs-outside.sh");
+    assert.ok(result?.block, "a variable resolving to a script outside the project stays guarded");
     assert.match(result.reason, /x\.sh/);
   });
 });
@@ -454,5 +459,79 @@ test("rules: a saved command rule holds whatever its output redirect, and the re
     for (const command of ["cowsay hi > /etc/guardme-test.log", "cowsay hi > .env", "cowsay hi > ~/.ssh/config", "cowsay bye > out.log"]) {
       assert.notEqual(await decide(command), "allow", command);
     }
+  });
+});
+
+// Mission potluck run 2026-12-11: one tester script (start the app under test, poll for its
+// port, call it with curl, stop it) took 52 approval dialogs, one per line.
+const POTLUCK_API_QA = String.raw`#!/usr/bin/env bash
+set -euo pipefail
+scratch="$TMPDIR/tester-api-qa"
+mkdir -m 700 "$scratch"
+HOST=localhost PORT=0 POTLUCK_FILE="$scratch/events.json" setsid npm start > "$scratch/server.log" 2>&1 &
+server=$!
+cleanup() {
+  kill -TERM -- "-$server" 2>/dev/null || true
+  wait "$server" 2>/dev/null || true
+}
+trap cleanup EXIT
+for ((try=0; try<100; try++)); do
+  port=$(awk '/^Potluck listening on port / { print $5 }' "$scratch/server.log")
+  if [[ -n "$port" ]]; then break; fi
+  sleep 0.05
+done
+cat "$scratch/server.log"
+[[ -n "$port" ]]
+list="http://localhost:$port/api/events"
+owner=$(printf '%043d' 0)
+dish='550e8400-e29b-41d4-a716-446655440000'
+json='Content-Type: application/json'
+create='{"title":"Tea","date":"2000-02-29","place":"Kitchen"}'
+
+show() {
+  local label="$1"
+  shift
+  printf '\n=== %s ===\n' "$label"
+  curl -sS -i --max-time 5 "$@"
+  printf '\n'
+}
+
+curl -sS --max-time 5 -D "$scratch/headers" -o "$scratch/body" -H "$json" --data "$create" "$list"
+cat "$scratch/headers" "$scratch/body"
+event=$(jq -er '.id' "$scratch/body")
+board="$list/$event"
+dishes="$board/dishes"
+show 'POST /api/events: missing fields' -H "$json" --data '{"title":"Tea"}' "$list"
+show 'GET /api/events/{id}: wrong method' -X PUT "$board"
+claim=$(jq -cn --arg id "$dish" --arg token "$owner" '{id:$id,name:"Soup",removeToken:$token}')
+show 'POST dishes: unknown category' -H "$json" --data "$(jq -c '.category="snacks"' <<< "$claim")" "$dishes"
+show 'POST dishes: concurrent a' -H "$json" --data "$claim" "$dishes" > "$scratch/side.log" 2>&1 &
+a=$!
+wait "$a"
+show 'DELETE dish: owner removes' -X DELETE -H "Authorization: Bearer $owner" "$dishes/$dish"
+`;
+
+test("potluck: a tester's start-call-stop script in the session scratch folder runs without a dialog", async () => {
+  const cwd = await project("guardme-potluck-");
+  await withSessionTmpdir(async (sessionTmp) => {
+    await writeScript(join(sessionTmp, "tester-api-qa.sh"), POTLUCK_API_QA);
+    await withGuard(cwd, async (run, dialogs) => {
+      const result = await run('bash "$TMPDIR/tester-api-qa.sh" > "$TMPDIR/tester-api-qa.log" 2>&1');
+      assert.equal(result, undefined, result?.reason);
+      assert.deepEqual(dialogs, []);
+    });
+  });
+});
+
+test("an own script is judged like the typed command: a dangerous line still asks, once, and an outside delete is refused", async () => {
+  const cwd = await project("guardme-own-script-", { "clean.sh": "sleep 0.01\nfind scripts -delete", "wipe.sh": "sleep 0.01\nrm -rf /var/lib/guardme-not-ours" });
+  await withGuard(cwd, async (run, dialogs) => {
+    assert.ok((await run("sh tests/clean.sh"))?.block, "the first sighting is coached");
+    assert.equal(await run("sh tests/clean.sh"), undefined, "the retry runs after its one dialog");
+    assert.equal(dialogs.length, 1);
+    assert.notEqual(dialogs[0], "allow-once", "a dangerous dialog does not start on Allow");
+    assert.match((await run("sh tests/wipe.sh"))?.reason ?? "", /Outside-project delete/);
+    assert.match((await run("sh tests/wipe.sh"))?.reason ?? "", /Outside-project delete/);
+    assert.equal(dialogs.length, 1);
   });
 });

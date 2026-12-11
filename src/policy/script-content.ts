@@ -645,6 +645,11 @@ function normalizeCommand(command: string): string {
   return collapseWhitespace(command.trim());
 }
 
+/** Shell text by its shebang, its extension, or the shell that runs it (`sh x`). */
+export function isShellScript(pathValue: string, content: string, shellHint: boolean): boolean {
+  return shellHint || hasShellShebang(content) || isShellPath(pathValue);
+}
+
 function hasShellShebang(content: string): boolean {
   const firstLine = splitLines(content)[0] ?? "";
   if (!firstLine.startsWith("#!")) {
