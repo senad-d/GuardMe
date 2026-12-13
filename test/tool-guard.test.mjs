@@ -1060,6 +1060,41 @@ test("scratch under $TMPDIR and the project's Gradle wrapper pass the full guard
   }
 });
 
+test("loop-dependent write paths stay unresolved in the full guard", async (t) => {
+  const { ctx } = await createGuardContext();
+  t.after(() => stopGuardMeSession(ctx));
+  const call = (command) => evaluateGuardedToolCall({ toolName: "bash", input: { command } }, ctx);
+  assert.equal(await call("echo x > run-1.log"), undefined);
+  const decision = await call('for i in 1 2 3; do echo x > "run-$i.log"; done');
+  assert.equal(decision?.block, true);
+  assert.match(decision.reason, /write the path literally/);
+});
+
+test("null output does not skip script inspection or allow input redirections", async (t) => {
+  const { cwd, ctx } = await createGuardContext();
+  t.after(() => stopGuardMeSession(ctx));
+  const call = (command) => evaluateGuardedToolCall({ toolName: "bash", input: { command } }, ctx);
+  await writeFile(join(cwd, "check.sh"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
+  await writeFile(join(cwd, "env-check.sh"), "#!/bin/sh\nprintenv\n", { mode: 0o755 });
+  assert.equal(await call("./check.sh > /dev/null"), undefined);
+  assert.equal(await call("./check.sh 2>>/dev/null"), undefined);
+  assert.equal((await call("./check.sh < /dev/null"))?.block, true);
+  assert.equal((await call("./check.sh > .env"))?.block, true);
+  assert.equal((await call("./env-check.sh > /dev/null"))?.block, true);
+});
+
+test("an explicit path deny still blocks output to the null device", async (t) => {
+  const { ctx } = await createGuardContext({
+    globalPolicy: 'version: 1\ndenyPaths:\n  - pattern: /dev/null\n    actions: [write]\n',
+  });
+  t.after(() => stopGuardMeSession(ctx));
+  for (const command of ["echo ok > /dev/null", "sh -c 'echo ok' 2>/dev/null", "pdftotext -v > /dev/null"]) {
+    const result = await evaluateGuardedToolCall({ toolName: "bash", input: { command } }, ctx);
+    assert.equal(result?.block, true, command);
+    assert.match(result.reason, /Path denied/, command);
+  }
+});
+
 test("persisted warnings fail closed with bounded guidance in auto RPC mode without calling UI", async () => {
   const { home, cwd, ctx } = await createGuardContext({ environment: {} });
   const statePaths = resolveStatePaths(cwd, home);

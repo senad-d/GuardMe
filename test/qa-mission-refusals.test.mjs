@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -113,7 +113,7 @@ test("TMPDIR narrowed beneath itself still resolves, any other TMPDIR assignment
 });
 
 test("coaching tells the agent to ask the user by retrying the identical call", async () => {
-  const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command: "pdftotext -v" } }, cwd);
+  const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command: "colmap help" } }, cwd);
   const decision = evaluatePolicyRequest({ policy, ...mapped });
   assert.equal(decision.outcome, "coach");
   assert.match(decision.guidance, /retry this exact call unchanged/);
@@ -125,4 +125,47 @@ test("an outside-project refusal of an unresolved variable says how to write the
   const decision = evaluatePolicyRequest({ policy, ...mapped });
   assert.equal(decision.outcome, "deny");
   assert.match(decision.reason, /write the path literally/);
+});
+
+test("built-in probe rules do not approve other modes or commands that open files", async () => {
+  await assertOutcomes("allow", [
+    "ip -json link show",
+    "pstree",
+    "pstree -p",
+    "lsb_release -ds",
+    "xrandr --query",
+    "fc-match",
+    "pdfinfo -v",
+    "pdftotext -v",
+  ]);
+  await assertOutcomes("coach", [
+    "ip link set lo up",
+    "xrandr --output x --off",
+    "pstree -a",
+    "lsb_release --help",
+    "fc-match Palatino",
+    "pdfinfo a.pdf",
+    "pdftotext -layout a.pdf -",
+    "pdftotext a.pdf out.txt",
+    'identify -format "%w x %h" docs/a.png',
+    "bzip2 a.txt",
+    "bunzip2 -k a.bz2",
+  ]);
+  await assertOutcomes("deny", ["pdftotext -v > .env", "xrandr --query > .pi/guardme.yaml"]);
+});
+
+test("credential filenames remain protected in documents and logs", async () => {
+  for (const path of ["docs/credentials.md", "notes/tokens.html", `${T}/review-secrets.log`]) {
+    assert.equal(await outcome("", { toolName: "read", input: { path } }), "deny", path);
+  }
+  assert.equal(await outcome("cat secrets/notes.md"), "deny");
+});
+
+test("scratch mutations still scan for protected descendants", async () => {
+  const directory = join(T, "copy");
+  await mkdir(join(directory, "config"), { recursive: true });
+  await writeFile(join(directory, "config", ".env"), "");
+  await mkdir(join(T, "plain"));
+  assert.equal(await outcome(`rm -rf ${T}/plain`), "allow");
+  await assertOutcomes("deny", [`rm -rf ${directory}`, `mv ${directory} ${T}/renamed`]);
 });

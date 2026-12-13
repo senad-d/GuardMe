@@ -1185,6 +1185,21 @@ function codePointEscapeValue(
 }
 
 function classifySegment(rawCommand: string, segmentTokens: readonly string[], depth: number): SegmentClassification {
+  const result = classifyExecutableSegment(rawCommand, segmentTokens, depth);
+  if (!segmentTokens.includes("/dev/null") || !extractOutputRedirectionTargets(segmentTokens).some(isNullOutputSink)) {
+    return result;
+  }
+  // Discarding output adds no risk, but the write still goes through path policy.
+  const sink = "/dev/null";
+  return {
+    ...result,
+    targetPaths: uniqueStrings([...result.targetPaths, sink]),
+    pathAccesses: uniquePathAccesses([...result.pathAccesses, { rawPath: sink, action: "write" }]),
+    actions: uniquePolicyActions([...result.actions, "write"]),
+  };
+}
+
+function classifyExecutableSegment(rawCommand: string, segmentTokens: readonly string[], depth: number): SegmentClassification {
   const unwrapped = unwrapExecutable(segmentTokens);
   if (unwrapped.innerCommand) {
     const inner = withPriority(classifyShellCommandInternal(unwrapped.innerCommand, depth + 1));
@@ -3475,7 +3490,7 @@ function trimTrailingSlashes(value: string): string {
   return value.slice(0, endIndex);
 }
 
-function isNullOutputSink(target: string): boolean {
+export function isNullOutputSink(target: string): boolean {
   return target === "/dev/null";
 }
 

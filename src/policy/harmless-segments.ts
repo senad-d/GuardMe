@@ -1,9 +1,9 @@
-import { tokenizeShellCommand, type ExecutableCommandSegment } from "./commands.ts";
+import { isNullOutputSink, tokenizeShellCommand, type ExecutableCommandSegment } from "./commands.ts";
 
 // Plain POSIX built-ins and in-project script runs pass without an
 // allowCommands rule, including inside inspected scripts where every other
 // segment needs an exact rule (Mission QA 2026-11-09, F2/F16). Each check is
-// narrow: no file redirection, no unresolved path, nothing outside the project
+// narrow: no file redirection except discarding output, no unresolved path, nothing outside the project
 // or the session TMPDIR (Mission live gate 2026-11-09, G2), nothing in .git. Path protections and deny rules run before this check, and a
 // script run here still has its own content inspected by the guard.
 
@@ -16,13 +16,14 @@ const SHELL_WRAPPERS: ReadonlySet<string> = new Set(["sh", "bash", "zsh"]);
 const FD_DUPLICATION = /^\d?>&$/u;
 const FD_NUMBER = /^\d$/u;
 const REDIRECTION_START = /^(?:\d*|&)[<>]/u;
+const NULL_OUTPUT_REDIRECTION = /^[12]?>(?:[>|])?$/u;
 const UNRESOLVED_PATH = /[$`~*?[\]{}]/u;
 
 export function isHarmlessShellSegment(segment: ExecutableCommandSegment, resolveProjectPath: ProjectPathResolver): boolean {
   if (segment.hardDenied || segment.dangerous || segment.requiresUserDecision || segment.credentialAccess) {
     return false;
   }
-  const tokens = tokenizeShellCommand(segment.normalizedText);
+  const tokens = withoutNullOutputRedirections(tokenizeShellCommand(segment.normalizedText));
   if (hasFileRedirection(tokens)) {
     return false;
   }
@@ -44,10 +45,24 @@ export function isHarmlessShellSegment(segment: ExecutableCommandSegment, resolv
   return isProjectScriptRun(name, args, resolveProjectPath);
 }
 
-// `>&2` and `2>&1` duplicate descriptors and write no file; every other
-// redirection keeps the normal write and path checks.
+// `>&2` and `2>&1` duplicate descriptors; remaining file redirections
+// keep the normal write and path checks.
 function hasFileRedirection(tokens: readonly string[]): boolean {
   return tokens.some((token, index) => (FD_DUPLICATION.test(token) ? !FD_NUMBER.test(tokens[index + 1] ?? "") : REDIRECTION_START.test(token)));
+}
+
+// Ignore only stdout/stderr writes to the literal null sink, not inputs or here-documents.
+function withoutNullOutputRedirections(tokens: readonly string[]): readonly string[] {
+  const kept: string[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index] ?? "";
+    if (NULL_OUTPUT_REDIRECTION.test(token) && isNullOutputSink(tokens[index + 1] ?? "")) {
+      index += 1;
+    } else {
+      kept.push(token);
+    }
+  }
+  return kept;
 }
 
 function withoutFdDuplications(tokens: readonly string[]): readonly string[] {

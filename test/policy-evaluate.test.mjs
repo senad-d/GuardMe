@@ -34,7 +34,7 @@ function shellRequest(cwd, command) {
       action: classified.primaryAction,
       cwd,
       command,
-      targets: classified.targetPaths.map((target) => ({ kind: "path", raw: target })),
+      targets: classified.pathAccesses.map(({ rawPath, action }) => ({ kind: "path", raw: rawPath, action })),
       riskHint: classified.risk,
     },
     classified,
@@ -742,6 +742,7 @@ test("wildcard command allows do not bypass protected paths or dangerous command
       { pattern: "find *", reason: "allow find" },
       { pattern: "echo *", reason: "allow echo" },
     ],
+    allowPaths: [{ pattern: "/dev/null", actions: ["write"] }],
     dangerousCommands: [{ pattern: "rm -rf *", reason: "dangerous cleanup" }],
   });
 

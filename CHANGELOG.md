@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.2 - Unreleased
+
+- Discarding stdout or stderr via a literal output redirect to `/dev/null` no longer requires a rule for an otherwise harmless built-in or project script. Input redirections and script inspection remain guarded.
+- Allow specific read-only probes: `ip -json link show`, `pstree`, `pstree -p`, `lsb_release -ds`, `xrandr --query`, `fc-match`, `pdfinfo -v`, and `pdftotext -v`. Other argument forms retain the usual policy checks.
+
 ## 0.7.1 - Unreleased
 
 - A shell comment (an unquoted `#` that starts a word, to the end of the line) is no longer a command segment. Multi-line commands with comment lines asked to approve each comment as an unclassified segment. `a#b`, `"#"`, `\#` and `${#x}` stay part of their word.

@@ -21,9 +21,11 @@ import {
   detectLocalScriptExecutions,
   extractExecutableCommandSegments,
   type CommandClassification,
+  type CommandPathAccess,
   type ExecutableCommandSegment,
   classifyShellCommand,
   isEnvAssignment,
+  isNullOutputSink,
   segmentRunsCodeFromInput,
   tokenizeShellCommand,
   withoutOutputRedirections,
@@ -306,7 +308,7 @@ function isHarmlessReadOnlySegment(segment: ExecutableCommandSegment, command: C
   // `./run.sh > "$TMPDIR/run.log" 2>&1`: when every write lands inside the
   // project or the session TMPDIR, the segment is judged with its redirects removed.
   const accesses = [...(command?.pathAccesses ?? []), ...segment.classification.pathAccesses];
-  if (!accesses.every((access) => access.action === "read" || access.action === "list" || isAllowedRootWrite(request, access.rawPath))) {
+  if (!accesses.every((access) => access.action === "read" || access.action === "list" || isNullOutputAccess(access) || isAllowedRootWrite(request, access.rawPath))) {
     return false;
   }
   const withoutRedirects = extractExecutableCommandSegments(withoutOutputRedirections(segment.normalizedText));
@@ -354,9 +356,13 @@ const HARMLESS_SHELL_SEGMENT_RULE: MatchedRule = {
 };
 
 // `printf x &> out` keeps its redirect only in the whole-command
-// classification, so any write there keeps every segment on the normal path.
+// classification, so any real file write keeps every segment on the normal path.
 function commandWritesPaths(command: CommandClassification | undefined): boolean {
-  return command?.pathAccesses.some((access) => access.action !== "read" && access.action !== "list") ?? false;
+  return command?.pathAccesses.some((access) => access.action !== "read" && access.action !== "list" && !isNullOutputAccess(access)) ?? false;
+}
+
+function isNullOutputAccess(access: CommandPathAccess): boolean {
+  return access.action === "write" && isNullOutputSink(access.rawPath);
 }
 
 // Resolves a segment operand through the request's normalized targets, which

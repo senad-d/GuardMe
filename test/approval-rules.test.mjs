@@ -90,12 +90,12 @@ test("a path approval saves the directory inside the project and the exact path 
 test("allow for session covers later commands of the same kind and writes no file", async () => {
   const { ctx, cwd, root, prompts } = await startSession("Allow for session");
 
-  assert.equal((await evaluateGuardedToolCall(bash("pdftotext -v"), ctx))?.block, true);
-  assert.equal(await evaluateGuardedToolCall(bash("pdftotext -v"), ctx), undefined);
-  assert.equal(await evaluateGuardedToolCall(bash("pdftotext -layout a.pdf"), ctx), undefined);
+  assert.equal((await evaluateGuardedToolCall(bash("acme-pdf -v"), ctx))?.block, true);
+  assert.equal(await evaluateGuardedToolCall(bash("acme-pdf -v"), ctx), undefined);
+  assert.equal(await evaluateGuardedToolCall(bash("acme-pdf -layout a.pdf"), ctx), undefined);
 
   assert.equal(prompts.length, 1);
-  assert.match(prompts[0].title, /Saves: pdftotext \* \(every pdftotext command\)/);
+  assert.match(prompts[0].title, /Saves: acme-pdf \* \(every acme-pdf command\)/);
   assert.equal(prompts[0].options[0], "Deny once");
   const paths = resolvePolicyConfigPaths(cwd, join(root, "home"));
   await assert.rejects(readFile(paths.localPolicyPath, "utf8"));
@@ -103,7 +103,7 @@ test("allow for session covers later commands of the same kind and writes no fil
   const record = getGuardMeSessionState().warnings.records.findLast((entry) => entry.type === "decision");
   assert.deepEqual(
     { decision: record.decision, persistedTo: record.persistedTo, toolName: record.toolName, target: record.target, rule: record.rule },
-    { decision: "allow-session", persistedTo: "session", toolName: "bash", target: "pdftotext -v", rule: "pdftotext *" },
+    { decision: "allow-session", persistedTo: "session", toolName: "bash", target: "acme-pdf -v", rule: "acme-pdf *" },
   );
   stopGuardMeSession(ctx);
 });
@@ -111,10 +111,10 @@ test("allow for session covers later commands of the same kind and writes no fil
 test("a compound command shows the blocked part apart from the whole command", async () => {
   const { ctx, prompts } = await startSession("Deny once");
 
-  await evaluateGuardedToolCall(bash("pwd && pdftotext -v"), ctx);
-  await evaluateGuardedToolCall(bash("pwd && pdftotext -v"), ctx);
+  await evaluateGuardedToolCall(bash("pwd && acme-pdf -v"), ctx);
+  await evaluateGuardedToolCall(bash("pwd && acme-pdf -v"), ctx);
 
-  assert.match(prompts[0].title, /Target: pwd && pdftotext -v\nBlocked part: pdftotext -v\n/);
+  assert.match(prompts[0].title, /Target: pwd && acme-pdf -v\nBlocked part: acme-pdf -v\n/);
   stopGuardMeSession(ctx);
 });
 
@@ -122,8 +122,9 @@ test("a rule another agent saves in the shared session file applies without a re
   const sessionPolicy = join(await mkdtemp(join(tmpdir(), "guardme-session-file-")), "guard-session.yaml");
   const { ctx, prompts } = await startSession("Deny for session", { GUARDME_SESSION_POLICY: sessionPolicy });
 
-  await writeFile(sessionPolicy, 'version: 1\n\nallowCommands:\n  - pattern: "pdftotext *"\n', "utf8");
-  assert.equal(await evaluateGuardedToolCall(bash("pdftotext -v"), ctx), undefined);
+  assert.equal((await evaluateGuardedToolCall(bash("acme-pdf -v"), ctx))?.block, true);
+  await writeFile(sessionPolicy, 'version: 1\n\nallowCommands:\n  - pattern: "acme-pdf *"\n', "utf8");
+  assert.equal(await evaluateGuardedToolCall(bash("acme-pdf -v"), ctx), undefined);
 
   await evaluateGuardedToolCall(bash("acme-fonts"), ctx);
   await evaluateGuardedToolCall(bash("acme-fonts"), ctx);

@@ -144,7 +144,7 @@ test("classification precedence preserves guarded policy boundary decisions", ()
   assert.equal(discardedStderr.risk, "low");
   assert.equal(discardedStderr.dangerous, false);
   assert.equal(discardedStderr.requiresUserDecision, false);
-  assert.deepEqual(discardedStderr.targetPaths, ["src"]);
+  assert.deepEqual(discardedStderr.targetPaths, ["src", "/dev/null"]);
 
   const redirectedDelete = classifyShellCommand("find . -delete 2>/dev/null");
   assert.equal(redirectedDelete.primaryAction, "delete");
@@ -220,7 +220,8 @@ test("classifications preserve each path access through compounds and redirectio
     ["trap 'cat file' EXIT > file", ["read:file", "write:file"]],
     ['cat "a b"; { echo hi; } >> "a b"', ["read:a b", "write:a b"]],
     ["echo $(cat file) > output", ["read:file", "write:output"]],
-    ["cat file 2>/dev/null", ["read:file"]],
+    ["cat file 2>/dev/null", ["read:file", "write:/dev/null"]],
+    ["sh -c 'cat file' > /dev/null", ["read:file", "write:/dev/null"]],
   ]) {
     const classified = classifyShellCommand(command);
     assert.deepEqual(classified.pathAccesses.map((access) => `${access.action}:${access.rawPath}`).sort(), expected, command);
