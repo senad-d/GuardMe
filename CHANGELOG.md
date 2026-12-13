@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1 - Unreleased
+
+- A shell comment (an unquoted `#` that starts a word, to the end of the line) is no longer a command segment. Multi-line commands with comment lines asked to approve each comment as an unclassified segment. `a#b`, `"#"`, `\#` and `${#x}` stay part of their word.
+
 ## 0.7.0 - Unreleased
 
 From Mission's potluck run 2026-12-11: one tester script (start the app under test, poll for its port, call it with curl, stop it) took 52 approval prompts, one per line. The same text typed as a command took one.

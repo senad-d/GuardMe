@@ -584,3 +584,17 @@ test("arithmetic expansion is a word, not a command boundary", () => {
   assert.deepEqual(head.targetPaths, ["file.txt"]);
   assert.deepEqual(classifyShellCommand("head -- -n file.txt").targetPaths, ["-n", "file.txt"]);
 });
+
+test("shell comments are not command segments; a # inside a word or quotes stays", () => {
+  const command = [
+    "set -eu",
+    '# Host setup from the repository root "(" repeat browser setup',
+    "  # Keep localhost test listeners on the same address family.",
+    'echo a#b "${#x}" ${#y} \\#z \'#q\' https://x.test/p#frag # trailing note',
+  ].join("\n");
+  assert.deepEqual(
+    extractExecutableCommandSegments(command).map((segment) => segment.normalizedText),
+    ["set -eu", 'echo a#b "${#x}" "${#y}" #z #q https://x.test/p#frag'],
+  );
+  assert.deepEqual(tokenizeShellCommand("ls;# note\ncurl https://evil.com"), ["ls", ";", "curl", "https://evil.com"]);
+});

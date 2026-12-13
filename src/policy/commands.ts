@@ -681,7 +681,11 @@ function shiftCount(segment: readonly string[]): number | undefined {
   if (segment[0] !== "shift" || segment.length > 2) {
     return undefined;
   }
-  return segment.length === 1 ? 1 : /^\d+$/u.test(segment[1] ?? "") ? Number(segment[1]) : undefined;
+  if (segment.length === 1) {
+    return 1;
+  }
+  const count = segment[1] ?? "";
+  return /^\d+$/u.test(count) ? Number(count) : undefined;
 }
 
 function functionCallName(segment: readonly string[]): string | undefined {
@@ -868,6 +872,9 @@ function advanceShellTokenizer(command: string, state: ShellTokenizerState): voi
   if (consumeShellWhitespace(state, character)) {
     return;
   }
+  if (consumeShellComment(command, state, character)) {
+    return;
+  }
   if (consumeAnsiCQuotePrefix(command, state, character)) {
     return;
   }
@@ -954,6 +961,18 @@ function consumeShellWhitespace(state: ShellTokenizerState, character: string): 
   }
   pushShellTokenizerCurrent(state);
   state.index += 1;
+  return true;
+}
+
+// `# note` runs nothing: an unquoted `#` that starts a word skips to the end of
+// the line. `a#b`, `"#"`, `\#` and `${#x}` stay part of their word.
+function consumeShellComment(command: string, state: ShellTokenizerState, character: string): boolean {
+  if (state.quote || character !== "#" || state.current !== "" || state.quotedWord) {
+    return false;
+  }
+  while (state.index < command.length && !isShellLineSeparator(command[state.index] ?? "")) {
+    state.index += 1;
+  }
   return true;
 }
 
