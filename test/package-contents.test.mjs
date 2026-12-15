@@ -88,6 +88,17 @@ test("the checker rejects the reserved task tree without rejecting similarly nam
   assert.deepEqual(findPackageViolations([...guides, path]), [{ file: path, label: "working plans" }]);
 });
 
+test("the checker reports working plans alongside legacy violations without rejecting an allowed guide", async () => {
+  const findPackageViolations = await importChecker();
+  const plan = "docs/plans/25-plan.yaml";
+  const spec = "specs/spec-architecture.md";
+
+  assert.deepEqual(findPackageViolations([plan, "docs/plans-overview.md", spec]), [
+    { file: plan, label: "working plans" },
+    { file: spec, label: "planning specs" },
+  ]);
+});
+
 test("the checker retains existing forbidden classes and its CLI fails on a violation", async (t) => {
   // Admit one real document on purpose. The checker must enforce the boundary even when files does not.
   const { cwd, env } = packWorkspace(t, [taskPlan]);
