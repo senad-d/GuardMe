@@ -124,6 +124,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.coverage.outputs.artifact_id }}
           digest-mismatch: error
+          skip-decompress: true
           path: ${{ runner.temp }}/sonar-lcov
 
       - name: Verify and install coverage report
@@ -137,15 +138,33 @@ jobs:
           report_dir="$RUNNER_TEMP/sonar-lcov"
           report="$report_dir/lcov.info"
           shopt -s dotglob nullglob
-          entries=("$report_dir"/*)
-          if [[ -L "$report_dir" || ${#entries[@]} -ne 1 || ! -f "$report" || -L "$report" ||
-                ! -s "$report" || "$(stat -c %h -- "$report")" != 1 ]]; then
-            echo 'Coverage artifact must contain exactly one nonempty regular lcov.info without links.' >&2
+          archives=("$report_dir"/*)
+          if [[ -L "$report_dir" || ${#archives[@]} -ne 1 || ! -f "${archives[0]}" || -L "${archives[0]}" ||
+                ! -s "${archives[0]}" || "$(stat -c %h -- "${archives[0]}")" != 1 ]]; then
+            echo 'Expected a single downloaded ZIP file without links.' >&2
             exit 1
           fi
+
+          # Inspect the original entries; extraction can collapse duplicate paths.
+          python3 -I - "${archives[0]}" "$report" <<'PY'
+          import shutil, stat, sys, zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as bundle:
+              entries = bundle.infolist()
+              if len(entries) != 1 or entries[0].orig_filename != "lcov.info":
+                  sys.exit("Expected exactly one lcov.info entry in the coverage ZIP.")
+              entry = entries[0]
+              # Some ZIP writers omit the Unix file type; still reject DOS directories.
+              mode = stat.S_IFMT(entry.external_attr >> 16)
+              if mode not in (0, stat.S_IFREG) or entry.external_attr & 0x10 or not entry.file_size:
+                  sys.exit("Expected a nonempty regular lcov.info entry.")
+              with bundle.open(entry) as source, open(sys.argv[2], "xb") as target:
+                  shutil.copyfileobj(source, target)
+          PY
+
           digest=$(sha256sum < "$report")
-          if [[ "${digest%% *}" != "$FILE_SHA256" ]]; then
-            echo 'Coverage file digest does not match the producer output.' >&2
+          if [[ ! -s "$report" || "${digest%% *}" != "$FILE_SHA256" ]]; then
+            echo 'Coverage file is empty or its digest does not match the producer output.' >&2
             exit 1
           fi
           # Refuse any existing coverage path in the checkout, including a fallback report.
