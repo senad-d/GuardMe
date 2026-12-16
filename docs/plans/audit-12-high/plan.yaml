@@ -1,0 +1,633 @@
+version: 1
+intent: "Fix all and only the 59 final High findings of GuardMe security audit 12. Read each cited location before editing, preserve denial precedence and legitimate workflows, and compare the merged result against the same 59 IDs. No deployment, publication or live secret use."
+kinds: [hardening, bug, infrastructure]
+sources: ["/home/senad-d/.pi/agent/.mission/guardme-c8720be6/security-audits/12/FINAL-REPORT.md#Findings (1–59, final High, lines 22–691)", "README.md#Installation", "docs/VALIDATION.md#Smoke tests", "docs/POLICY.md#Built-in defaults and starter policies", "docs/POLICY.md#Checksums, curl, and heredocs", "docs/POLICY.md#What a saved choice writes"]
+project:
+  stack: ["Node.js 22.19.0", "TypeScript 7.0.2", "@earendil-works/pi-coding-agent 1.8.0"]
+  commands: {install: "npm ci", start: "npm run dev", test: "npm run test", lint: "npm run lint"}
+  areas:
+    - {id: "guard", paths: ["src/", "test/"], agent: "backend"}
+    - {id: "delivery", paths: [".github/", ".githooks/", ".mission/", "Dockerfile", ".dockerignore", "scripts/", "package.json", "package-lock.json"], agent: "devops"}
+    - {id: "guidance", paths: ["docs/", "CODE_OF_CONDUCT.md"], agent: "writer"}
+requirements:
+  - {id: "R1", text: "#1 F-ba7c5290d9: Credentialed workflows execute actions from movable release tags. Bind every action in both release and Sonar workflows, including artifact steps, to a reviewed full commit SHA. Review pin changes before merge."}
+  - {id: "R2", text: "#2 F-f7b9ff477f: Replace the Docker wildcard with parsed client-only informational queries. Daemon-backed operations, including Compose status, require one-call human review absent independent proof of a restricted daemon. No such proof exists here: never allow them unattended, including via old grants. Keep disclosure denies; do not contact or provision a daemon."}
+  - {id: "R3", text: "#3 F-76d028a966: The default shell policy allows commands that print inherited environment values. Hard-deny export listings and remove unattended substitution from the inherited environment, even with starter rules from older setups."}
+  - {id: "R4", text: "#4 F-afe6faf84a: Terraform and OpenTofu can display sensitive state under the default wildcard. For both Terraform and OpenTofu, remove raw, machine-readable and otherwise unredacted state or output from unattended use. Permit only proven redaction-preserving inspection modes."}
+  - {id: "R5", text: "#5 F-c28ff0667e: GitHub CLI can disclose the stored token through an unblocked auth subcommand. Hard-deny all parsed GitHub CLI token-display operations including auth status flags, independently of option placement and wildcard policy."}
+  - {id: "R6", text: "#6 F-526d7212bd: Default file policy leaves Linux process environments readable. Hard-deny reads of Linux process and thread environment pseudo-files on every read surface by both original and canonical identity, including numeric, self, task, thread and common alias paths."}
+  - {id: "R7", text: "#7 X-44aced5c89: Default Pi wildcard can start a child session without GuardMe. Remove the Pi wildcard. Allow only parsed informational forms by default and gate any child session lacking independently guaranteed equivalent enforcement."}
+  - {id: "R8", text: "#8 X-57441b899e: Default process inspection can reveal process environments. Replace broad process inspection defaults with parsed options and fields proven not to display environments. Deny environment modes and gate unknown formats."}
+  - {id: "R9", text: "#9 F-e3d943f1cf: In-project recursive grep does not check protected descendants. Authorize every candidate of the guarded grep tool as a direct read inside and outside the project. Block if a forbidden file cannot be excluded or coverage is incomplete."}
+  - {id: "R10", text: "#10 X-073edd0238: Shell path authorization uses the wrong working directory. Resolve shell targets against each segment's proven execution directory and keep the original policy root fixed. Block if the directory cannot be established."}
+  - {id: "R11", text: "#11 X-582cce5d1a: Recursive shell searches skip protected files inside the project. Check every file a recursive shell content search can open against ordinary read policy, with no inside-project or discovery exception. Incomplete coverage cannot authorize the search."}
+  - {id: "R12", text: "#12 F-7f14b51e4a: Interpreters can execute literal here-string programs without review. Treat here-strings as code when an interpreter consumes stdin. Inspect the exact literal or require explicit review; reject uncertain routing."}
+  - {id: "R13", text: "#13 F-ef55fefd2b: Nested commands disappear from policy at the inspection depth limit. Return a typed inspection-limit failure when executable syntax remains at any nesting cap. Block before exact, family or empty-segment allows."}
+  - {id: "R14", text: "#14 F-19f244c379: Leading redirections hide the executable from command policy. Separate ordered words from redirections, descriptors and stdin sources. Keep leading-redirection executables and independently check each redirect; reject ambiguous syntax."}
+  - {id: "R15", text: "#15 F-c288b6e819: Shell export listing is not covered by the environment-dump ban. Apply the environment dump hard deny to every supported listing mode of export and equivalent builtins. Keep only proven safe assignment forms eligible."}
+  - {id: "R16", text: "#16 F-74c0dedff5: Sed and awk programs are treated as ordinary file reads. Allow only positively identified side-effect-free sed and awk programs unattended, checking input files independently. Require review of other programs and unmodeled options."}
+  - {id: "R17", text: "#17 F-30f67995e5: Track directory changes in execution order through commands and wrappers; isolate child scopes and never guess a conditional or unresolved base. Keep normalized paths, access flags, tracked and native facts bound to the exact invocation and base through the decision. An uncertain association must not grant access."}
+  - {id: "R18", text: "#18 F-bdb9481e36: Wrapper classification discards ordinary child filesystem accesses. Preserve all wrapper child path effects regardless of risk, including redirections. Represent unknown runtime arguments or destinations as unresolved and gate them."}
+  - {id: "R19", text: "#19 F-712d471a3f: Default-allowed file utilities are missing from path extraction. Cover file operands of every default-allowed file-reading utility, including option files and multi-input modes. Require review of unsupported invocations instead of treating them as pathless."}
+  - {id: "R20", text: "#20 X-97bbaa7c0c: Mixed curl transfers lose read authorization for their input files. Preserve curl scanner read and write actions separately into authorization, including both actions for the same path and independent shell redirects. Correct the shipped mixed-action guidance."}
+  - {id: "R21", text: "#21 X-e2468ddf76: Inline interpreter program detection leaves gaps in the cloud CLI hard deny. Use a single runtime-aware code-source parser. Apply existing cloud CLI hard denies to the actual inline program, including compact and value-bearing forms; block ambiguous options."}
+  - {id: "R22", text: "#22 X-4bba7bfd37: Inline PHP and Ruby environment access falls outside the dump classifier. Use the same environment protections for inline and file code, including PHP and Ruby. Hard-deny disclosure and gate arbitrary code before execution when the environment cannot be proven restricted."}
+  - {id: "R23", text: "#23 X-954de597fb: Command denies match redirection syntax instead of the executed arguments. Match denials on the executed words and original spelling, including wrapped commands, and check redirection targets independently."}
+  - {id: "R24", text: "#24 X-f73ed15458: Select package scripts, runner entries and children from actual argv, not redirections. Apply each directory option once after prior directory changes. Locate the manifest from the manager caller base; run the selected script from its package directory. Preserve policy root and reject ambiguous roles."}
+  - {id: "R25", text: "#25 X-5835620f67: Inline code inspection can bind a redirection token as program text. Bind inline and shell command-string operands from parsed words, preserving boundaries, empty arguments and quoting while authorizing each redirection separately."}
+  - {id: "R26", text: "#26 X-7f90342c93: Curl treats access to a privileged daemon socket as a file read. Handle filesystem and abstract curl IPC independently of file reads. Deny privileged daemon endpoints and aliases by default; require explicit endpoint-specific approval for other known services. Reject uncertain identity."}
+  - {id: "R27", text: "#27 F-55ff89302c: Carry mandatory curl review independently of known paths. Config files, remote-derived output names, expanded options, multiple transfer groups and unresolved file operands require exact approval. Ordinary writes, wildcard rules and automatic retries never waive review or hard denies. Preserve these conditions in shipped policy guidance."}
+  - {id: "R28", text: "#28 X-6a81071a62: Saving approval for one interpreter finding authorizes unreviewed findings. Separate interpreter finding approval from command allows. Bind consent to canonical script identity, inspected content digest and explicitly displayed finding only. Prompt again on mismatch and never persist a generic allow for it. Document one-call finding consent separately from ordinary saved rules."}
+  - {id: "R29", text: "#29 X-9ecfeadd08: Allow only proven static non-listing set forms. Carry word expansion certainty into the capability verdict before losing quoting information. Deny listing or uncertain argument presence. The harmless shortcut uses that same verdict, never reconstructed text."}
+  - {id: "R30", text: "#30 F-cdb1fbd85a: Quoted heredoc delimiter escape handling can hide trailing commands. Honor shell delimiter quote removal or reject unsupported escapes. Never consume a trailing executable line as document data when boundaries disagree."}
+  - {id: "R31", text: "#31 F-595410ab25: Script arguments are mistaken for interpreter mode switches. Stop runtime option parsing at the program operand or terminator. Keep script arguments separate from mode switches, respecting runtime-specific arity."}
+  - {id: "R32", text: "#32 F-a94412d050: File suffix overrides the interpreter actually executing a script. Select the language from the explicit interpreter for interpreter invocations, not from suffix or shebang. Gate unresolved or conflicting dispatch rather than silently switching parsers."}
+  - {id: "R33", text: "#33 F-7aa751f07b: Interpreter preload options can run code that is never inspected. Identify and inspect every executable preload, loader, import and main entry point in order. Resolve and authorize each file before inspection; gate unknown sources explicitly."}
+  - {id: "R34", text: "#34 F-6cc85c3bb1: Direct interpreter file reads never reach path-policy evaluation. Emit supported interpreter file reads as read actions through the normal path gate. Never silently omit a computed, unsupported or unresolvable operand."}
+  - {id: "R35", text: "#35 F-a4e97dca6f: Relative interpreter mutations bypass path checks. Emit relative writes and deletes, resolving them in the runtime directory with traversal, link, read-only and no-delete protections identical to absolute paths."}
+  - {id: "R36", text: "#36 X-c14b518fa7: Direct script inspection trusts the extension over the shebang. Resolve direct execution from the actual shebang first, including supported env dispatch; gate inconsistent, ambiguous or unknown runtimes rather than falling back to a trusted suffix."}
+  - {id: "R37", text: "#37 X-19bd12d2a3: Interpreter subprocess cwd is omitted from file authorization. Carry statically resolved and policy-checked subprocess directories into child classification and every target and executable check. Gate unproven directory options."}
+  - {id: "R38", text: "#38 X-cd22d8de31: Interpreter script checks miss environment data carried to later output. Prevent untrusted interpreter files from running with access to inherited secrets. Deny environment enumeration regardless of later use and refuse opaque effects without a verified restricted environment; lexical checks alone cannot authorize them."}
+  - {id: "R39", text: "#39 F-c7e6f44cc2: Lexical normalization hides symlink traversal through parent components. Resolve path components in filesystem order before parent reductions or reject unsafe ambiguity. Include base directories and missing destinations; preserve canonical and user-visible identities."}
+  - {id: "R40", text: "#40 F-99fdfc374a: Recursive search skips protections anchored at the search root itself. Count descendant globs anchored at the search root itself as overlapping, including protected credential and zero-access rules; apply the normal recursive gate."}
+  - {id: "R41", text: "#41 F-88a1013bc0: A CI-looking line can select the wrong parser for known shell content. Use definite execution mode or recognized format before content heuristics on both inspection paths. Never replace known shell parsing with CI detection."}
+  - {id: "R42", text: "#42 F-a95328365b: Valid Makefile shell forms are omitted from content enforcement. Cover the supported Make dialect and explicitly reject or gate executable forms outside it, including custom recipe prefixes and alternate shell expansions. Never report partial extraction as complete."}
+  - {id: "R43", text: "#43 F-e6204cf15c: Shell control words suppress executable commands on the same line. Inspect complete logical shell lines including same-line executable statements after control words. Skip only proven non-executing syntax and keep source ranges."}
+  - {id: "R44", text: "#44 F-b22dbb4c75 [high-44-independent-enforcement]: Check full default-branch ref and branch type. #44 and full remediation fail without authorized owner evidence of GitHub npm environment restriction to that exact branch, authorized approvers and npm trusted-publisher binding to this repository, workflow and environment. Owners must correct and reverify missing controls."}
+  - {id: "R45", text: "#45 F-71b93cecfc: Release validation runs with publishing and repository-write permissions. Validate and package without OIDC or repository write. Publish only that verified artifact on a fresh protected runner without validation or package code. Isolate tag creation and grant it alone contents write."}
+  - {id: "R46", text: "#46 F-1045052e9d: Pull request coverage shares a runner with the Sonar credential. Keep all pull-request code, tests and coverage secretless. Restrict the Sonar credential to a fresh trusted-ref runner that has not executed PR code or consumed PR state."}
+  - {id: "R47", text: "#47 X-3bcec24abe: Docker Compose interpolation diagnostics can expose the shell environment. Exclude Compose interpolation-environment reports from unattended Docker operations, recognizing global and Compose options before the operation."}
+  - {id: "R48", text: "#48 X-64b87046ec: GitHub CLI credential-helper operation can return the stored token. Hard-deny credential-returning GitHub CLI helper operations based on parsed behavior before any command allows. Retain non-secret account status."}
+  - {id: "R49", text: "#49 F-4727ca07b2: Relative paths are checked from a different directory than execution. Keep policy root separate from runtime cwd throughout local scripts, package scripts, runner options, globs, lookups, native executables and nested checks. Gate any unproven execution base."}
+  - {id: "R50", text: "#50 F-17e3df8ccf: Recursive copy does not authorize the files under its source and destination. Authorize real copy sources as reads and final destination files as writes, including existing directory semantics. Gate recursive and link-following copies unless both sides can be fully checked."}
+  - {id: "R51", text: "#51 F-ed0970556d: Exec wrapper mistakes the argument-zero label for the program. Use one option-aware exec parser for classification, rule candidates, wrappers and script selection. Distinguish labels from the executable and reject unsupported forms."}
+  - {id: "R52", text: "#52 F-764bf87d4b: Attached interpreter code arguments can skip inline inspection. Centralize attached, combined and separate runtime options and code-source classification. Inspect supported forms identically; reject ambiguous forms before any allow."}
+  - {id: "R53", text: "#53 X-b28ea28a2e: Archive creation can copy protected descendants into a readable artifact. Distinguish archive creation from extraction. Require ordinary read checks of every real source and descendant before creating an archive, with separate destination authorization. Gate incomplete coverage."}
+  - {id: "R54", text: "#54 F-380f36ee68: Curl file uploads are classified as reads at the destination. Track upload direction by transfer. Mark local upload destinations as writes while retaining input reads; review unresolved output filenames and do not leak direction across transfers."}
+  - {id: "R55", text: "#55 F-5343d82160: Curl URL globbing can hide a local transfer from the scanner. Resolve supported curl URL globs with bounded semantics or require exact review when expansion can change schemes or paths. Keep hard denials on all known effects."}
+  - {id: "R56", text: "#56 F-f229f7162d: Ripgrep preprocessors are treated as passive search options. Require explicit review of ripgrep preprocessor modes unless the child and its runtime arguments are fully checked. Do not treat executable options as search text or passive values."}
+  - {id: "R57", text: "#57 F-45afdd4217: GNU grep long-option abbreviations can hide real input files. Resolve GNU grep aliases and abbreviations with correct arity or gate unknown and ambiguous spellings. Keep option files and real input files subject to read policy."}
+  - {id: "R58", text: "#58 F-25ff179447: Subprocess inspection checks source escape spellings instead of runtime arguments. Decode supported subprocess literals by language, including numeric and Unicode escapes where accepted. Reject or gate any unrepresentable literal, expression or argument boundary."}
+  - {id: "R59", text: "#59 F-73398b6f5e: Recursive-search flag detection understates which files grep and ripgrep visit. Share grep and ripgrep traversal parsing with operand extraction, including aliases, argument values, grouped or repeated options and hidden visibility. Require review if traversal is unknown."}
+  - {id: "R60", text: "[high-pre-edit-citations] Read the code at each cited line before changing it. Before the first edit, reconcile the original High report and B1–B59 Cause. Read all assigned primary and supporting ranges and every citation to any file being changed, including supporting work. Record ID, range, current behavior and read-before-write order. Reject missing or late reads."}
+  - {id: "R61", text: "Use the pinned non-root validation image and Mission model only as isolated verification inputs for #45 package validation and #46 secretless coverage. Keep these out of the shipped change.", beyond: "The to-task model and image rules require both in the validation project because the checkout has neither a project model nor a Dockerfile."}
+  - {id: "R62", text: "Confine required missing Mission baseline files to isolated validation setup. Do not install or activate any hook, change checkout configuration, or adopt or ship contributor policy.", beyond: "The new-project rule requires the missing hook and Covenant files where Mission prepares a project without a stack. They are validation-only inputs, not High fixes or changes to deliver."}
+  - {id: "R63", text: "Exclude the working plan and design notes from npm artifacts and validate that exclusion together with the existing package checks.", beyond: "The to-task working-file boundary and R45 validated artifact require this: the existing docs glob would otherwise ship the audit ledger as end-user documentation."}
+  - {id: "R64", text: "[high-only-scope] Fix only the 59 final High findings of audit 12; medium and low come later. Map each shipped change to a High fix or its necessary verification. Reject unrelated setup, model, image, commit hooks or contributor governance in the delivered diff. Never activate checkout hooks. If validation prerequisites cannot be kept separate, report the conflict and do not ship them."}
+decisions:
+  - "Use the final High rank, including conditional and re-ranked entries. Do not repair Medium or Low findings, audit gaps or unrelated defaults. Hn = Bn = Rn = report ordinal n through 59."
+  - "Compare all original High citations to maker evidence, not just assigned ledger rows. Supporting changes trigger the same read-before-edit rule, including package.json for #44–46 and docs/VALIDATION.md for #7."
+  - "Use synthetic policy inputs, temporary fixture trees and static job graphs, not executed fixture programs, real environments, daemons, credentials or releases. No original audit command is given; repeat the 59 known checks, not an unrelated scanner count. A hosted rerun stays open."
+  - "Use one ordered invocation model, not more raw string exceptions. Keep existing exports and redacted diagnostics. Gate unsupported behavior, not an entire utility family. Legacy wildcard grants do not certify new capabilities."
+  - "No independent restricted-daemon evidence is available. Keep client-only Docker help and version eligible; require fresh human review for daemon-backed queries, not a guessed restriction from argv, a context name or an allow rule."
+  - "The #7 installation and smoke examples (README.md:97 and docs/VALIDATION.md:28–33) are operator context, not unattended child-session grants. For #20/#27 preserve docs/POLICY.md:49 exact review, correct the mixed-action claim at 43 and 49, and align line 176 with #28."
+  - "GuardMe blocks tool calls; it does not own the Pi launcher. Refuse untrusted interpreter code with possible secret exposure absent verified isolation, not a host environment edit or a lexical lookahead as proof. Retain proven harmless operations."
+  - "Use finding-specific, digest-bound consent for one call only. Reject persistent invocation sign-off rather than introducing a new policy store. Ordinary approval scopes remain intact."
+  - "Keep the separate existing limits on script size and glob count. Incomplete recursive coverage must block rather than silently omit any file. Keep listing-only discovery distinct from reading file contents."
+  - "Same-pattern check: CI and TUI workflows also use tags, but have no release/scan credential job and remain untouched. Reuse shared token parsing in package, wrapper and inline selectors; keep unrelated publish CLI and ordinary command persistence unchanged."
+  - "Local jobs can finish without a hosted run. A passing job graph is not independent enforcement: count #44 unresolved and withhold full-remediation status without authorized evidence for every external setting after any corrections."
+  - "Use Node 22.19.0 from CI for isolated verification of #45 and #46. Mission-required setup paths are relative to that validation copy only. Do not merge them into the High delivery, activate hooks or alter checkout settings. Omit inherited GuardMe session and approval overrides in isolated test children only."
+  - "Package validation must keep the new working plan out of distribution: package.json currently includes docs/**/*.md. Exclude only docs/plans, not published user docs. No new dependency or release."
+contracts:
+  - id: capability-verdict
+    owner: default-capabilities
+    text: "src/policy/capabilities.ts exports CapabilityVerdict={kind:'safe'|'deny'|'review'; reason:string} and commandCapability(name:string, args:readonly {readonly value:string; readonly dynamic:boolean}[]):CapabilityVerdict | undefined. Name is the effective basename. Pass actual argument words without redirects before projecting to strings. Undefined only outside handled families. Safe is ordinary eligibility; deny becomes hardDenied; review becomes review.mode='once'. Docker: only proven client-only information can be safe. No restricted-daemon proof is available; daemon-backed status, administration and unknown modes return review, disclosure returns deny. No daemon probes. For set, reject listing and any uncertain expansion with deny. In harmless-segments.ts accept ExecutableCommandSegment & {readonly capability?:CapabilityVerdict}; set requires that same safe verdict plus existing redirect checks. Missing verdict is not harmless. Never infer static words from normalizedText. No runtime import from the shell parser in capabilities.ts."
+  - id: word-roles
+    owner: shell-roles
+    text: "src/policy/shell-words.ts: ShellWord={value:string; role:'word'|'redirect'; start:number; end:number; dynamic:boolean}; Redirect={operator:string; target:ShellWord}; InvocationWords={words:readonly ShellWord[]; redirects:readonly Redirect[]; stdin:'none'|'data'|'here-string'|'unknown'}; splitInvocation(tokens:readonly ShellWord[]): InvocationWords | {error:string}; execProgramIndex(args:readonly string[]): number | 'unknown' | undefined (zero-based program index in args, undefined only for no program). Lexer in commands.ts supplies ordered, quote-aware tokens with half-open source offsets. Quoted operator text and empty words stay words. Keep existing prepareShellHeredocs result; any error or unknown executable boundary fails closed, not a successful empty invocation. dynamic is true when expansion can change value, word count or presence. Preserve it per word through splitting and wrapper selection, including empty words. A quoted literal is distinct from an expandable spelling with the same decoded text; unknown certainty is dynamic."
+  - id: runtime-source
+    owner: runtime-options
+    text: "src/policy/interpreter-argv.ts exports parseInterpreterArgv(argv: readonly string[]): RuntimePlan | undefined. RuntimePlan={language:ScriptLanguage; sources:readonly RuntimeSource[]; directorySteps:readonly string[]; reviewReason?:string; error?:string}; RuntimeSource={kind:'inline'|'script'|'preload'|'stdin'|'module'; value:string}. Use existing ScriptLanguage union (type only); argv includes executable, excludes redirects. Empty value only for stdin or an actual empty argument. Undefined only for a non-interpreter; empty sources only for proven no-code modes or an explicit failure. Preserve interpreter runner prefixes, option values, source order and true script argv boundary. Unknown dispatch is error; unresolved code source is reviewReason, never a free pass. No import of commands.ts at runtime. directorySteps are local to this argv: only runner/runtime directory options not yet consumed by an outer wrapper. Never prepend caller steps or fold an option into a source value. Script and preload values are the original operands relative to the resulting runtime base unless absolute."
+  - id: search-mode
+    owner: search-options
+    text: "src/policy/grep-args.ts: splitGrepArgs(args:readonly string[], isRg:boolean): GrepArgsSplit retains current fields and adds recursive:boolean, includesHidden:boolean, followsLinks:boolean, reviewReason?:string. Operands exclude search text and include actual inputs, optionFiles are separate reads. A known recursive implicit root is '.', never an option file. Any unknown traversal, ambiguous arity or executable option sets reviewReason for explicit review; never infer a narrower search. credentialScanArgs and shell search roots use the same result."
+  - id: transfer-effects
+    owner: curl-transfers
+    text: "src/policy/curl.ts: curlFileAccess(args:readonly string[]): CurlFileAccess keeps reads, writes and reviewReason; add endpoints?:readonly {kind:'socket'|'abstract'; value:string}[] and deniedReason?:string. Union complete per-transfer results by action, never across actions. Uncertain local effects set reviewReason even beside known paths. Endpoints are not reads; pass each as a service access, action 'shell', and require once-only review. Known privileged or ambiguous services set deniedReason (hard denial). Preserve independent canonical endpoint checks. Other mandatory curl review uses mode 'exact'."
+  - id: utility-effects
+    owner: utility-operands
+    text: "src/policy/utility-access.ts exports TreePlan = {kind:'copy'; destination:string; mode:'auto'|'directory'|'literal'; followsLinks:boolean} | {kind:'archive'} | {kind:'search'; includesHidden:boolean; followsLinks:boolean}; UtilityAccess={rawPath:string; action:'read'|'write'; tree?:TreePlan}; utilityEffects(name:string, args:readonly string[]): {accesses:readonly UtilityAccess[]; reviewReason?:string; error?:string} | undefined. Undefined only for tools handled elsewhere. Attach a copy plan to each source, archive plans to create inputs, emit separate known output writes. Do not collapse parent components. Indeterminate programs or option roles require review; an uncheckable recursive effect is error. Shell adds search plans to recursive roots, never option files."
+  - id: execution-base
+    owner: canonical-targets
+    text: "src/policy/paths.ts exports resolveExecutionBase(root:string, initial:string, steps:readonly string[], homeDir?:string):Promise<string> and isProcessEnvironmentPath(path:string):boolean. Apply ordered literal steps from initial via normalizePolicyPath with cwd=root and baseDirectory=current. Return a proven existing absolute directory or throw; callers block on error. Keep normalizePolicyPath's public shape and original, absolute and canonical candidates. Detect Linux process/thread environment identities before allowing reads; aliases use canonical candidates. Do not read pseudo-file contents. Validate each directory access via ordinary path policy; resolving does not grant authorization. Initial is request.shellDirectory ?? request.cwd; script file location is not cwd. No host environment probes."
+  - id: invocation-effects
+    owner: shell-policy
+    text: "src/policy/commands.ts keeps public entry points. Add segmentId:number and directorySteps?:readonly string[] to ExecutableCommandSegment, CommandPathAccess, LocalScriptExecution and PackageScriptExecution. Use request-local zero-based occurrence order of the shared invocation walk, including nested occurrences and redirect-only owners. Reuse IDs in all projections. CommandPathAccess adds accessId:number (zero-based effect ordinal within that segment), tree?:TreePlan and service?:'socket'|'abstract'. Never deduplicate distinct occurrences by text or operand. ExecutableCommandSegment gains argv:readonly string[] (effective executable first), runtime?:RuntimePlan and capability?:CapabilityVerdict, computed from the ordered words before string projection. CommandClassification gains review?:{mode:'exact'|'once'; reason:string}, inspectionError?:'limit'|'syntax'|'directory'|'source'. Propagate all effects and errors through wrappers, substitutions and aggregates. Any error means hardDenied; once dominates exact. Unknown runtime base is 'directory'. Deny candidates include original and effective words; partial renderings cannot become reviewed whole allows."
+  - id: directory-composition
+    owner: shell-policy
+    text: "From initial = request.shellDirectory ?? request.cwd, segment.directorySteps is the complete ordered prefix of prior shell changes and enclosing wrapper changes, excluding options owned by this program. Absent steps mean unchanged, never unknown. Each access records its full steps at use, including pre-change steps for directory list checks and caller-side redirects. LocalScriptExecution.rawPath is the original operand relative to its prefix. PackageScriptExecution.directorySteps is the manager caller prefix only. Preserve its public rawPath: manager directory option plus package.json (e.g. packages/app/package.json), never repeat that option in its steps or collapse link/parent syntax. Resolve rawPath once from the stepped caller. Start the selected script with shellDirectory = checked containing package directory. For a runner child instead, append its consumed manager directory once to the child's prefix. InterpreterScriptExecution.directorySteps = segment prefix followed once by RuntimePlan.directorySteps; resolve unchanged entry operands there. A new child request inherits its resolved execution base, not the parent's steps. Apply any childDirectory once there. Absolute paths remain absolute; a script's own location does not change cwd. Keep request.cwd fixed as policy root. Reject doubtful ownership or base."
+  - id: recursive-targets
+    owner: tree-authorization
+    text: "src/policy/recursive-search.ts exports expandTreeAccess(plan:TreePlan, source:PathTarget, baseDirectory:string, homeDir?:string):Promise<readonly PathTarget[]>; use source.projectRoot as immutable root, source.canonicalPath for traversal and the runtime base for the copy destination. Return ordinary, normalized read/write targets with explicit actions, never discovery shortcuts. Throw on missing identity, unsafe links, indeterminate destination, errors or incomplete coverage. Existing recursiveSearchRoots API stays usable and uses segment argv and shared search facts. A guarded grep tool supplies {kind:'search',includesHidden:true,followsLinks:false}; reject unproven exclusions. Enforce anchored overlap via protectedRuleUnderRoot even at equal roots."
+  - id: script-effects
+    owner: interpreter-effects
+    text: "src/policy/interpreter-scripts.ts preserves existing analysis APIs. Add segmentId:number, directorySteps?:readonly string[] to InterpreterScriptExecution and kind?:'script'|'preload'; use the segment RuntimePlan, not raw tokens. Add 'read' to ScriptPathAction. InterpreterScriptAnalysis.commands elements are ExtractedScriptCommand & {childDirectory?:string}; childDirectory is an uncollapsed literal relative to the runtime base or an absolute path. Unknown cwd or computed operands yield a finding, never omission. Existing findings severities: hard for prohibited effects or potential inherited-secret exposure without assured isolation; dangerous for other mandatory review. Apply analyzeInterpreterScript(content, language, sourcePath) to inline and file sources. Explicit language wins. Export directScriptDispatch(path:string, content:string):ScriptLanguage | 'shell' | 'unsupported' | undefined (undefined only when no runtime evidence). Use shebang first; gate unsupported or conflicting evidence. Keep interpreterScriptLanguage as a compatible projection."
+  - id: gate-decision
+    owner: decision-gates
+    text: "src/policy/action.ts: PathTarget.service?:'socket'|'abstract'; PolicyRequest.finding?:{canonicalPath:string; contentDigest:string; marker:string; line:number; findingDigest:string}. Digests are lowercase SHA-256 hex of inspected bytes and of the complete individual finding respectively. Include identity and both digests in fingerprintSeed, no raw source in persisted records. Add policy reason code 'inspection-review' for mandatory human reviews; keep 'script-content-denied' for script findings. Preserve existing outcomes. A review not covered by an explicitly permitted exact match uses coach then needs-user-decision, never automatic approval. For mode 'once', services and finding requests, no command rule or replay substitutes for fresh consent. Matching requests expose only scope 'once' and must reject persistence. Hard decisions are final. Carry review mode through PolicyRequest.reviewMode?:'exact'|'once' on approval requests. For mode 'once' use approvalRule.scopes=['once']; no extra grants."
+  - id: scoped-facts
+    owner: decision-gates
+    text: "src/policy/action.ts: PolicyRequest.segmentFacts?:readonly {segmentId:number; baseDirectory:string; tracked:readonly (TrackedPath & {accessId:number})[]; nativeExecutable?:string}[]; PathTarget.segmentId?:number, accessId?:number, baseDirectory?:string. On shell mapping emit one facts record per invocation ID with its verified absolute execution base. Attach both IDs and the verified access base to each normalized shell target; descendants retain the source IDs and their own canonical targets/actions. Resolve tracked facts for that access only and nativeExecutable only for that occurrence's executable at that base. Join by segmentId then accessId, keeping caller-side redirects at their own base. Carry this identity through access flags, harmless, mutation, script, native, tracked and approval decisions. Reuse the same ordered walk when evaluating; never join by spelling or pooled native/tracked arrays. Legacy unscoped facts cannot grant exceptions. For non-shell requests retain ordinary path handling. For standalone classifier tests supply scoped fixtures wherever a decision needs those facts. Missing, mismatched or ambiguous required associations block before grants, never fall back to another occurrence or project root."
+  - id: content-dispatch
+    owner: script-formats
+    text: "src/policy/script-content.ts keeps extractScriptCommandsFromContent(options:ExtractScriptContentOptions):ScriptContentExtractionResult. shellHint=true is definitive shell execution. Preserve path-based Makefile, package, Dockerfile and workflow detection absent an explicit runtime. Give full logical command and lineStart/lineEnd to existing consumers. Unsupported executable constructs return commandBearing:true with uninspectable set, never partial success. Preserve current insecureEdits policy; apply to inspected proposed content and local execution."
+docs:
+  - {path: "audit-12-high-hardening.md", kind: "hardening", why: "Fixed baseline, target, impact, certainty, coupled controls and proof for all 59 High IDs exceed individual task fields."}
+  - {path: "audit-12-high-bug.md", kind: "bug", why: "The 59 report titles, consolidated primary and supporting source ranges, observed causes, reproduction outcomes and compatibility controls require a per-report ledger."}
+tasks:
+  - id: default-capabilities
+    title: "Restrict unattended command families to parsed, non-secret operations"
+    area: guard
+    kind: fix-bug
+    steps: [security]
+    requirements: [R2, R3, R4, R5, R7, R8, R15, R29, R47, R48, R60, R64]
+    contracts: [capability-verdict]
+    files: ["src/config/schema.ts", "src/policy/capabilities.ts", "src/policy/harmless-segments.ts", "test/config-schema.test.mjs", "test/capabilities.test.mjs"]
+    reuses:
+      - "src/config/schema.ts: createBuiltInDefaultPolicy supplies both starter and built-in rules."
+      - "src/policy/harmless-segments.ts: isHarmlessShellSegment must use the same static set test."
+      - "src/policy/shell-identifiers.ts: isShellIdentifier for assignment-only validation."
+    how: "Narrow defaults and return parsed verdicts for global and nested options, aliases and output modes. Only client-only Docker information qualifies; no restricted daemon is established. Mark every daemon-backed query for fresh human review and deny disclosure. Consume dynamic word metadata for set before argument projection; the harmless helper takes the supplied verdict, not a new tokenization. Preserve literal assignments, ordinary gh status and safe options. Do not edit user policies or contact a daemon."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding"]
+    tests:
+      - {req: "R2", case: "Docker administration, daemon-backed status, Compose status and unknown modes without independent restriction evidence each return review, never safe."}
+      - {req: "R3", case: "Export listing returns deny. Inherited-value template substitution has no unattended default grant and returns review."}
+      - {req: "R4", case: "Terraform and OpenTofu unredacted state modes, with or without a global directory option, return review or deny, never safe."}
+      - {req: "R5", case: "GitHub CLI token-display status with global options returns deny regardless of option position."}
+      - {req: "R7", case: "Pi session and execution modes with startup options return review. Client help and version are safe; no Pi family wildcard remains."}
+      - {req: "R8", case: "Process environment display returns deny, an unknown display format returns review and fixed PID/status fields are safe."}
+      - {req: "R15", case: "Decoded builtin listing arguments and bare listing modes return deny. A proven assignment-only non-loader form is safe."}
+      - {req: "R29", case: "Equivalent set option values with dynamic false and true yield safe and deny respectively. Empty and listing modes return deny."}
+      - {req: "R47", case: "Compose interpolation-environment reporting with project-selection options returns deny, not ordinary daemon review."}
+      - {req: "R48", case: "Credential-returning GitHub helper arguments return deny. Non-secret account status returns safe."}
+      - {req: "R2", case: "Proven client-only Docker version flag and help return safe; the daemon-querying version subcommand returns review."}
+      - {req: "R4", case: "IaC validate and ordinary formatting modes remain eligible in both defaults; existing destructive-operation rules remain present."}
+      - {req: "R5", case: "The parsed GitHub account status verdict is safe without credential display and deny with it, including global options."}
+      - {req: "R29", case: "Pass set segments with identical normalized text and safe, deny or absent verdicts to the harmless helper. Only safe qualifies, subject to the same redirect constraints."}
+  - id: shell-roles
+    title: "Distinguish executable shell words from redirects and input boundaries"
+    area: guard
+    kind: fix-bug
+    requirements: [R12, R14, R29, R30, R51, R60, R64]
+    contracts: [word-roles]
+    files: ["src/policy/shell-words.ts", "src/policy/heredocs.ts", "test/shell-words.test.mjs", "test/heredoc-policy.test.mjs"]
+    reuses:
+      - "src/policy/heredocs.ts: prepareShellHeredocs, consumeDelimiterEscape and existing body ranges."
+      - "src/policy/commands.ts: the tokenizer and redirection operator sets define the input vocabulary; leave lexer integration to shell-policy."
+    how: "Split already lexed tokens once by role and source order, preserving descriptor binding and input precedence. Keep exec labels, option arity and terminators separate from program words. Reject unsupported delimiter escapes or preserve the exact marker, and never suppress a trailing line on an uncertain boundary. Retain the analysis-only heredoc transformation and supported literal data. No second lexer."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding"]
+    tests:
+      - {req: "R30", case: "An unsupported escape in a quoted delimiter returns a boundary error or leaves the trailing command outside the body ranges."}
+      - {req: "R14", case: "A leading redirect, empty word, quoted operator and real executable yield distinct ordered words and redirect records; an orphan redirect returns an error."}
+      - {req: "R12", case: "A here-string on effective stdin is marked here-string even if literal; a non-stdin redirect cannot silently become the program."}
+      - {req: "R51", case: "The exec parser returns the index after a label value and respects an option terminator. An unknown option returns unknown."}
+      - {req: "R30", case: "Valid quoted, escaped and tab-stripped delimiters preserve the following command and original line spans."}
+      - {req: "R29", case: "Splitting two same-value option words, one literal and one expansion-dependent, preserves their false and true dynamic flags without conflating them."}
+  - id: runtime-options
+    title: "Identify interpreter programs, entry points and preload sources by runtime"
+    area: guard
+    kind: fix-bug
+    requirements: [R21, R31, R32, R33, R49, R52, R60, R64]
+    contracts: [runtime-source]
+    files: ["src/policy/interpreter-argv.ts", "test/interpreter-argv.test.mjs"]
+    reuses:
+      - "src/policy/interpreter-scripts.ts: INTERPRETER_LANGUAGES, runner prefixes, scriptPositionals and ScriptLanguage supply the existing runtime set."
+      - "src/policy/commands.ts: codeRunnerKind and inlineCodeSnippets show the modes to reconcile."
+    how: "Derive one ordered runtime option model for supported JS-family runners, Python, Ruby, Perl and PHP. Consume values with the right arity per runtime; distinguish file, module, preload, inline, stdin and no-code modes. Stop at the operand or terminator, except explicit multi-file modes. Recognize attached and combined spellings only when unambiguous. Preserve Bun package-script selection and runner directories."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding"]
+    tests:
+      - {req: "R31", case: "A file followed by a mode-like argument, including an option terminator variant, returns a script source for the file, never the later operand."}
+      - {req: "R52", case: "Separate and attached inline equivalents return the same inline value; ambiguous compact options set error."}
+      - {req: "R21", case: "Each supported interpreter option spelling returns the same inline program value, not its preceding option; ambiguous code-source selection returns an error."}
+      - {req: "R32", case: "Explicit runtime with a conflicting suffix selects the invoked language, not the filename."}
+      - {req: "R33", case: "Node startup sources and entry are emitted in order; an unknown loader value cannot yield a no-code plan."}
+      - {req: "R31", case: "Version-only exits, ordinary option values and genuine multi-file test modes retain their distinct roles."}
+      - {req: "R49", case: "A runner directory option for app and entry main.py emits only the local step app and unchanged source main.py, with no caller or duplicate prefix."}
+  - id: utility-operands
+    title: "Account for reader, program, copy and archive operands by action"
+    area: guard
+    kind: fix-bug
+    requirements: [R16, R19, R50, R53, R60, R64]
+    contracts: [utility-effects]
+    files: ["src/policy/utility-access.ts", "test/utility-access.test.mjs"]
+    reuses:
+      - "src/config/schema.ts: default reader families in createBuiltInDefaultPolicy define coverage."
+      - "src/policy/commands.ts: extractLikelyPathOperands, sedPathOperands, awkPathOperands, copyClassification and archive cases define existing conventions."
+    how: "Map every default file-reading utility to an explicit operand model or a conservative review result. Handle option files, multi-input readers, terminators, stdin and output options. Constrain sed/awk to known pure programs. Separate copy and create-mode archive source reads, tree expansion and final writes from extraction; gate unclear flags or paths. Leave checksum and specialized readers on their existing stricter paths."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding"]
+    tests:
+      - {req: "R16", case: "A sed or awk program with unmodeled file or process effects sets reviewReason instead of returning only passive read accesses."}
+      - {req: "R19", case: "For default readers including sort, nl, paste and cmp, a named file operand produces a read or a nonempty reviewReason, not a successful pathless result."}
+      - {req: "R50", case: "Copy with a directory target emits a source read and copy tree plan with the correct destination and mode. Retain link options or return error."}
+      - {req: "R53", case: "Archive creation emits source read plans and separate output write; extraction is not treated as create."}
+      - {req: "R16", case: "A simple field projection and a print-only selection still identify the real file, not the expression."}
+      - {req: "R19", case: "Reader matrix accounts for all built-in reader grants including text joins, comparisons, numbering, dumps and option-supplied paths; data and stdin are not files."}
+  - id: curl-transfers
+    title: "Retain transfer direction, endpoint identity and independent curl review"
+    area: guard
+    kind: fix-bug
+    steps: [security]
+    requirements: [R20, R26, R27, R54, R55, R60, R64]
+    contracts: [transfer-effects]
+    files: ["src/policy/curl.ts", "test/curl-access.test.mjs"]
+    reuses:
+      - "src/policy/curl.ts: curlFileAccess, LONG_OPTIONS, addLocalUrl and existing option consumers and output-directory handling."
+    how: "Track direction, local URL and output naming within each transfer and reset on group changes. Keep both action sets even for equal strings. Separate local and abstract IPC from file options; reject recognized privileged or unresolved endpoints, leave canonical alias checking to the gate. Require review of unresolved names, indirect inputs and possible URL expansion without adding network filtering."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding"]
+    tests:
+      - {req: "R54", case: "Local upload and download in distinct groups return a destination write and a source read respectively. An unknown derived filename sets reviewReason."}
+      - {req: "R55", case: "An expandable URL with uncertain scheme or local path sets reviewReason while preserving known output in writes."}
+      - {req: "R20", case: "Mixed and same-file input/output scans preserve both read and write sets."}
+      - {req: "R26", case: "Privileged IPC sets deniedReason. Ordinary local IPC supplies endpoint kind and value rather than an entry in reads."}
+      - {req: "R27", case: "Indirect options alongside known output keep reviewReason. A known simple output does not create review on its own."}
+      - {req: "R54", case: "A static local download is still a read and an ordinary HTTPS transfer creates no local file effect."}
+  - id: canonical-targets
+    title: "Resolve filesystem identities and ordered runtime directories safely"
+    area: guard
+    kind: fix-bug
+    steps: [security]
+    requirements: [R6, R10, R39, R60, R64]
+    contracts: [execution-base]
+    files: ["src/policy/paths.ts", "test/path-policy.test.mjs"]
+    reuses:
+      - "src/policy/paths.ts: normalizePolicyPath, canonicalizePath, canonicalizeProjectRoot, pathTargetFromNormalizedPath and expandHome."
+      - "test/support/outside-root.mjs: outsideRoot keeps test paths outside the built-in temporary allowance."
+    how: "Resolve existing components in filesystem order before parent steps. Preserve original rule candidates and missing-leaf handling, rejecting ambiguous links, unresolved parents and invalid directory transitions. Keep policy root and execution base independent. Recognize Linux process, thread and task environment identities including self aliases for canonical and original path checks without opening their contents."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding"]
+    tests:
+      - {req: "R39", case: "For a link followed by a parent step, including a missing leaf, resolve the filesystem parent or throw; never return a misleading lexical target."}
+      - {req: "R6", case: "Synthetic numeric, self, thread-self and task environment paths are recognized; ordinary process status is not."}
+      - {req: "R10", case: "A sequence of known directory steps resolves from the initial base without changing the root. Absent or indeterminate directory fails closed."}
+      - {req: "R39", case: "A normal missing leaf under a real parent retains the correct canonical destination and project-relative candidate."}
+  - id: search-options
+    title: "Unify search operand extraction, traversal and executable options"
+    area: guard
+    kind: fix-bug
+    requirements: [R56, R57, R59, R60, R64]
+    contracts: [search-mode]
+    files: ["src/policy/grep-args.ts", "test/grep-args.test.mjs"]
+    reuses:
+      - "src/policy/grep-args.ts: splitGrepArgs, readLongOptionValue and credentialScanArgs already distinguish search text from input files."
+      - "src/policy/recursive-search.ts: existing traversal flags define the second interpretation to replace."
+    how: "Compute file and traversal facts in the same parser. Respect grep and ripgrep value arity, grouped and repeated flags, directory modes, aliases and option terminators. Gate executable preprocessor modes and unknown or ambiguous abbreviations rather than treating an option value as a pattern. Keep proven exclusions and credential scanning aligned."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding"]
+    tests:
+      - {req: "R56", case: "Preprocessor options in either supported value spelling set reviewReason rather than being classified as passive data."}
+      - {req: "R57", case: "GNU abbreviation with a value then a file preserves the file in operands or sets reviewReason on uncertain arity."}
+      - {req: "R59", case: "Directory mode by value and repeated visibility flags yield correct recursive and includesHidden fields. Unknown modes set reviewReason."}
+      - {req: "R57", case: "Full known options retain separate option-file, expression and input positions; globs used only as search filters do not become paths."}
+      - {req: "R59", case: "Default ripgrep excludes hidden entries, while repeated visibility flags and explicit traversal options report their effective scope."}
+  - id: script-formats
+    title: "Select the actual command-bearing format and retain full logical lines"
+    area: guard
+    kind: fix-bug
+    requirements: [R41, R42, R43, R60, R64]
+    contracts: [content-dispatch]
+    files: ["src/policy/script-content.ts", "test/script-content.test.mjs"]
+    reuses:
+      - "src/policy/script-content.ts: detectScriptContent, extractRecognizedScriptCommands, joinContinuationLines, extractMakefileRecipes and uninspectableScriptContent."
+      - "src/policy/heredocs.ts: preserve scanned document boundaries when joining lines."
+    how: "Put definitive execution mode and known file formats before hints in arbitrary content. Pass complete logical shell lines through existing extraction, skipping only proven structure. Support known Make recipes and expansions; mark unknown executable dialect constructs uninspectable rather than guessing. Keep original spans, redaction, real CI run extraction and configured edit inspection mode."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding"]
+    tests:
+      - {req: "R41", case: "Known shell file or forced shell content containing CI-like text: Extract the full shell commands, not a subset of CI run fields."}
+      - {req: "R42", case: "Make content with a custom recipe prefix or brace-form shell expansion: Emit the commands or mark content uninspectable for review."}
+      - {req: "R43", case: "Control word followed by a command on one logical line with continuation: Retain executable content and original range for shell analysis."}
+      - {req: "R41", case: "Actual CI, package and Dockerfile examples keep their own extractors; a shell hint wins over incidental content."}
+      - {req: "R42", case: "Tab recipes and simple shell expansions still have correct line numbers."}
+      - {req: "R43", case: "Comments and proven structural-only lines do not generate commands."}
+  - id: shell-policy
+    title: "Use the effective invocation for shell classification, matching and child selection"
+    area: guard
+    kind: fix-bug
+    steps: [security]
+    needs: [default-capabilities, shell-roles, runtime-options, utility-operands, curl-transfers, search-options]
+    requirements: [R2, R10, R12, R13, R14, R15, R16, R17, R18, R19, R20, R21, R23, R24, R25, R26, R27, R29, R49, R50, R51, R53, R56, R60, R64]
+    contracts: [invocation-effects, capability-verdict, word-roles, runtime-source, utility-effects, transfer-effects, search-mode, directory-composition]
+    files: ["src/policy/commands.ts", "test/command-classifier.test.mjs", "test/invocation-effects.test.mjs"]
+    reuses:
+      - "src/policy/commands.ts: extend the existing tokenizer, classifyShellCommandInternal, extractExecutableCommandSegmentsInternal and unwrapExecutable, not a second scanner."
+      - "src/policy/commands.ts: use segmentClassification, aggregateCommandClassification, addSegmentCommandRuleCandidates and script detectors for the shared projection."
+    how: "Annotate lexer output and compute the capability verdict from words with expansion certainty before argv projection. Assign occurrence and access IDs before any deduplication; retain them, ordered directory prefixes and all child and redirect effects through each projection. Keep the manager option in the manifest operand only. Use the contracted parsers for rules, scripts and children. Propagate source and depth failures even without visible segments. Preserve functions, substitutions and safe wrapper behavior."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding"]
+    tests:
+      - {req: "R12", case: "Literal here-string on interpreter stdin yields the exact code source or mandatory review; uncertain executable routing gives an inspection error."}
+      - {req: "R13", case: "Beyond the nesting budget, an inert executable remainder yields inspectionError=limit and hardDenied, not empty success."}
+      - {req: "R14", case: "Leading redirect before a fixture executable: emit the executable argv, its match candidate and an independent file access."}
+      - {req: "R17", case: "Same raw word before and after a directory change and in a wrapper retains distinct segment IDs and directory steps. An uncertain change gives inspectionError=directory."}
+      - {req: "R18", case: "An ordinary wrapper child contributes its path access and action. Unknown destinations produce a review or inspection error, not empty success."}
+      - {req: "R20", case: "Curl transfer with input and output and a same-path variant: pathAccesses contains both read and write, with separate access IDs even for identical words."}
+      - {req: "R21", case: "Equivalent supported inline forms identify the same prohibited cloud-process fixture and emit hardDenied for each."}
+      - {req: "R23", case: "Redirect among fixture command arguments: matchCandidates includes effective words and original spelling; pathAccesses contains the redirect action."}
+      - {req: "R24", case: "A redirect among package words leaves the intended script or child selected, with the manager directory appearing once in rawPath and a separate redirect access."}
+      - {req: "R25", case: "A redirect between the inline option and its operand preserves a single program source with its exact value plus the independent redirect action."}
+      - {req: "R51", case: "Exec with a label yields matching program, rule candidates and script selection, not the label; unsupported options produce an inspection error."}
+      - {req: "R2", case: "Wrapped daemon-backed Docker status yields review.mode=once. A Compose environment report yields hardDenied, not a safe capability."}
+      - {req: "R15", case: "A parsed builtin listing sets hardDenied in direct and wrapped forms; a non-loader literal assignment retains its eligible verdict."}
+      - {req: "R16", case: "An unmodeled program carries review; a pure script emits only the actual file accesses."}
+      - {req: "R19", case: "A default reader with a custom protected input emits a read or a mandatory review even when not in the old generic operand sets."}
+      - {req: "R26", case: "Local IPC yields service metadata or hard denial and is not substituted with a read action."}
+      - {req: "R27", case: "A transfer review reason remains present through aggregation with a permitted redirect."}
+      - {req: "R50", case: "A copy source keeps its tree plan and runtime directory even behind a wrapper."}
+      - {req: "R53", case: "A create-mode archive has separate read inputs and destination write independent of the primary action."}
+      - {req: "R56", case: "Executable preprocessor mode propagates review even in a compound search; benign known filters do not."}
+      - {req: "R13", case: "A fully consumed nested expression at the budget and an empty structural segment remain inspectable."}
+      - {req: "R23", case: "Quoted operator text stays in argv and a separate output redirect still appears in pathAccesses; neither disappears from its proper projection."}
+      - {req: "R10", case: "The first directory change has a list effect at the old base. Subsequent relative reads carry its step; wrapper-local changes do not escape."}
+      - {req: "R24", case: "After a parent step, a manager prefix packages/app returns rawPath packages/app/package.json and directorySteps containing only the parent, including with a redirect."}
+      - {req: "R29", case: "A static set option and an uncertain expansion preserve distinct dynamic flags and produce safe and deny segment verdicts respectively, including in a wrapper."}
+      - {req: "R49", case: "A runner directory consumed by an outer wrapper is present in the child prefix only once. An unconsumed local option belongs only to RuntimePlan.directorySteps."}
+  - id: interpreter-effects
+    title: "Inspect selected interpreter sources, literal file effects and child contexts"
+    area: guard
+    kind: fix-bug
+    steps: [security]
+    needs: [shell-policy]
+    requirements: [R22, R31, R32, R33, R34, R35, R36, R37, R38, R49, R58, R60, R64]
+    contracts: [runtime-source, invocation-effects, script-effects, directory-composition]
+    files: ["src/policy/interpreter-scripts.ts", "test/interpreter-scripts.test.mjs", "test/interpreter-effects.test.mjs"]
+    reuses:
+      - "src/policy/interpreter-scripts.ts: detectInterpreterScriptExecutions, interpreterScriptLanguage, analyzeInterpreterScript, literalPathAccesses, subprocessCommand and literalText."
+      - "src/policy/commands.ts: extractExecutableCommandSegments and quoteCommandToken retain child argument boundaries."
+    how: "Consume ordered explicit runtime sources. Compose caller steps and runtime-local steps once. Use shebang-first direct dispatch. Emit literal relative and absolute read and mutation facts plus uncollapsed childDirectory, decoding supported literals accurately. Mark environment disclosure and uncertain exposure as hard findings independently of sink distance; a lexical match window cannot prove safe isolation. Keep diagnostics redacted."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding"]
+    tests:
+      - {req: "R22", case: "Analyzing PHP and Ruby inline environment-reporting fixtures and opaque code with uncertain exposure emits hard findings."}
+      - {req: "R32", case: "An explicit interpreter with a file named for a different language yields the invoked language on the execution record, not the suffix language."}
+      - {req: "R34", case: "A supported file API with a literal input emits an unchanged read path and line. An unresolved operand emits a finding instead of disappearing."}
+      - {req: "R35", case: "Relative file mutation and removal emit unchanged relative operands, line numbers and distinct write and delete actions, without resolving against policy root."}
+      - {req: "R36", case: "Direct file with conflicting suffix selects its actual shebang runtime or unsupported. Unknown interpreter returns unsupported."}
+      - {req: "R37", case: "A subprocess with literal cwd emits childDirectory and the unchanged relative input. Computed cwd produces a finding, not an implicit parent base."}
+      - {req: "R38", case: "Environment collection retained for later output and opaque code with unverified exposure both yield hard findings regardless of intervening lines."}
+      - {req: "R58", case: "Equivalent escaped and literal subprocess words produce identical child arguments. Unsupported decoding emits a finding."}
+      - {req: "R31", case: "Mode-like script arguments do not suppress file detection. Runner prefixes and supported multi-file modes still select all entries."}
+      - {req: "R33", case: "For resolvable preloads and an entry, detection emits each preload before the entry, retaining its kind and language."}
+      - {req: "R34", case: "A supported project read yields an explicit read with its line, not a credential finding just because the name contains normal source text."}
+      - {req: "R36", case: "A known extensionless shebang returns the correct language. Unsupported dispatch yields unsupported, not undefined."}
+      - {req: "R38", case: "Proven literal-only code has no environment finding. Delayed or indirect enumeration and unknown exposure produce hard findings."}
+      - {req: "R58", case: "Raw strings, empty words, escaped spaces and quotes retain their runtime boundaries."}
+      - {req: "R49", case: "A parent prefix and runner-local app option yield execution steps [parent, app] with rawPath main.py unchanged. No prefixed filename or double application."}
+  - id: tree-authorization
+    title: "Expand content searches, copy and archive trees into complete direct accesses"
+    area: guard
+    kind: fix-bug
+    steps: [security]
+    needs: [shell-policy, canonical-targets]
+    requirements: [R9, R11, R40, R50, R53, R59, R60, R64]
+    contracts: [recursive-targets, execution-base, search-mode, utility-effects, invocation-effects]
+    files: ["src/policy/recursive-search.ts", "test/recursive-search.test.mjs"]
+    reuses:
+      - "src/policy/recursive-search.ts: recursiveSearchRoots, isHiddenBelow, anchoredRuleBase and protectedRuleUnderRoot."
+      - "src/events/register-guard.ts: scanProtectedMutationDirectory and MAX_PROTECTED_MUTATION_SCAN_ENTRIES show existing bounded traversal; never use its partial result as authorization."
+      - "src/policy/paths.ts: normalizePolicyPath and pathTargetFromNormalizedPath for source and mapped destination identities."
+    how: "Produce all ordinary descendant targets, not discovery-only matches. Apply shared search visibility, include equal-base anchored protections and keep option files independent. Map real copy inputs to final output paths and archive inputs to reads. Use bounded metadata traversal without opening contents; refuse incomplete walks, unsupported link semantics, loops and uncertain outputs. Leave metadata-only discovery and unrelated destructive scans intact."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding"]
+    tests:
+      - {req: "R40", case: "A protected descendant glob whose anchored base equals the search root is returned as an overlap by protectedRuleUnderRoot."}
+      - {req: "R9", case: "A hidden-inclusive tool tree plan emits all nested and hidden candidate files as direct reads. Failed traversal throws."}
+      - {req: "R11", case: "Clean inside and outside search roots produce the same per-file read actions. A capped traversal throws instead of returning an empty array."}
+      - {req: "R50", case: "Copy into a directory maps nested source reads to final child writes including the copied basename. A link cycle or incomplete destination throws."}
+      - {req: "R53", case: "A create input tree returns every real descendant as a read, not a write. An unreadable subtree throws."}
+      - {req: "R59", case: "Traversal from grouped flags uses the shared hidden settings. Default exclusions and unrelated sibling rules stay distinct."}
+      - {req: "R40", case: "A sibling-only anchored pattern does not overlap a different root."}
+  - id: decision-gates
+    title: "Enforce hard protections and independent human review before allows"
+    area: guard
+    kind: fix-bug
+    steps: [security]
+    needs: [shell-policy, canonical-targets]
+    requirements: [R2, R3, R4, R5, R6, R7, R8, R10, R13, R14, R15, R17, R20, R23, R26, R27, R28, R29, R47, R48, R49, R60, R64]
+    contracts: [gate-decision, invocation-effects, execution-base, transfer-effects, capability-verdict, scoped-facts, directory-composition]
+    files: ["src/policy/action.ts", "src/policy/evaluate.ts", "test/policy-evaluate.test.mjs", "test/curl-policy.test.mjs", "test/qa-mission-approvals.test.mjs"]
+    reuses:
+      - "src/policy/evaluate.ts: evaluatePolicyRequest, firstCredentialLikePathDenial, evaluateCommandSegments, segmentRequiresApproval and isAgentAutomaticApprovalEligible."
+      - "src/policy/evaluate.ts: scriptFindingDecision, createPolicyFingerprint and existing hard/coach/approval decision constructors."
+      - "src/policy/action.ts: PolicyRequest and PathTarget keep tool and shell decisions on one path."
+      - "src/policy/evaluate.ts: replace pooled lookups in allowedRootRelativePath, trackedRemovalTarget, isNativeExecutableSegment, withCommandAccessFlags and isUnattendedTarget with scoped associations."
+    how: "Bind targets, flags, tracked and native facts to the correct occurrence and base through the final decision. Block uncertain associations. Apply hard and per-action denies before allows. Reuse the set verdict even after redirect handling. Require one-call human review for all daemon-backed Docker operations; no independent restriction evidence exists. Keep endpoint checks and review independent of path exceptions and retries. Remove script-wide sign-off; retain ordinary coaching. Test with scoped inputs, not a future mapper."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding"]
+    tests:
+      - {req: "R6", case: "Synthetic process and thread environment targets plus canonical aliases, even with explicit allows: Hard denial for each read; no real environment opened."}
+      - {req: "R26", case: "Synthetic privileged socket, its canonical alias and an ordinary local endpoint: Deny the first two; require endpoint-specific approval for the third."}
+      - {req: "R27", case: "Indirect curl configuration with otherwise allowed output and a family allow: Review remains mandatory, with protected paths still taking priority."}
+      - {req: "R13", case: "Classification reporting a depth failure denies even with an exact whole-command grant and zero visible segments."}
+      - {req: "R20", case: "Same path used for curl read and write still fails a read denial despite authorized output."}
+      - {req: "R28", case: "An exact command rule does not sign off a dangerous interpreter finding; hard findings stay final and finding identity changes the fingerprint."}
+      - {req: "R2", case: "With legacy wildcard or exact grants, daemon-backed Docker and Compose status still need human review and are ineligible for automatic approval. Client-only help remains eligible."}
+      - {req: "R29", case: "Two set segments with identical decoded text but safe and deny verdicts: only the safe one qualifies as harmless. No redirect stripping or exact grant may revive the denied one."}
+      - {req: "R47", case: "A Compose environment-report decision remains denied under old Docker grants."}
+      - {req: "R48", case: "A credential helper that would return a token cannot be allowed by a broad or exact rule; non-secret status still works."}
+      - {req: "R27", case: "Plain curl with permitted known output stays allowed. Ordinary eligible missing commands retain their existing handling."}
+      - {req: "R4", case: "Raw and unredacted state output requires review even under older broad policies. Ordinary IaC validation remains eligible."}
+      - {req: "R2", case: "Update I15a/b in qa-mission-approvals: use inert allowed stand-ins for function, shift and no-op positives. Original Compose port and status requests now require review, never a daemon probe."}
+      - {req: "R3", case: "An older export or substitution grant cannot allow listing or unattended inherited-value substitution."}
+      - {req: "R5", case: "An exact allow cannot override a parsed credential-display denial. Ordinary account status remains eligible."}
+      - {req: "R7", case: "A child-session review is ineligible for later-turn automatic approval even under an old Pi family rule. Client help remains eligible."}
+      - {req: "R8", case: "Environment-bearing process output is denied under the old wildcard; only verified safe fields qualify."}
+      - {req: "R10", case: "Scoped targets with the same raw path but different bases and actions use only their own access flags. An unknown required association denies even with an exact grant."}
+      - {req: "R14", case: "A leading redirect does not prevent an explicit deny on the effective command. A harmless command still cannot write a protected redirect."}
+      - {req: "R15", case: "A wrapped listing remains hard-denied under an exact whole-command grant. Static assignments still obey existing loader restrictions."}
+      - {req: "R17", case: "Reverse two independent scoped segments with equal raw paths. Only the segment with the tracked fact requires tracked-removal review; existence and directory flags never transfer."}
+      - {req: "R23", case: "A rule denying the effective argv matches across interleaved redirects despite an allow for the original command."}
+      - {req: "R49", case: "Two equal executable tokens in different bases, one verified native: only that occurrence gets native eligibility in either order. Missing or conflicting scope cannot grant it."}
+  - id: finding-consent
+    title: "Limit sensitive inspection consent to the reviewed decision"
+    area: guard
+    kind: fix-bug
+    steps: [security]
+    needs: [decision-gates]
+    requirements: [R26, R28, R60, R64]
+    contracts: [gate-decision]
+    files: ["src/config/write-policy.ts", "src/ui/approval-modal.ts", "test/approval-rules.test.mjs", "test/approval-ui.test.mjs", "test/write-policy.test.mjs"]
+    reuses:
+      - "src/config/write-policy.ts: approvalRule, prepareDecisionRule and persistUserDecisionRule enforce scopes at presentation and persistence."
+      - "src/ui/approval-modal.ts: approvalChoices, savedRuleSummary and approvalSelectTitle already support once-only choices and redaction."
+    how: "For finding and mandatory one-call requests, show the redacted subject, marker and location or endpoint, offer only once choices and reject save attempts in the writer, including additional and session rules. Never preview a generic saved grant. Leave unrelated exact and family saves and secret redaction unchanged. Do not create a new persisted policy format."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding"]
+    tests:
+      - {req: "R28", case: "An identified finding exposes only once choices. Forced session, project and global persistence attempts write no rules, including additional commands."}
+      - {req: "R28", case: "A second finding is distinguishable in the redacted prompt. Ordinary savable commands keep existing scopes and previews."}
+      - {req: "R26", case: "One-call IPC review identifies the endpoint but cannot persist a family grant."}
+  - id: guard-execution
+    title: "Bind tool calls and nested inspection to the paths and code actually selected"
+    area: guard
+    kind: fix-bug
+    steps: [security]
+    needs: [tree-authorization, interpreter-effects, finding-consent, script-formats]
+    requirements: [R2, R7, R9, R10, R11, R12, R15, R17, R18, R20, R22, R23, R24, R26, R28, R29, R33, R34, R35, R36, R37, R38, R41, R42, R49, R50, R53, R60, R64]
+    contracts: [execution-base, invocation-effects, recursive-targets, utility-effects, runtime-source, script-effects, gate-decision, content-dispatch, directory-composition, scoped-facts]
+    files: ["src/events/register-guard.ts", "src/policy/shell-target-facts.ts", "test/tool-guard.test.mjs", "test/system-read.test.mjs", "test/shell-target-facts.test.mjs", "test/qa-mission-shell.test.mjs", "test/qa-mission-live-gate.test.mjs", "test/guard-execution.test.mjs", "test/qa-mission-refusals.test.mjs"]
+    reuses:
+      - "src/events/register-guard.ts: mapToolCallToPolicyRequest, shellCommandTargets, normalizeTargets and scriptCommandPolicyRequest share one normalization boundary."
+      - "src/events/register-guard.ts: inspectLocalScriptsBeforeExecution, evaluateInterpreterAnalysis, interpreterFindingRequest and evaluateScriptContentInspection for nested checks."
+      - "src/policy/shell-target-facts.ts: nativeExecutableTokens, trackedRemovalTargets and sessionScratchRoots must reflect the effective scope."
+      - "test/support/outside-root.mjs: isolated protected fixture trees outside the temp allowance."
+      - "test/qa-mission-refusals.test.mjs: prepare real clean sources and directories before the mapped scratch cases at 38–45 and 105–109. Do not rely on the later protected tree at 164–170 or on command strings running."
+    how: "Bind each normalized target, tracked fact and native executable to its invocation and verified base. Expand searches, copies and archives as direct effects; map service identity and block incomplete coverage. Apply manager or runner changes once, starting package scripts in the selected package directory. Preserve policy root through every lookup, glob and child. Check files before inspection, recheck digest and identity for one-call finding consent. Prepare independent scratch fixtures before mapping, without relaxing assertions."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding"]
+    tests:
+      - {req: "R9", case: "Grep tool on project tree containing a custom zero-access child: Block before content access, regardless of root allowance."}
+      - {req: "R10", case: "A directory transition followed by a relative protected target and redirect: Both resolve at the new location and the request is blocked."}
+      - {req: "R11", case: "Recursive shell search whose project root contains a read-denied file: Deny even with broad command and root allows."}
+      - {req: "R28", case: "Two findings then changed content or identity under identical invocation and an exact rule: No inherited consent; each unseen finding needs separate review."}
+      - {req: "R33", case: "A preload, loader and normal entry in one invocation, including an unresolved variant: Inspect all resolved sources before use and gate unknown code."}
+      - {req: "R49", case: "Same-named scripts in two real subdirectories: inspect only the entry in each invocation’s verified base, retain the original policy root and block the denied entry."}
+      - {req: "R50", case: "Copy tree with a denied inner source or protected final output, then an uncertain link: Block each unsafe case before copying."}
+      - {req: "R53", case: "Create-mode archive with an allowed output and protected source subtree: Emit source reads and output write, blocking the tree before creation."}
+      - {req: "R17", case: "Identical raw paths and executable tokens in two directories retain distinct IDs and bases on targets and tracked/native facts. Unknown associations cannot use the project as fallback."}
+      - {req: "R18", case: "Harmless wrapped child reading a protected fixture blocks; an allowed sibling does not erase its read."}
+      - {req: "R24", case: "After entering parent, manager prefix packages/app selects parent/packages/app/package.json once. Its script reads an allowed sibling there and passes with the original policy root."}
+      - {req: "R26", case: "A service alias normalizes to a privileged endpoint and is denied without opening a socket."}
+      - {req: "R34", case: "Interpreter read of a custom deny-path fixture is blocked before use, not merely classified."}
+      - {req: "R35", case: "Relative delete and write honor the effective directory and no-delete or read-only policy."}
+      - {req: "R36", case: "An ambiguous direct script dispatch cannot reach a harmless shell fallback."}
+      - {req: "R37", case: "The checked subprocess directory reaches nested target resolution; unknown child directory blocks without a parent-root fallback."}
+      - {req: "R38", case: "Unverified environment exposure is blocked before file or inline code could execute, regardless of earlier exact approval."}
+      - {req: "R41", case: "Known shell script and inspected proposed shell content keep shell classification despite incidental CI text."}
+      - {req: "R42", case: "Unsupported executable Make content never reaches mutation as fully inspected when secure edit inspection is enabled."}
+      - {req: "R49", case: "A permitted nested script, clean search and ordinary known project read still work without changing project ownership."}
+      - {req: "R12", case: "Here-string and other inline runtime sources cannot disappear between mapping and inspection, including nested scripts."}
+      - {req: "R22", case: "Equivalent inline and file-based environment disclosures both block, even with a generic interpreter allow."}
+      - {req: "R2", case: "With no restriction proof and a legacy grant, an inert Compose status request remains blocked on a later agent turn without user review. Never contact a daemon."}
+      - {req: "R7", case: "Repeat a mapped Pi child-session fixture in a later agent turn: no automatic approval."}
+      - {req: "R10", case: "In qa-mission-refusals prepare the clean copy directory, source a, package.json and required scratch parents before mapping. The existing positive cases pass alone, with no executed fixture commands."}
+      - {req: "R10", case: "A separate missing-directory transition, and one with an indeterminate base, block at mapping or the guard without depending on later fixtures."}
+      - {req: "R15", case: "The existing loader-variable denial survives a wrapped export assignment; a benign fixed assignment keeps ordinary eligibility."}
+      - {req: "R17", case: "Reverse two independent scopes containing the same relative removal and executable. Each keeps only its own normalized target, tracked status and native eligibility."}
+      - {req: "R20", case: "A curl fixture using one path for both roles is denied if its read is forbidden, even when the write is allowed."}
+      - {req: "R23", case: "An explicit command deny remains effective for a mapped command with interleaved redirection."}
+      - {req: "R24", case: "Redirects and a prefix select the same real manifest. Denied relative input inside that package is blocked, even with a clean same-named caller file."}
+      - {req: "R29", case: "A static non-listing set stays eligible. A potentially disappearing operand cannot pass the harmless shortcut, even with an allowed redirect."}
+      - {req: "R49", case: "After a real parent transition, a supported relative runner directory app selects app/main.py once and a clean relative input there passes. The project root never moves."}
+      - {req: "R50", case: "Prepare a clean src tree with a file and separate scratch destination before mapping the recursive copy fixture. Keep its positive assertion when run alone and the protected-tree denials."}
+  - id: package-contents
+    title: "Keep audit working files out of the verified npm artifact"
+    area: delivery
+    kind: fix-bug
+    requirements: [R44, R45, R46, R60, R63, R64]
+    files: ["package.json", "scripts/check-package-contents.mjs", "test/package-contents.test.mjs"]
+    reuses:
+      - "package.json: npm files allowlist, pack:dry-run and check:pack."
+      - "scripts/check-package-contents.mjs: readPackFiles and forbiddenChecks already reject planning specs and generated files."
+    how: "high-pre-edit-citations: Before any change, reconcile B44–B46 with the original entries, read and record all their ranges including package.json:48,51,52,59,61–64,70–73 and package-lock.json:1924–1931. Stop if evidence is missing. For #45 narrow only working-plan inclusion and enforce its exclusion alongside existing package checks. Keep user docs, extension metadata and sources; no install hooks, new dependencies or version change."
+    docs: ["audit-12-high-bug.md#cause"]
+    tests:
+      - {req: "R63", case: "npm run pack:dry-run includes src/extension.ts and docs/POLICY.md but no docs/plans entry. The content checker rejects a fixture listing a working plan."}
+    accept:
+      - "high-pre-edit-citations: V1 rejects missing or late B44–B46 source evidence, including an edit to the package documentation glob alone."
+      - "high-only-scope: V16 rejects setup, hook activation and unrelated changes even when package tests pass."
+  - id: publisher-isolation
+    title: "Separate validation, protected npm publication and release tagging"
+    area: delivery
+    kind: fix-bug
+    steps: [security]
+    needs: [package-contents]
+    requirements: [R1, R44, R45, R60, R64]
+    files: [".github/workflows/publish.yml"]
+    reuses:
+      - ".github/workflows/publish.yml: existing manual inputs, concurrency, package metadata validation, registry checks, trusted publishing and tag conventions."
+      - ".github/workflows/scan.yml: existing full checkout pin and upstream version comment convention."
+    how: "Pin every action to verified upstream commits. Require a branch event ref equal to the full default branch ref before privileged jobs. Validate and pack with read-only permissions. Transfer a single immutable, checksummed, same-run artifact; verify identity, version and digest in a fresh npm environment job. Publish that tarball only, with lifecycle scripts off, no checkout, validation or shared cache. Give only a separate post-publish tagging job repository write. Retain provenance, input choices and duplicate checks."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding", "audit-12-high-hardening.md#open-questions"]
+    untested: "Only GitHub and npm can execute the protected job graph. Use static negative and positive checks, not a live publication."
+    accept:
+      - "R1: Every external action including artifact actions resolves to its reviewed full release commit, not a moving tag. Record upstream source and version for each pin."
+      - "R44: A matching short tag name or non-default branch cannot enter either privileged job. The npm job is bound to the existing protected npm environment."
+      - "high-44-independent-enforcement: Record authorized GitHub and npm owner evidence for each required control separately in the handoff. If absent or incorrect, report #44 and full remediation blocked pending owner correction and reverification; never infer settings from workflow text."
+      - "R45: Validation has no write or OIDC, publication alone has id-token write, only tagging has contents write. Missing, mismatched or unvalidated artifacts and failed publication cannot lead to tagging."
+      - "The release tag is derived from validated metadata at the exact dispatch commit, not from an unchecked artifact or a moving ref."
+  - id: scanner-isolation
+    title: "Keep pull-request coverage separate from authenticated Sonar analysis"
+    area: delivery
+    kind: fix-bug
+    steps: [security]
+    requirements: [R1, R46, R60, R64]
+    files: [".github/workflows/scan.yml"]
+    reuses:
+      - ".github/workflows/scan.yml: current triggers, read-only permissions, pinned checkout and scanner."
+      - "scripts/coverage.mjs and sonar-project.properties: coverage/lcov.info is the coverage input."
+    how: "Keep PR and push coverage secretless. Only a trusted main push may start authenticated analysis on a fresh runner with same-SHA trusted checkout and current-run coverage data only. No PR state, shared cache, project execution or repository installs in the scanner job. Scope GitHub secret SONAR_TOKEN to the scanner step. Pin all actions, including setup and artifact transport, to reviewed upstream commit SHAs. Preserve the existing Sonar project settings."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding", "audit-12-high-hardening.md#open-questions"]
+    untested: "The hosted event, token and runner boundary is not emulated locally. Inspect both trigger paths and the handoff statically, then run local coverage only."
+    accept:
+      - "R1: All external actions have reviewed full commit pins traceable to their upstream releases. No tag remains."
+      - "R46: PR coverage has no credential access or authenticated downstream path. Only a trusted main push reaches the separate scanner runner, with same-run coverage and no PR dependencies."
+      - "npm run coverage produces the expected LCOV input without a scan credential."
+  - id: project-image
+    title: "Isolate the mandatory verification inputs for package and coverage checks"
+    area: delivery
+    needs: [package-contents]
+    requirements: [R45, R46, R60, R61, R62, R64]
+    files: [".mission/project.yaml", "Dockerfile", ".dockerignore", ".githooks/pre-commit"]
+    reuses:
+      - ".github/workflows/ci.yml: Node 22.19.0, lockfile install and npm run validate."
+      - "package.json: dev, lint, test and validate scripts."
+      - "test/guardme-preparation.test.mjs and test/support/outside-root.mjs: checked files and writable non-temp home fixtures."
+    how: "high-only-scope: Prepare the listed files only at the root of an isolated validation copy for #45 and #46. Use the plan model and Node 22.19.0 with lockfile, explicit inputs, no host state, non-root home, extension start, tests and health check. Supply the required lint and fast-test hook as an inactive validation input only. Never set core.hooksPath or change the checkout. If setup cannot be isolated, report it rather than shipping any setup file."
+    docs: ["audit-12-high-bug.md#cause"]
+    untested: "Check the validation image by building it and the delivered scope by comparing the proposed changes; no hook installation or hosted run."
+    accept:
+      - "Validation uses the existing npm commands and no service port. Neither the model nor the image files enter the High-only diff."
+      - "A clean image builds; the default development entry point loads locally and the test suite runs as non-root with no host secrets or repository state."
+      - "The required hook can be checked directly in isolation. No hook is installed, activated or shipped and no Git configuration changes."
+  - id: baseline-conduct
+    title: "Keep the mandatory validation copy separate from project governance"
+    area: guidance
+    requirements: [R62, R64]
+    files: ["CODE_OF_CONDUCT.md"]
+    reuses:
+      - "CONTRIBUTING.md and SECURITY.md: existing contributor guidance and repository contact conventions; preserve private vulnerability reporting."
+    how: "high-only-scope: Supply the required Contributor Covenant 2.1 baseline only in the isolated Mission validation copy. Leave repository contributor policy and templates untouched. Never ship this file; if isolation is unavailable, report the scope conflict instead."
+    accept:
+      - "Only isolated setup contains the required complete Covenant 2.1 input; the proposed High changes contain no conduct policy or governance change."
+  - id: policy-guidance
+    title: "Align shipped curl and finding-consent rules with High fixes"
+    area: guidance
+    needs: [guard-execution]
+    requirements: [R20, R27, R28, R60, R64]
+    contracts: [transfer-effects, gate-decision]
+    files: ["docs/POLICY.md"]
+    reuses:
+      - "docs/POLICY.md: Built-in defaults and starter policies, Checksums, curl, and heredocs, and What a saved choice writes."
+    how: "Read and record B20, B27, B28 and docs/POLICY.md:43,49,176 before editing. Correct only the mixed-action and interpreter consent statements. Keep independent read/write checks even on the same path and retain every indirect curl exact-review condition. Distinguish one-call, content- and finding-bound consent from ordinary saved exact rules. Preserve examples, other approvals and unrelated guidance."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-hardening.md#fix-per-finding"]
+    accept:
+      - "Both mixed-action statements agree with the separate input and output checks. Config files, remote-derived names, expanded options, multiple transfer groups and unresolved file operands still require exact approval."
+      - "An interpreter finding cannot be approved by a saved command grant. One-call consent covers only the inspected identity, content and displayed finding."
+  - id: hosted-checks
+    title: "Record the owner checks required to confirm hosted workflow isolation"
+    area: guidance
+    needs: [publisher-isolation, scanner-isolation]
+    requirements: [R44, R45, R46, R60, R64]
+    files: ["docs/VALIDATION.md"]
+    reuses:
+      - "docs/VALIDATION.md: existing local validation and Sonar usage instructions."
+      - ".github/workflows/publish.yml and .github/workflows/scan.yml: final job, environment and trigger names."
+    how: "Read and record B7 including docs/VALIDATION.md:28–33 before editing. Add only operator checks for #44–46. Require authorized owner confirmation of the GitHub npm environment’s exact default-branch restriction, designated approvers and npm repository/workflow/environment binding. Record each non-secret result, require owners to correct gaps and verify again. Show how to compare artifacts on the next authorized release and distinguish secretless PR coverage from a fresh trusted scan. No live operations."
+    docs: ["audit-12-high-bug.md#cause", "audit-12-high-bug.md#regression-checks", "audit-12-high-hardening.md#fix-per-finding", "audit-12-high-hardening.md#target", "audit-12-high-hardening.md#open-questions"]
+    tests:
+      - {req: "R44", case: "high-44-independent-enforcement: Apply the checklist with each owner confirmation omitted in turn. Every omission leaves #44 unresolved, even with a passing local workflow."}
+      - {req: "R44", case: "Incorrect publisher binding: require the authorized owner to correct it and provide fresh evidence; only a complete verified set qualifies for #44 closure."}
+    accept:
+      - "A non-secret record identifies the confirming owner, date, exact setting and result for each independent control. Missing or incorrect settings require correction and new confirmation before #44 or full remediation can pass. No local release is required."
+      - "At a future authorized audit, compare only the same 59 IDs using a separate report location; record unresolved and externally unverified IDs separately."
+verify:
+  - {id: "V1", req: ["R60"], check: "high-pre-edit-citations: Compare original High citations to ordered reads for every edit, including docs/POLICY.md:43,49,176 and B20/B27/B28, package.json:48,51,52,59,61–64,70–73 and package-lock.json:1924–1931. Reject missing or late evidence for any supporting or primary edit."}
+  - {id: "V2", req: ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15", "R16", "R17", "R18", "R19", "R20", "R21", "R22", "R23", "R24", "R25", "R26", "R27", "R28", "R29", "R30", "R31", "R32", "R33", "R34", "R35", "R36", "R37", "R38", "R39", "R40", "R41", "R42", "R43", "R44", "R45", "R46", "R47", "R48", "R49", "R50", "R51", "R52", "R53", "R54", "R55", "R56", "R57", "R58", "R59", "R60"], check: "Repeat the 59 High-only checks on merged sources with each regression or job assertion. Report 59 before, unresolved after, target 0. Count #44 unresolved without independent owner evidence. No full-remediation claim if any item remains; a hosted rerun stays open."}
+  - {id: "V3", req: ["R1"], check: "Inspect both workflow graphs, including every credential-adjacent setup and artifact step. Verify each reviewed 40-hex pin against its upstream release and review the pin diff. Neither workflow may depend on a tag or floating ref for an action."}
+  - {id: "V4", req: ["R44"], check: "high-44-independent-enforcement: Trace tag, non-default and exact default branch dispatch without publishing. Only the last reaches protected jobs. Even if local checks pass, any absent, incorrect or unconfirmed external control fails #44 and blocks full remediation."}
+  - {id: "V5", req: ["R45", "R63"], check: "Use npm run validate and npm run pack:dry-run. Check package metadata, contents, same-run identity and digest through the job graph. Validation lacks privilege, publication runs no repo code, and tagging only follows verified publish. Live provenance stays open."}
+  - {id: "V6", req: ["R46"], check: "Run npm run coverage; confirm LCOV at the scanner's expected path. Trace PR and push permissions: no PR token or PR state reaches the trusted scan. Record actual hosted runner isolation and secret availability as open, not a local gate."}
+  - {id: "V7", req: ["R2", "R3", "R4", "R5", "R7", "R8", "R15", "R29", "R47", "R48"], check: "Check fresh, starter and legacy grants with inert direct and wrapped inputs. Client-only Docker help stays eligible. Without independent restriction proof, daemon-backed status needs human review even after retry. Check disclosure denies and static versus uncertain set. No daemon contact."}
+  - {id: "V8", req: ["R12", "R13", "R14", "R18", "R23", "R24", "R25", "R30", "R51"], check: "Pass harmless nested, redirected and stdin fixtures through classification, rule matching and local/package inspection. Check identical effective argv, all path actions and denial precedence through exact grants. Unsupported boundaries and over-budget syntax must block."}
+  - {id: "V9", req: ["R6", "R10", "R17", "R37", "R39", "R49"], check: "Reverse independent directory scopes with equal operands and executable tokens. Match canonical targets, flags and tracked/native facts to each occurrence. Check link parents, aliases, child cwd and protected paths. Unknown associations block; do not read process environments."}
+  - {id: "V10", req: ["R9", "R11", "R16", "R19", "R40", "R50", "R53", "R56", "R57", "R59"], check: "Use direct and shell search, reader, copy and archive requests over clean and protected fixture trees. Check every selected read and final write, including root-anchored and hidden children. Truncated walks and execution-capable options cannot be treated as passive reads."}
+  - {id: "V11", req: ["R20", "R26", "R27", "R54", "R55"], check: "Evaluate mixed transfers, URL expansion and mock service targets through the full guard. Verify input/output denials, socket alias protection and independent mandatory review even alongside permitted output. Make no network or daemon calls."}
+  - {id: "V12", req: ["R21", "R22", "R31", "R32", "R33", "R34", "R35", "R36", "R38", "R52", "R58"], check: "Compare inline, preload, direct, shebang and explicit-runtime fixture decisions including escaped child words. Confirm consistent file and inherited-secret controls before execution, even with exact grants. No fixture program is executed."}
+  - {id: "V13", req: ["R28"], check: "Through a mock approval UI, review one finding, then change contents, identity and finding order. Verify fresh consent for every unreviewed finding, no generic saved grant, redacted output and non-overridable hard denials. Ordinary approval scopes still work."}
+  - {id: "V14", req: ["R41", "R42", "R43"], check: "Compare inspected edits with local execution for shell, real CI and Make fixtures. Retain all logical commands and lines, gate uninspectable constructs and preserve the existing edit inspection setting."}
+  - {id: "V15", req: ["R45", "R46", "R61", "R62", "R63", "R64"], check: "Build the isolated pinned image and run npm run validate, npm run coverage and npm run test:e2e:rpc as non-root. Check absence of local secrets and plans in the package. Check lint and fast tests directly in isolation without installing a hook."}
+  - {id: "V16", req: ["R61", "R62", "R64"], check: "high-only-scope: Map each proposed file and change to a High ID or necessary verification. Reject Medium, Low, unrelated setup, model, image, hook or governance changes. Check for no checkout hook activation or Git configuration changes; exclude isolated prerequisites."}
+  - {id: "V17", req: ["R44"], check: "Record authorized owner, date and result per control: GitHub npm environment limited to the exact default branch, authorized approvers, npm trust bound to the exact repository, publish.yml and npm environment. Require correction and fresh verification of any gap before closing #44."}
+  - {id: "V18", req: ["R10", "R17", "R24", "R49", "R50"], check: "Map isolated real fixture trees, including the scratch and recursive-copy regressions run alone. After entering a parent, relative manager and runner options must select the correct entry once. Clean relative reads pass at the intended base, missing bases fail and root stays fixed."}
+  - {id: "V19", req: ["R20", "R27", "R28"], check: "Compare shipped docs/POLICY.md with merged curl and consent cases. Verify both actions, all five indirect exact-review conditions and finding-specific one-call approval. Confirm inclusion via npm run pack:dry-run."}

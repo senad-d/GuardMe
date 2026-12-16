@@ -13,41 +13,61 @@ on:
           - next
           - beta
 
-permissions:
-  contents: write
-  id-token: write
+permissions: {}
 
 concurrency:
   group: publish-npm
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  publish:
-    environment: npm
+  validate:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      branch_verified: ${{ steps.branch.outputs.verified }}
+      package_name: ${{ steps.package.outputs.package_name }}
+      package_version: ${{ steps.package.outputs.package_version }}
+      release_tag: ${{ steps.package.outputs.release_tag }}
+      source_sha: ${{ steps.pack.outputs.source_sha }}
+      file_sha256: ${{ steps.pack.outputs.file_sha256 }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
 
     steps:
+      # Actions expression string comparisons are case-insensitive. Require the exact
+      # ref in Bash before checkout and use its successful result in both job gates.
       - name: Verify default branch
-        if: github.ref_name != github.event.repository.default_branch
+        id: branch
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          CURRENT_REF: ${{ github.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          CURRENT_REF: ${{ github.ref_name }}
         run: |
-          echo "Publish workflow must run from default branch '$DEFAULT_BRANCH'."
-          echo "Current ref is '$CURRENT_REF'."
-          exit 1
+          if [[ "$EVENT_NAME" != workflow_dispatch || "$REF_TYPE" != branch ||
+                -z "$DEFAULT_BRANCH" || "$CURRENT_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "Release requires dispatch from the exact default branch."
+            exit 1
+          fi
+          printf 'verified=true\n' >> "$GITHUB_OUTPUT"
 
       - name: Check out repository
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          # Bundles npm 11.21.3 with trusted publishing support.
+          # Use the same bundled npm version for packing and publishing.
           node-version: 24.24.0
-          registry-url: "https://registry.npmjs.org"
-          cache: npm
+          package-manager-cache: false
 
       - name: Read package metadata
         id: package
@@ -55,30 +75,15 @@ jobs:
           node --input-type=module <<'NODE' >> "$GITHUB_OUTPUT"
           import { readFileSync } from "node:fs";
 
-          const pkg = JSON.parse(readFileSync("package.json", "utf8"));
-          const packageNameRe = /^(?:@[a-z0-9][a-z0-9._~-]*\/[a-z0-9][a-z0-9._~-]*|[a-z0-9][a-z0-9._~-]*)$/;
-          const semverIdentifier = "(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)";
-          const semverPattern = `^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-(${semverIdentifier}(?:\\.${semverIdentifier})*))?(?:\\+([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?$`;
-          const semverRe = new RegExp(semverPattern);
+          const { name, version } = JSON.parse(readFileSync("package.json", "utf8"));
+          const identifier = "(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)";
+          const pattern = `^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-(${identifier}(?:\\.${identifier})*))?(?:\\+([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?$`;
 
-          if (!packageNameRe.test(pkg.name)) {
-            console.error(`Package name '${pkg.name}' is not safe for publishing.`);
-            process.exit(1);
+          if (name !== "@senad-d/guardme") throw new Error("Unexpected package name.");
+          if (typeof version !== "string" || /[\r\n]/.test(version) || !new RegExp(pattern).test(version)) {
+            throw new Error("Package version is not valid SemVer.");
           }
-
-          if (!semverRe.test(pkg.version)) {
-            console.error(`Package version '${pkg.version}' is not valid semver.`);
-            process.exit(1);
-          }
-
-          const releaseTag = `v${pkg.version}`;
-          for (const [label, value] of Object.entries({ package_name: pkg.name, package_version: pkg.version, release_tag: releaseTag })) {
-            if (typeof value !== "string" || value.length === 0 || value.includes("\n") || value.includes("\r")) {
-              console.error(`${label} is not safe for GitHub Actions output.`);
-              process.exit(1);
-            }
-            console.log(`${label}=${value}`);
-          }
+          console.log(`package_name=${name}\npackage_version=${version}\nrelease_tag=v${version}`);
           NODE
 
       - name: Check version and tag are new
@@ -87,13 +92,21 @@ jobs:
           PACKAGE_VERSION: ${{ steps.package.outputs.package_version }}
           RELEASE_TAG: ${{ steps.package.outputs.release_tag }}
         run: |
-          if npm view "$PACKAGE_NAME@$PACKAGE_VERSION" version >/dev/null 2>&1; then
+          if response="$(npm view "$PACKAGE_NAME@$PACKAGE_VERSION" version --json --prefer-online --registry https://registry.npmjs.org)"; then
             echo "$PACKAGE_NAME@$PACKAGE_VERSION is already published."
             exit 1
           fi
+          # Require a definite not-found result, not a network or registry failure.
+          node --input-type=module - "$response" <<'NODE'
+          const reply = JSON.parse(process.argv[2]);
+          if (reply.error?.code !== "E404") throw new Error("Could not check the npm version.");
+          NODE
 
-          if git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+          if git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG" >/dev/null; then
             echo "Git tag $RELEASE_TAG already exists on origin."
+            exit 1
+          elif [[ $? != 2 ]]; then
+            echo "Could not check the remote release tag."
             exit 1
           fi
 
@@ -101,18 +114,222 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: Validate package
+        env:
+          npm_config_ignore_scripts: 'true'
         run: npm run validate
 
-      - name: Publish to npm with provenance
+      - name: Pack and check the release tarball
+        id: pack
+        env:
+          PACKAGE_NAME: ${{ steps.package.outputs.package_name }}
+          PACKAGE_VERSION: ${{ steps.package.outputs.package_version }}
+          npm_config_ignore_scripts: 'true'
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          work="$(mktemp -d "$RUNNER_TEMP/guardme-pack.XXXXXXXX")"
+          mkdir -- "$work/packed" "$RUNNER_TEMP/guardme-release"
+
+          npm run pack:dry-run --silent > "$work/approved.json"
+          node --input-type=module - "$work/approved.json" <<'NODE'
+          import { readFileSync } from "node:fs";
+          import { findPackageViolations } from "./scripts/check-package-contents.mjs";
+
+          const listing = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          if (!Array.isArray(listing) || listing.length !== 1 || !Array.isArray(listing[0]?.files)) {
+            throw new Error("Expected one npm package listing.");
+          }
+          const files = listing[0].files.map(({ path }) => path);
+          if (!files.includes("package.json") || files.some((path) => typeof path !== "string")) {
+            throw new Error("Unexpected path in npm package listing.");
+          }
+          const violations = findPackageViolations(files);
+          if (violations.length) throw new Error(`Forbidden package contents: ${JSON.stringify(violations)}`);
+          NODE
+
+          npm pack --ignore-scripts --pack-destination "$work/packed"
+          shopt -s nullglob dotglob
+          packed=("$work/packed/"*)
+          [[ ${#packed[@]} == 1 && "${packed[0]}" == *.tgz && -f "${packed[0]}" && ! -L "${packed[0]}" && -s "${packed[0]}" ]]
+          tarball="$RUNNER_TEMP/guardme-release/guardme.tgz"
+          mv -- "${packed[0]}" "$tarball"
+
+          python3 -I - "$work/approved.json" "$tarball" <<'PY'
+          import json, os, sys, tarfile
+
+          with open(sys.argv[1], encoding="utf-8") as listing:
+              expected = ["package/" + entry["path"] for entry in json.load(listing)[0]["files"]]
+          with tarfile.open(sys.argv[2], "r:gz") as archive:
+              members = archive.getmembers()
+              if any(not member.isfile() for member in members):
+                  sys.exit("Pack must contain only regular files.")
+              names = [member.name for member in members]
+              if len(set(names)) != len(names) or sorted(names) != sorted(expected):
+                  sys.exit("Packed files differ from the approved npm listing.")
+              with archive.extractfile("package/package.json") as manifest:
+                  package = json.load(manifest)
+              if package.get("name") != os.environ["PACKAGE_NAME"] or package.get("version") != os.environ["PACKAGE_VERSION"]:
+                  sys.exit("Packed manifest differs from validated metadata.")
+          PY
+
+          digest="$(sha256sum -- "$tarball")"
+          printf 'source_sha=%s\nfile_sha256=%s\n' "$GITHUB_SHA" "${digest%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the checked tarball
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guardme-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/guardme-release/guardme.tgz
+          if-no-files-found: error
+          overwrite: false
+          archive: true
+
+  publish:
+    needs: validate
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref_type == 'branch' && github.event.repository.default_branch != '' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.validate.result == 'success' && needs.validate.outputs.branch_verified == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      id-token: write
+    outputs:
+      source_sha: ${{ steps.verified.outputs.source_sha }}
+
+    steps:
+      - name: Check producer outputs
+        env:
+          ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+          FILE_SHA256: ${{ needs.validate.outputs.file_sha256 }}
+          DIST_TAG: ${{ inputs['dist-tag'] }}
+        run: |
+          # The transport parses IDs as JavaScript numbers. Do not allow rounding.
+          if [[ ! "$ARTIFACT_ID" =~ ^[1-9][0-9]{0,15}$ ]] || (( ARTIFACT_ID > 9007199254740991 )); then
+            echo "Expected one valid artifact ID from validation."
+            exit 1
+          fi
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ || "$SOURCE_SHA" != "$GITHUB_SHA" ||
+                ! "$FILE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Invalid artifact commit or checksum."
+            exit 1
+          fi
+          case "$DIST_TAG" in
+            latest|next|beta) ;;
+            *) echo "Unsupported npm dist-tag."; exit 1 ;;
+          esac
+          mkdir -- "$RUNNER_TEMP/guardme-download" "$RUNNER_TEMP/guardme-publish"
+
+      - name: Download the same-run artifact by ID
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.validate.outputs.artifact_id }}
+          path: ${{ runner.temp }}/guardme-download
+          digest-mismatch: error
+          skip-decompress: true
+
+      - name: Verify tarball bytes and manifest
+        id: verified
+        env:
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+          FILE_SHA256: ${{ needs.validate.outputs.file_sha256 }}
+          PACKAGE_NAME: ${{ needs.validate.outputs.package_name }}
+          PACKAGE_VERSION: ${{ needs.validate.outputs.package_version }}
+        run: |
+          # Preserve the ZIP for inspection so duplicate entries cannot collapse into one file.
+          python3 -I - "$RUNNER_TEMP/guardme-download" "$RUNNER_TEMP/guardme-publish/guardme.tgz" <<'PY'
+          import hashlib, json, os, shutil, stat, sys, tarfile, zipfile
+          from pathlib import Path
+
+          files = list(Path(sys.argv[1]).iterdir())
+          if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
+              sys.exit("Expected a single downloaded ZIP file.")
+          payload = Path(sys.argv[2])
+          with zipfile.ZipFile(files[0]) as bundle:
+              entries = bundle.infolist()
+              if len(entries) != 1 or entries[0].filename != payload.name:
+                  sys.exit("Expected exactly guardme.tgz in the release ZIP.")
+              entry = entries[0]
+              if entry.is_dir() or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG) or not entry.file_size:
+                  sys.exit("Expected a nonempty regular tarball.")
+              with bundle.open(entry) as source, payload.open("xb") as target:
+                  shutil.copyfileobj(source, target)
+
+          with payload.open("rb") as tarball:
+              if hashlib.file_digest(tarball, "sha256").hexdigest() != os.environ["FILE_SHA256"]:
+                  sys.exit("Tarball checksum differs from validation.")
+          with tarfile.open(payload, "r:gz") as archive:
+              manifests = [member for member in archive.getmembers() if member.name == "package/package.json"]
+              if len(manifests) != 1 or not manifests[0].isfile():
+                  sys.exit("Expected one regular package manifest.")
+              with archive.extractfile(manifests[0]) as manifest:
+                  package = json.load(manifest)
+          if (package.get("name") != "@senad-d/guardme" or package.get("name") != os.environ["PACKAGE_NAME"] or
+                  not os.environ["PACKAGE_VERSION"] or package.get("version") != os.environ["PACKAGE_VERSION"]):
+              sys.exit("Tarball manifest differs from validated metadata.")
+          if "publishConfig" in package:
+              sys.exit("Publication settings must come from this workflow, not the package.")
+          PY
+          printf 'source_sha=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # Bundles npm 11.21.3 with trusted publishing support.
+          node-version: 24.24.0
+          package-manager-cache: false
+
+      - name: Publish the verified tarball with provenance
         env:
           DIST_TAG: ${{ inputs['dist-tag'] }}
-        run: npm publish --provenance --access public --tag "$DIST_TAG"
+        run: |
+          npm publish "$RUNNER_TEMP/guardme-publish/guardme.tgz" --ignore-scripts \
+            --provenance --access public --tag "$DIST_TAG" --registry https://registry.npmjs.org
 
-      - name: Create and push Git release tag
+  tag:
+    needs: [validate, publish]
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref_type == 'branch' && github.event.repository.default_branch != '' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.validate.result == 'success' && needs.validate.outputs.branch_verified == 'true' &&
+      needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Verify release tag and commit
         env:
-          RELEASE_TAG: ${{ steps.package.outputs.release_tag }}
+          PACKAGE_VERSION: ${{ needs.validate.outputs.package_version }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          VALIDATED_SHA: ${{ needs.validate.outputs.source_sha }}
+          SOURCE_SHA: ${{ needs.publish.outputs.source_sha }}
+        run: |
+          [[ -n "$PACKAGE_VERSION" && "$RELEASE_TAG" == "v$PACKAGE_VERSION" &&
+             "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_SHA" == "$VALIDATED_SHA" && "$SOURCE_SHA" == "$GITHUB_SHA" ]]
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+
+      - name: Check out the dispatch commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Create and push annotated release tag
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          SOURCE_SHA: ${{ needs.publish.outputs.source_sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag --annotate "$RELEASE_TAG" --message "Release $RELEASE_TAG"
-          git push origin "refs/tags/$RELEASE_TAG"
+          git tag --annotate "$RELEASE_TAG" --message "Release $RELEASE_TAG" "$SOURCE_SHA"
+          # Authenticate this push only; checkout did not persist its token.
+          AUTH_HEADER="Authorization: Basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          AUTH_HEADER="$AUTH_HEADER" GIT_TERMINAL_PROMPT=0 \
+            git --config-env=http.https://github.com/.extraheader=AUTH_HEADER push origin "refs/tags/$RELEASE_TAG"

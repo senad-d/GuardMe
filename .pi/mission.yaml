@@ -9,7 +9,6 @@ rules:
     merge: "auto"
     merge_when:
       semver: ["patch", "minor"]
-    retest: "retest-pr"
 notifications:
   - name: "slack"
     type: "slack"
