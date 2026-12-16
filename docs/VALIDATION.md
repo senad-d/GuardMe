@@ -16,6 +16,40 @@ Run `npm run coverage` before `sonar-scanner -Dsonar.qualitygate.wait=true` to a
 
 `sonar-project.properties` excludes only `typescript:S5443` in `src/config/os-temp-patterns.ts`. That data-only module declares policy match patterns; it does not create, open or write temporary files. S5443 flags the literal public-temp paths regardless of how they are used, so this narrow false-positive exception keeps the patterns readable rather than encoding path characters to evade analysis. All other rules remain enabled for the module, and S5443 remains enabled everywhere else. Do not add filesystem operations to the data-only module. Temp-file creation elsewhere must use unpredictable names and appropriate permissions.
 
+## Hosted release and Sonar checks
+
+Use this checklist to review workflow changes and inspect the next **authorized** release and trusted scan. Do not start a release or scan to validate a change to this guide. Local checks, offline package listings and synthetic handoff checks do not establish hosted runner isolation, provenance, secret availability or the settings below. If a hosted record does not expose enough non-secret evidence to make a comparison, mark it unverified.
+
+### Before merging: static review
+
+- Inspect every external action in `.github/workflows/publish.yml` and `.github/workflows/scan.yml`, including checkout, Node setup, artifact upload and download, and the scanner. Review the pin diff before merging. For every use, record the official upstream release URL, release version, full 40-character commit SHA, exact-commit action manifest URL and review result. Reject moving, shortened or unmatched references; a version comment alone is not evidence.
+- Trace the release gates and artifact handoff. Only a manual dispatch from the exact full default-branch ref, with ref type `branch`, can reach either privileged job. A same-name tag, case variant or different branch must not pass. Confirm that validation has contents read only, only the protected publisher gets OIDC, and only the separate tag job gets contents write. Keep the duplicate npm version and Git tag checks. Compare the offline, lifecycle-disabled `pack:dry-run` listing with the package checker: keep the extension and user guides, and reject working plans under `docs/plans` and `docs/tasks`, environment files and local state.
+- Trace both PR origins (fork and same repository) and trusted pushes. PRs run secretless coverage without an upload or scanner. Only successful coverage on an exact `refs/heads/main` push can hand off LCOV to Sonar. Confirm that only the pinned scan step references `SONAR_TOKEN` and that the LCOV path matches `sonar-project.properties`.
+
+### Independent publisher controls (#44)
+
+The workflow branch check is not independent enforcement. Authorized owners must verify the live settings separately for `@senad-d/guardme`. Record observations, not the expected values, and never include credentials.
+
+| Control | Expected requirement | Authorized owner | Verification date | Exact observed non-secret setting | Result |
+| --- | --- | --- | --- | --- | --- |
+| GitHub `npm` environment: deployment refs | Exact repository default branch only, with a branch rule; no tags, patterns, other branches or all-protected-branches rule | Not supplied | Not supplied | Not supplied | Unconfirmed |
+| GitHub `npm` environment: required reviewers | The designated authorized approvers; record the exact approved reviewer identities | Not supplied | Not supplied | Not supplied | Unconfirmed |
+| npm trusted publisher | Repository `senad-d/GuardMe`, workflow `publish.yml` and environment `npm`, all in the same binding | Not supplied | Not supplied | Not supplied | Unconfirmed |
+
+Use `verified`, `absent`, `incorrect` or `unconfirmed` for each result. For any gap, the authorized owner must correct the control or resolve the missing evidence, then verify the current setting afresh and record the result. Keep #44 and full remediation unresolved unless all three records are independently current and verified and the workflow branch gate passes, even if all other local checks pass. Record hosted run evidence separately.
+
+### At the next authorized release
+
+1. In the run record, confirm the dispatch ref and SHA, version and tag guards, locked install, and successful read-only validation. Compare the actual tarball inventory with the approved dry-run listing. Record the producer's artifact ID, `source_sha`, inner tarball SHA-256, package name and version.
+2. Verify that publication ran on a fresh GitHub-hosted runner in the protected `npm` environment, with no repository checkout, repository code execution, project dependencies, lifecycle scripts or restored shared state. Compare the downloaded ID to the successful producer in the same run, the source SHA to the dispatch SHA, and the single `guardme.tgz` file's checksum and manifest to the validated values. The archive digest check is separate from the tarball checksum. Compare the registry tarball’s SHA-256 with that same file checksum, without installing the package. Check the selected dist-tag, public access and provenance for that workflow and commit.
+3. Confirm the separate tag job ran only after successful publication. Compare the annotated `v<version>` tag's target commit with the validated and published dispatch SHA, not the branch head. The push must not force an update. A missing or mismatched artifact must not publish or tag; a failed publish must not tag.
+
+### At the next authorized trusted scan
+
+1. Compare existing PR run records (same-repository and fork, when available) with the trusted push run. PRs end at secretless coverage, with no artifact transfer or scanner. Push coverage is also secretless. Check that only a successful exact-main push reaches the separate, fresh GitHub-hosted scanner.
+2. Compare the scanner's full-history checkout SHA and the coverage producer's `source_sha` with the push SHA. Check that the download used the successful producer's artifact ID from that run, passed the archive digest check, and yielded one nonempty regular `lcov.info` whose SHA-256 matches the producer's. Verify that Sonar imported that file at `coverage/lcov.info`, without a checked-in fallback.
+3. Check that the scanner runner used no PR code, dependencies, artifacts or restored shared cache and ran no project installs or tests. Confirm that the token was scoped to the pinned scanner step and that its Sonar user home was under the runner's temp directory. Use job records and scan results, never a credential value.
+
 ## Smoke tests
 
 Global-policy helper smoke test:
@@ -30,7 +64,7 @@ Isolated extension-load smoke test:
 pi --no-extensions -e . --offline --no-tools --no-session -p ""
 ```
 
-The command above loads only this checkout as an explicit extension, disables discovered extensions and tools, avoids network startup work, and exits without contacting a model.
+The command above loads only this checkout as an explicit extension, disables discovered extensions and tools, avoids network startup work, and exits without contacting a model. This checks extension loading, not inherited authorization or hosted release and scan controls.
 
 Focused approval, agent-mode, and state checks:
 

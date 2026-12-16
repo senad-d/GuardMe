@@ -2,7 +2,6 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
-const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const hiddenEnvironmentFilePattern = /^\.env(?:$|\.)/;
 
 const forbiddenChecks = [
@@ -10,6 +9,7 @@ const forbiddenChecks = [
   { label: "project-local pi state", test: (path) => path === ".pi" || path.startsWith(".pi/") },
   { label: "node_modules", test: (path) => path.startsWith("node_modules/") || path.includes("/node_modules/") },
   { label: "planning specs", test: (path) => path.startsWith("specs/") || path.includes("/specs/") },
+  { label: "working plans", test: (path) => /^docs\/(?:plans|tasks)(?:\/|$)/.test(path) },
   { label: "local caches", test: (path) => /(^|\/)(\.cache|\.local|\.trivycache)(\/|$)/.test(path) },
   { label: "generated reports", test: (path) => /(^|\/)(coverage|trivy-reports|odc-reports)(\/|$)/.test(path) },
   { label: "npm tarballs", test: (path) => path.endsWith(".tgz") },
@@ -30,21 +30,31 @@ function readPackFiles() {
   return pack.files.map((file) => file.path).sort((a, b) => a.localeCompare(b));
 }
 
-const files = readPackFiles();
-const violations = [];
-for (const file of files) {
-  for (const check of forbiddenChecks) {
-    if (check.test(file)) violations.push({ file, label: check.label });
+export function findPackageViolations(files) {
+  const violations = [];
+  for (const file of files) {
+    for (const check of forbiddenChecks) {
+      if (check.test(file)) violations.push({ file, label: check.label });
+    }
+  }
+  return violations;
+}
+
+function main() {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const files = readPackFiles();
+  const violations = findPackageViolations(files);
+
+  console.log(`${pkg.name} package dry-run contains ${files.length} file(s).`);
+  for (const file of files) console.log(`- ${file}`);
+
+  if (violations.length > 0) {
+    console.error("\nForbidden package contents detected:");
+    for (const violation of violations) {
+      console.error(`- ${violation.file} (${violation.label})`);
+    }
+    process.exitCode = 1;
   }
 }
 
-console.log(`${pkg.name} package dry-run contains ${files.length} file(s).`);
-for (const file of files) console.log(`- ${file}`);
-
-if (violations.length > 0) {
-  console.error("\nForbidden package contents detected:");
-  for (const violation of violations) {
-    console.error(`- ${violation.file} (${violation.label})`);
-  }
-  process.exitCode = 1;
-}
+if (import.meta.main) main();
