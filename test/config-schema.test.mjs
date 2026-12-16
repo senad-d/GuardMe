@@ -140,7 +140,7 @@ test("missing config files are accepted and load built-in defaults", async () =>
   const home = join(root, "home");
   const cwd = join(root, "project");
 
-  const loaded = await loadGuardMeConfig({ cwd, homeDir: home });
+  const loaded = await loadGuardMeConfig({ cwd, homeDir: home, environment: {} });
 
   assert.equal(loaded.files.length, 2);
   assert.ok(loaded.files.every((file) => file.found === false));
@@ -494,7 +494,8 @@ test("untrusted projects warn only when a local policy file exists", async () =>
   const cwd = join(root, "project");
   await mkdir(cwd, { recursive: true });
 
-  const withoutFile = await loadGuardMeConfig({ cwd, homeDir: join(root, "home"), loadLocalPolicy: false });
+  const options = { cwd, homeDir: join(root, "home"), loadLocalPolicy: false, environment: {} };
+  const withoutFile = await loadGuardMeConfig(options);
   assert.equal(
     withoutFile.diagnostics.some((diagnostic) => diagnostic.code === "config.localPolicySkippedUntrustedProject"),
     false,
@@ -502,7 +503,7 @@ test("untrusted projects warn only when a local policy file exists", async () =>
 
   await mkdir(join(cwd, ".pi", "agent"), { recursive: true });
   await writeFile(join(cwd, ".pi", "guardme.yaml"), "version: 1\napprovalMode: agent\n", "utf8");
-  const withFile = await loadGuardMeConfig({ cwd, homeDir: join(root, "home"), loadLocalPolicy: false });
+  const withFile = await loadGuardMeConfig(options);
   const warning = withFile.diagnostics.find((diagnostic) => diagnostic.code === "config.localPolicySkippedUntrustedProject");
 
   assert.ok(warning);

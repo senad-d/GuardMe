@@ -9,6 +9,7 @@ import { createBuiltInDefaultPolicy } from "../src/config/schema.ts";
 import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-policy.ts";
 import { mapToolCallToPolicyRequest } from "../src/events/register-guard.ts";
 import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
+import { expandHome } from "../src/policy/paths.ts";
 
 const defaults = createBuiltInDefaultPolicy();
 
@@ -45,7 +46,14 @@ test("reads and listings work across the system while writes stay in the project
 test("token stores, keychains, browser profiles and shell histories stay unreadable", async () => {
   const cwd = outsideRoot("guardme-system-secrets-");
   for (const path of ["~/.config/gh/hosts.yml", "~/.git-credentials", "~/.zsh_history", "~/Library/Keychains/login.keychain-db", "~/.pi/agent/litellm.json", "~/.ssh/id_rsa"]) {
-    assert.equal((await shell(`cat ${path}`, cwd)).outcome, "deny", path);
+    const command = `cat ${path}`;
+    const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
+    if ("error" in mapped) {
+      assert.match(mapped.error, /could not safely resolve/, path);
+    } else {
+      assert.equal(evaluatePolicyRequest({ policy: policyWith(), ...mapped }).outcome, "deny", path);
+    }
+    assert.equal((await shell(`cat "${expandHome(path)}"`, cwd)).outcome, "deny", path);
   }
 });
 
@@ -73,4 +81,43 @@ test("recursive content searches outside the project are gated when they would p
   assert.equal((await evaluate("grep", { path: clean, pattern: "foo" }, cwd, policy)).outcome, "allow");
   assert.notEqual((await evaluate("grep", { path: leaky, pattern: "foo" }, cwd, policy)).outcome, "allow");
   assert.notEqual((await shell(`rg -n foo ${homedir()}`, cwd, policy)).outcome, "allow");
+});
+
+test("recursive content searches retain descendant protections in two-dot project directories", async () => {
+  const cwd = outsideRoot("guardme-dot-search-");
+  const protectedRoot = join(cwd, "..protected");
+  const cleanRoot = join(cwd, "..clean");
+  await mkdir(protectedRoot);
+  await mkdir(cleanRoot);
+  await writeFile(join(protectedRoot, ".env"), "DEMO=fixture\n");
+  await writeFile(join(cleanRoot, "note.txt"), "fixture\n");
+
+  const command = "grep -rn fixture ..protected";
+  const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
+  assert.equal(mapped.request?.targets.find((path) => path.recursiveSearch)?.isInsideProject, true);
+  assert.equal(evaluatePolicyRequest({ policy: policyWith(), ...mapped }).reasonCode, "path-protected");
+
+  const zeroAccess = policyWith({
+    zeroAccessPaths: [...defaults.zeroAccessPaths, { pattern: "**/.env" }],
+    allowCommands: [...defaults.allowCommands, { pattern: command }],
+  });
+  const denied = await shell(command, cwd, zeroAccess);
+  assert.equal(denied.outcome, "deny");
+  assert.equal(denied.hard, true);
+  assert.equal(denied.prompt, undefined);
+  assert.equal((await shell("grep -rn fixture ..clean", cwd, zeroAccess)).outcome, "allow");
+  assert.equal((await shell("ls ..protected", cwd, zeroAccess)).outcome, "allow");
+});
+
+test("recursive content searches retain anchored read rules in two-dot project directories", async () => {
+  const cwd = outsideRoot("guardme-dot-anchored-");
+  const path = join(cwd, "..reports");
+  const note = join(path, "note.txt");
+  await mkdir(path);
+  await writeFile(note, "fixture\n");
+
+  const policy = policyWith({ denyPaths: [...defaults.denyPaths, { pattern: note, actions: ["read"] }] });
+  const decision = await evaluate("grep", { path: "..reports", pattern: "fixture" }, cwd, policy);
+  assert.equal(decision.reasonCode, "path-protected");
+  assert.match(decision.reason, /Recursive search/);
 });

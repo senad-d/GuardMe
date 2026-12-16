@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { projectPolicyRoot, resolvePolicyConfigPaths, setSessionMemoryPolicy } from "../src/config/load-config.ts";
+import { SESSION_POLICY_ENV, projectPolicyRoot, resolvePolicyConfigPaths, setSessionMemoryPolicy } from "../src/config/load-config.ts";
 import { approvalRule } from "../src/config/write-policy.ts";
 import { evaluateGuardedToolCall } from "../src/events/register-guard.ts";
 import { startGuardMeSession, stopGuardMeSession } from "../src/events/register-lifecycle.ts";
@@ -87,8 +87,16 @@ test("a path approval saves the directory inside the project and the exact path 
   assert.equal(approvalRule(request(inside), { risk: "dangerous" }, true).pattern, "src/api/users.ts");
 });
 
-test("allow for session covers later commands of the same kind and writes no file", async () => {
+test("allow for session covers later commands of the same kind and writes no file", async (t) => {
   const { ctx, cwd, root, prompts } = await startSession("Allow for session");
+  const ambientPolicy = join(root, "ambient-session.yaml");
+  const previous = process.env[SESSION_POLICY_ENV];
+  process.env[SESSION_POLICY_ENV] = ambientPolicy;
+  t.after(() => {
+    if (previous === undefined) delete process.env[SESSION_POLICY_ENV];
+    else process.env[SESSION_POLICY_ENV] = previous;
+    stopGuardMeSession(ctx);
+  });
 
   assert.equal((await evaluateGuardedToolCall(bash("acme-pdf -v"), ctx))?.block, true);
   assert.equal(await evaluateGuardedToolCall(bash("acme-pdf -v"), ctx), undefined);
@@ -97,15 +105,15 @@ test("allow for session covers later commands of the same kind and writes no fil
   assert.equal(prompts.length, 1);
   assert.match(prompts[0].title, /Saves: acme-pdf \* \(every acme-pdf command\)/);
   assert.equal(prompts[0].options[0], "Deny once");
-  const paths = resolvePolicyConfigPaths(cwd, join(root, "home"));
+  const paths = resolvePolicyConfigPaths(cwd, join(root, "home"), {});
   await assert.rejects(readFile(paths.localPolicyPath, "utf8"));
   await assert.rejects(readFile(paths.globalPolicyPath, "utf8"));
+  await assert.rejects(readFile(ambientPolicy, "utf8"), { code: "ENOENT" });
   const record = getGuardMeSessionState().warnings.records.findLast((entry) => entry.type === "decision");
   assert.deepEqual(
     { decision: record.decision, persistedTo: record.persistedTo, toolName: record.toolName, target: record.target, rule: record.rule },
     { decision: "allow-session", persistedTo: "session", toolName: "bash", target: "acme-pdf -v", rule: "acme-pdf *" },
   );
-  stopGuardMeSession(ctx);
 });
 
 test("a compound command shows the blocked part apart from the whole command", async () => {

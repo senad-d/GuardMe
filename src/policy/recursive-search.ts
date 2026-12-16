@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { basename, relative, resolve } from "node:path";
 
 import type { MergedGuardMePolicyConfig, SourcedGuardMePathRule } from "../config/merge-policy.ts";
+import type { PathTarget } from "./action.ts";
 import type { ExecutableCommandSegment } from "./commands.ts";
 import { tokenizeShellCommand } from "./commands.ts";
 import { isPathInside } from "./paths.ts";
@@ -20,6 +21,14 @@ export interface RecursiveSearchRoot {
 const GREP_FAMILY = new Set(["grep", "ggrep", "rg"]);
 const RG_HIDDEN_FLAGS = new Set(["--hidden", "-.", "-uu", "-uuu"]);
 const GLOB_START = /[*?[{]/u;
+
+export function requiresProtectedSearchChecks(path: Pick<PathTarget, "isInsideProject" | "projectRoot" | "canonicalPath">): boolean {
+  if (!path.isInsideProject) return true;
+  // Before containment was component-aware, the outside-search checks also
+  // covered project directories whose relative path began with two dots.
+  return path.projectRoot !== undefined && path.canonicalPath !== undefined
+    && relative(path.projectRoot, path.canonicalPath).startsWith("..");
+}
 
 export function recursiveSearchRoots(segments: readonly ExecutableCommandSegment[]): readonly RecursiveSearchRoot[] {
   const roots: RecursiveSearchRoot[] = [];

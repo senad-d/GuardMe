@@ -27,6 +27,7 @@ type PolicyWriteRuleSource = { readonly kind: PolicyWriteScope; readonly path: s
 const PATH_RULE_SECTION_SET: ReadonlySet<string> = new Set(PATH_RULE_SECTIONS);
 const COMMAND_RULE_SECTION_SET: ReadonlySet<string> = new Set(COMMAND_RULE_SECTIONS);
 const POLICY_ACTION_ORDER = new Map<PolicyAction, number>(POLICY_ACTIONS.map((action, index) => [action, index]));
+export const SESSION_MEMORY_PATH = "<session memory>";
 
 export interface PersistUserDecisionRuleOptions {
   readonly cwd: string;
@@ -588,8 +589,6 @@ function policyPathForScope(scope: PolicyWriteScope, cwd: string, homeDir?: stri
   }
   return scope === "global" ? paths.globalPolicyPath : paths.localPolicyPath;
 }
-
-const SESSION_MEMORY_PATH = "<session memory>";
 
 export interface ApprovalRule {
   /** What a saved choice writes. */
