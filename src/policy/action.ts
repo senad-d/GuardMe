@@ -86,6 +86,8 @@ export interface PathTarget {
   readonly kind: "path";
   readonly raw: string;
   readonly absolutePath?: string;
+  /** Original operand rooted at the physical base, for deny matching only. */
+  readonly physicalPath?: string;
   readonly canonicalPath?: string;
   readonly projectRoot?: string;
   readonly projectRelativePath?: string;
@@ -107,7 +109,7 @@ export interface PathTarget {
   readonly existenceCheck?: boolean;
   /** Set when a shell `cd` targets this path; it keeps the project boundary for reads. */
   readonly directoryChange?: boolean;
-  /** Root of a recursive content search (grep -r, rg) outside the project. */
+  /** Root of a recursive content search (built-in grep, grep -r, rg). */
   readonly recursiveSearch?: boolean;
   /** False when that search skips dot-entries below its root (rg without --hidden). */
   readonly searchIncludesHidden?: boolean;

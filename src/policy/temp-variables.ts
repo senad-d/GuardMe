@@ -2,6 +2,7 @@ import { isAbsolute, join, normalize } from "node:path";
 
 import { tokenizeShellCommand } from "./commands.ts";
 import { prepareShellHeredocs } from "./heredocs.ts";
+import { STABLE_PATH_VARIABLES } from "./paths.ts";
 
 // Agents create scratch space with `d=$(mktemp -d /tmp/x.XXXXXX)` and then
 // write, read and clean up "$d". An unresolved "$d" counts as an outside-project
@@ -51,10 +52,17 @@ const MKTEMP_FLAGS = new Set(["d", "q", "u"]);
 const MKTEMP_LONG_FLAGS = new Set(["--directory", "--quiet", "--dry-run"]);
 const TRAP_PREFIX = /(^|[\s;&|(])trap\s+$/u;
 
-export function expandAssignedPathVariables(command: string, environment: MktempVariableEnvironment, cwd: string): string {
+interface PathAssignmentContext {
+  readonly environment: MktempVariableEnvironment;
+  readonly cwd: string;
+  readonly allowApproximation: boolean;
+}
+
+export function expandAssignedPathVariables(command: string, environment: MktempVariableEnvironment, cwd: string, allowApproximation = true): string {
+  const context = { environment, cwd, allowApproximation };
   let expanded = command;
   for (let pass = 0; pass < MAX_PASSES; pass += 1) {
-    const next = expandAssignedPathVariablesOnce(expanded, environment, cwd);
+    const next = expandAssignedPathVariablesOnce(expanded, context);
     if (next === expanded) {
       break;
     }
@@ -63,7 +71,7 @@ export function expandAssignedPathVariables(command: string, environment: Mktemp
   return expanded;
 }
 
-function expandAssignedPathVariablesOnce(command: string, environment: MktempVariableEnvironment, cwd: string): string {
+function expandAssignedPathVariablesOnce(command: string, context: PathAssignmentContext): string {
   if (!command.includes("$")) {
     return command;
   }
@@ -75,7 +83,7 @@ function expandAssignedPathVariablesOnce(command: string, environment: MktempVar
   const visible = blankSpans(command, bodies);
   // Tokens come from the analysis form, where each heredoc body is one quoted
   // word, so an assignment inside a body never looks like a top-level one.
-  const assignments = findPathAssignments(heredocs.command, visible, environment, cwd);
+  const assignments = findPathAssignments(heredocs.command, visible, context);
   return assignments.size === 0 ? command : substituteAssignedVariables(command, assignments, bodies);
 }
 
@@ -91,8 +99,7 @@ function blankSpans(command: string, spans: readonly Span[]): string {
 function findPathAssignments(
   analysisCommand: string,
   visible: string,
-  environment: MktempVariableEnvironment,
-  cwd: string,
+  context: PathAssignmentContext,
 ): Map<string, PathAssignment> {
   const tokens = tokenizeShellCommand(analysisCommand);
   const changesDirectory = tokens.some((token, index) => DIRECTORY_CHANGE_COMMANDS.has(token) && isCommandPosition(tokens, index));
@@ -103,8 +110,8 @@ function findPathAssignments(
     if (depth !== 0 || !isUnconditionalStart(tokens, index)) {
       continue;
     }
-    const candidate = readMktempAssignment(tokens, index);
-    const value = candidate ? mktempValue(candidate.args, environment, cwd, changesDirectory) : undefined;
+    const candidate = context.allowApproximation ? readMktempAssignment(tokens, index) : undefined;
+    const value = candidate ? mktempValue(candidate.args, context.environment, context.cwd, changesDirectory) : undefined;
     if (candidate && value) {
       candidates.set(candidate.name, { value, valueStart: MKTEMP_VALUE_START });
     }
@@ -116,6 +123,7 @@ function findPathAssignments(
 
   const assignments = new Map<string, PathAssignment>();
   for (const [name, candidate] of candidates) {
+    if (!context.allowApproximation && STABLE_PATH_VARIABLES.some((variable) => variable === name)) continue;
     const position = assignmentPosition(visible, name, candidate.valueStart);
     if (position !== undefined && isSingleAssignment(tokens, name)) {
       assignments.set(name, { value: candidate.value, position });

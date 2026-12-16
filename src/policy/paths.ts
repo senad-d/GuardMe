@@ -22,12 +22,18 @@ export interface NormalizePolicyPathOptions {
    * script. The project boundary stays `cwd`.
    */
   readonly baseDirectory?: string;
+  /** Shell directory changes must agree under logical and physical resolution. */
+  readonly directoryChange?: boolean;
+  /** Built-in Pi tools resolve dot components lexically before accessing a path. */
+  readonly piPath?: "read" | "lexical";
 }
 
 export interface NormalizedPolicyPath {
   readonly rawPath: string;
   readonly inputPath: string;
   readonly absolutePath: string;
+  /** Original operand rooted at the physical base, for deny matching only. */
+  readonly physicalPath?: string;
   readonly canonicalPath: string;
   /** Physical directory entry, when the final component is a symlink. */
   readonly finalSymlinkPath?: string;
@@ -79,8 +85,10 @@ export async function normalizePolicyPath(
   if (options.shellExpansion && rawPath.startsWith("~")) {
     throw new Error("Cannot verify a shell operand with an ambiguous leading tilde.");
   }
+  const spelling = options.shellExpansion || options.piPath ? rawPath : rawPath.trim();
+  const inputPath = options.shellExpansion ? spelling : stripPiPathPrefix(spelling);
+  if (options.piPath) requireUnambiguousPiSpelling(inputPath);
   const projectRoot = await canonicalizeProjectRoot(options.cwd);
-  const inputPath = options.shellExpansion ? rawPath : stripPiPathPrefix(rawPath.trim());
   const homeDir = options.homeDir ?? homedir();
   const expandedPath = expandHome(inputPath, homeDir);
   const baseSpelling = options.baseDirectory ?? options.cwd;
@@ -90,10 +98,11 @@ export async function normalizePolicyPath(
   const base = !isAbsolute(expandedPath) && options.baseDirectory !== undefined
     ? await canonicalizeProjectRoot(options.baseDirectory)
     : projectRoot;
-  const resolutionPath = expandedPath === inputPath
-    ? absoluteSpelling(expandedPath, base)
-    : expandHome(inputPath, await canonicalizeProjectRoot(homeDir));
-  const canonical = await canonicalizePath(resolutionPath, true);
+  const physicalSpelling = absoluteSpelling(expandedPath, base);
+  const canonical = options.directoryChange
+    ? await canonicalizeDirectoryChange(absolutePath, physicalSpelling, hadTraversal)
+    : await canonicalizePath(physicalSpelling, true);
+  if (options.piPath) await requireSamePiDestination(absolutePath, physicalSpelling, canonical, options.piPath);
   const isInsideProject = !unresolvedShellReference && isPathInside(projectRoot, canonical.canonicalPath);
   const projectRelativePath = isInsideProject ? toPosixPath(relative(projectRoot, canonical.canonicalPath) || ".") : undefined;
 
@@ -101,6 +110,7 @@ export async function normalizePolicyPath(
     rawPath,
     inputPath,
     absolutePath,
+    physicalPath: physicalSpelling === absolutePath ? undefined : physicalSpelling,
     canonicalPath: canonical.canonicalPath,
     projectRoot,
     projectRelativePath,
@@ -117,6 +127,7 @@ export function pathTargetFromNormalizedPath(normalizedPath: NormalizedPolicyPat
     kind: "path",
     raw: normalizedPath.rawPath,
     absolutePath: normalizedPath.absolutePath,
+    physicalPath: normalizedPath.physicalPath,
     canonicalPath: normalizedPath.canonicalPath,
     ...(normalizedPath.finalSymlinkPath ? { finalSymlinkPath: normalizedPath.finalSymlinkPath } : {}),
     projectRoot: normalizedPath.projectRoot,
@@ -231,6 +242,10 @@ function pathMatchCandidates(normalizedPath: NormalizedPolicyPath, scope: "all" 
   if (scope === "all") {
     candidates.add(toPosixPath(normalizedPath.absolutePath));
     candidates.add(toPosixPath(resolve(normalizedPath.absolutePath)));
+    if (normalizedPath.physicalPath) {
+      candidates.add(toPosixPath(normalizedPath.physicalPath));
+      candidates.add(toPosixPath(resolve(normalizedPath.physicalPath)));
+    }
     if (normalizedPath.finalSymlinkPath) {
       candidates.add(toPosixPath(normalizedPath.finalSymlinkPath));
       if (isPathInside(normalizedPath.projectRoot, normalizedPath.finalSymlinkPath)) {
@@ -297,6 +312,38 @@ async function canonicalizePath(absolutePath: string, allowMissing: boolean, lin
   return { canonicalPath: current, exists: true, info, finalSymlinkPath };
 }
 
+// Pi's private resolver supports extra spellings that the physical walk does
+// not model. Refuse them instead of authorizing a different path.
+function requireUnambiguousPiSpelling(input: string): void {
+  const unicodeSpaces = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/u;
+  const windowsDriveAlias = /^\/(?:mnt\/|cygdrive\/)?[a-z](?:\/|$)/iu;
+  const windowsDriveRelative = /^[a-z]:(?![/\\])/iu;
+  const ambiguousWindowsPath = process.platform === "win32" && (windowsDriveAlias.test(input) || windowsDriveRelative.test(input));
+  if (unicodeSpaces.test(input) || input.startsWith("file://") || ambiguousWindowsPath) {
+    throw new Error("Cannot verify the built-in Pi tool's transformed path spelling.");
+  }
+}
+
+async function requireSamePiDestination(
+  absolutePath: string,
+  physicalSpelling: string,
+  physical: CanonicalPath,
+  piPath: NonNullable<NormalizePolicyPathOptions["piPath"]>,
+): Promise<void> {
+  const lexicalPath = resolve(absolutePath);
+  if (lexicalPath !== physicalSpelling) {
+    const lexical = await canonicalizePath(lexicalPath, true);
+    if (lexical.canonicalPath !== physical.canonicalPath || lexical.exists !== physical.exists
+      || lexical.finalSymlinkPath !== physical.finalSymlinkPath) {
+      throw new Error("Built-in Pi tool and physical path destinations do not agree.");
+    }
+  }
+  if (piPath === "read" && !physical.exists && (lexicalPath.includes("'") || / (?:AM|PM)\./iu.test(lexicalPath)
+    || lexicalPath !== lexicalPath.normalize("NFD"))) {
+    throw new Error("Cannot verify the built-in Pi read tool's fallback path spelling.");
+  }
+}
+
 const PROCFS_SUPER_MAGIC = 0x9fa0;
 
 // A successful lookup can also be a case-folded or otherwise aliased name.
@@ -329,6 +376,28 @@ async function followLink(entry: string, parent: string, links: { remaining: num
   return resolved;
 }
 
+async function canonicalizeDirectoryChange(
+  logicalSpelling: string,
+  physicalSpelling: string,
+  hadTraversal: boolean,
+): Promise<CanonicalPath> {
+  const physical = await canonicalizePath(physicalSpelling, !hadTraversal);
+  if (!physical.exists) return physical;
+  requireDirectory(physical.info);
+  if (!hadTraversal) return physical;
+  // The shell may retain PWD as a logical spelling or start from its
+  // physical working directory. Normalize parent components before walking
+  // either spelling, then compare both with the physical walk.
+  const logicalDestinations = new Set([resolve(logicalSpelling), resolve(physicalSpelling)]);
+  for (const destination of logicalDestinations) {
+    const logical = await canonicalizeProjectRoot(destination);
+    if (logical !== physical.canonicalPath) {
+      throw new Error("Logical and physical shell directory destinations do not agree.");
+    }
+  }
+  return physical;
+}
+
 function requireDirectory(info: Stats | undefined): void {
   if (!info?.isDirectory()) throw new Error("Policy path requires an existing directory.");
 }
@@ -340,19 +409,40 @@ function missingSuffix(parent: string, suffix: readonly string[]): CanonicalPath
   return { canonicalPath: join(parent, ...suffix), exists: false, nearestExistingParent: parent };
 }
 
+const PROCFS_PROCESS_NAME = /^(?:[0-9]+|self|thread-self)$/u;
+const PROCFS_THREAD_NAME = /^[0-9]+$/u;
+
+function procfsPath(path: string): readonly string[] | undefined {
+  const spelling = stripPiPathPrefix(path);
+  if (!spelling.startsWith("/")) return undefined;
+  const [mount, ...components] = posix.normalize(spelling).split("/").filter(Boolean);
+  return mount === "proc" ? components : undefined;
+}
+
 /** Recognize Linux process and thread environment names without filesystem access. */
 export function isProcessEnvironmentPath(path: string): boolean {
-  const spelling = stripPiPathPrefix(path);
-  if (!spelling.startsWith("/")) return false;
-  const [mount, processId, ...tail] = posix.normalize(spelling).split("/").filter(Boolean);
-  if (mount !== "proc" || !processId || !/^(?:[0-9]+|self|thread-self)$/u.test(processId)) return false;
+  const [processId, ...tail] = procfsPath(path) ?? [];
+  if (!processId || !PROCFS_PROCESS_NAME.test(processId)) return false;
   if (tail.length === 1) return tail[0] === "environ";
-  return tail.length === 3 && tail[0] === "task" && /^[0-9]+$/u.test(tail[1] ?? "") && tail[2] === "environ";
+  return tail.length === 3 && tail[0] === "task" && PROCFS_THREAD_NAME.test(tail[1] ?? "") && tail[2] === "environ";
+}
+
+/** Roots on procfs whose recursive content search includes environment files. */
+export function isProcessEnvironmentSearchRoot(path: string): boolean {
+  const components = procfsPath(path);
+  if (!components) return false;
+  const [processId, task, threadId] = components;
+  if (!processId) return true;
+  if (!PROCFS_PROCESS_NAME.test(processId)) return false;
+  if (components.length === 1) return true;
+  return task === "task" && (components.length === 2 || (components.length === 3 && PROCFS_THREAD_NAME.test(threadId ?? "")));
 }
 
 function hasTraversalSegment(pathValue: string): boolean {
   return pathValue.split(/[\\/]+/).includes("..");
 }
+
+export const STABLE_PATH_VARIABLES = ["HOME", "TMPDIR", "PWD"] as const;
 
 export interface StableShellVariables {
   readonly HOME?: string;
@@ -402,7 +492,7 @@ export function isInsideSingleQuotes(command: string, offset: number): boolean {
   return singleQuoted;
 }
 
-export function expandStableShellVariables(command: string, variables: StableShellVariables, cwd = variables.PWD): string {
+export function expandStableShellVariables(command: string, variables: StableShellVariables, cwd = variables.PWD, allowTmpdirNarrowing = true): string {
   if (!command.includes("$")) {
     return command;
   }
@@ -414,19 +504,44 @@ export function expandStableShellVariables(command: string, variables: StableShe
   const values = new Map<string, string>();
   // Only these path variables may be resolved, even when given a full process
   // environment. Reading them creates no temporary files or policy allowances.
-  for (const name of ["HOME", "TMPDIR", "PWD"] as const) {
+  for (const name of STABLE_PATH_VARIABLES) {
     const value = name === "PWD" ? cwd : variables[name];
     if (typeof value !== "string" || !SAFE_VARIABLE_VALUE.test(value)) continue;
-    if (commandMayChangePathVariable(command, name)) continue;
+    if (commandMayChangePathVariable(command, name, allowTmpdirNarrowing)) continue;
     values.set(name, value);
   }
   return values.size === 0 ? command : replaceOutsideSpans(command, heredocs?.bodies ?? [], values);
 }
 
-function commandMayChangePathVariable(command: string, name: keyof StableShellVariables): boolean {
-  const namesVariable = new RegExp(String.raw`(^|[^$\w{])${name}\b`).test(command);
-  if (namesVariable && !(name === "TMPDIR" && onlyNarrowsTmpdir(command))) return true;
-  return name === "PWD" && /(^|[\s;&|(])(cd|pushd|popd)\b/.test(command);
+function commandMayChangePathVariable(command: string, name: keyof StableShellVariables, allowTmpdirNarrowing: boolean): boolean {
+  if (namesPathVariable(command, name) && !(name === "TMPDIR" && allowTmpdirNarrowing && onlyNarrowsTmpdir(command))) return true;
+  return name === "PWD" && mayChangeShellDirectory(command);
+}
+
+function namesPathVariable(command: string, name: keyof StableShellVariables): boolean {
+  return new RegExp(String.raw`(^|[^$\w{])${name}\b`).test(command);
+}
+
+export function mayChangeShellDirectory(command: string): boolean {
+  return /(^|[\s;&|(])(?:cd|pushd|popd)\b/u.test(command);
+}
+
+/** Inherit only unchanged bindings. Track verified directory changes separately. */
+export function unchangedScriptPathVariables(command: string, values: StableShellVariables): StableShellVariables {
+  // These callers can replace the environment or change it indirectly. The
+  // shebang itself selects the interpreter, not a command in the caller.
+  const body = command.replace(/^#![^\n]*/u, "");
+  const changesEnvironment = /(?:^|[\s;&|(/"'])(?:env|eval|source|exec|sudo|doas)\b/u;
+  if (changesEnvironment.test(body) || /(?:^|[\s;&|(])\.\s/u.test(body)) return {};
+  return {
+    HOME: mayRebindScriptPathVariable(body, "HOME") ? undefined : values.HOME,
+    TMPDIR: mayRebindScriptPathVariable(body, "TMPDIR") ? undefined : values.TMPDIR,
+    PWD: mayRebindScriptPathVariable(body, "PWD") ? undefined : values.PWD,
+  };
+}
+
+function mayRebindScriptPathVariable(command: string, name: keyof StableShellVariables): boolean {
+  return namesPathVariable(command, name) || command.includes(`\${${name}=`) || command.includes(`\${${name}:=`);
 }
 
 // `TMPDIR="$TMPDIR/run" npm test`: every assignment keeps TMPDIR beneath the

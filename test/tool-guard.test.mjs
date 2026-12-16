@@ -355,7 +355,7 @@ test("path-identity: derived package path errors block even with a fallback allo
   await writeFile(join(cwd, "package.json"), JSON.stringify({
     scripts: { old: "cat ready/note.txt", fresh: "echo sample > ready/new.txt", invalid: "cat regular.txt/leaf.txt" },
   }));
-  const evaluate = (name) => evaluateGuardedToolCall({ toolName: "bash", input: { command: "npm run " + name } }, ctx);
+  const evaluate = (name) => evaluateGuardedToolCall({ toolName: "bash", input: { command: `npm run ${name}` } }, ctx);
 
   assert.equal(await evaluate("old"), undefined, "existing ordinary file");
   assert.equal(await evaluate("fresh"), undefined, "ordinary new leaf");
@@ -402,6 +402,204 @@ test("path-identity: shell home-like operands block if their spelling is ambiguo
   } finally {
     stopGuardMeSession(ctx);
   }
+});
+
+test("expanded shell content above the inspection limit blocks without approval", async (t) => {
+  const { cwd, ctx } = await createGuardContext();
+  t.after(() => stopGuardMeSession(ctx));
+  const prompt = pathIdentityPromptSpy(t, ctx);
+  const value = "x".repeat(1024);
+  const words = Array.from({ length: 256 }, () => '"$label"').join(" ");
+  // The file is small; only its expanded, harmless echo exceeds the limit.
+  await writeFile(join(cwd, "report.sh"), `#!/bin/sh
+label=${value}
+echo ${words}
+`);
+  const event = { toolName: "bash", input: { command: "sh report.sh" } };
+
+  const first = await evaluateGuardedToolCall(event, ctx);
+  assert.equal(first?.block, true);
+  assert.match(first.reason, /too large to inspect safely/);
+  assert.deepEqual(await evaluateGuardedToolCall(event, ctx), first);
+  assert.equal(prompt.mock.callCount(), 0);
+});
+
+test("inspectable expanded shell content still checks nested scripts", async (t) => {
+  const { cwd, ctx } = await createGuardContext({
+    localPolicy: 'version: 1\ndenyCommands:\n  - pattern: "printf blocked"\n',
+  });
+  t.after(() => stopGuardMeSession(ctx));
+  await writeFile(join(cwd, "report.sh"), '#!/bin/sh\nstep=./step.sh\nsh "$step"\n');
+  const step = join(cwd, "step.sh");
+  await writeFile(step, "#!/bin/sh\nprintf ready\n");
+  const event = { toolName: "bash", input: { command: "sh report.sh" } };
+  assert.equal(await evaluateGuardedToolCall(event, ctx), undefined);
+
+  await writeFile(step, "#!/bin/sh\nprintf blocked\n");
+  const result = await evaluateGuardedToolCall(event, ctx);
+  assert.equal(result?.block, true);
+  assert.match(result.reason, /local script .*step\.sh before execution/i);
+});
+
+test("path-identity: a directory change with different logical and physical destinations fails closed", async (t) => {
+  const { root, cwd, ctx } = await createGuardContext();
+  t.after(() => stopGuardMeSession(ctx));
+  const prompt = pathIdentityPromptSpy(t, ctx);
+  const inside = join(cwd, "inside");
+  await mkdir(join(inside, "child"), { recursive: true });
+  await symlink(join(inside, "child"), join(root, "linked"));
+  const call = (command) => evaluateGuardedToolCall({ toolName: "bash", input: { command } }, ctx);
+
+  assert.equal(await call("cd inside/child/.."), undefined);
+  const command = "cd ../linked/..";
+  const first = await call(command);
+  assert.equal(first?.block, true);
+  assert.match(first.reason, /could not safely resolve one or more tool paths/i);
+  assert.deepEqual(await call(command), first);
+  assert.equal(prompt.mock.callCount(), 0);
+});
+
+test("path-identity: relative script checks use the verified directory after a change", async (t) => {
+  const { cwd, ctx } = await createGuardContext({
+    localPolicy: 'version: 1\ndenyCommands:\n  - pattern: "printf blocked"\n',
+  });
+  t.after(() => stopGuardMeSession(ctx));
+  const scope = join(cwd, "scope");
+  await mkdir(join(scope, "child"), { recursive: true });
+  await writeFile(join(cwd, "entry.sh"), "#!/bin/sh\nprintf ready\n");
+  await writeFile(join(scope, "entry.sh"), "#!/bin/sh\nprintf blocked\n");
+  await writeFile(join(cwd, "run.sh"), "#!/bin/sh\ncd scope/child/..\nsh entry.sh\n");
+  const event = { toolName: "bash", input: { command: "sh run.sh" } };
+  const denied = await evaluateGuardedToolCall(event, ctx);
+  assert.equal(denied?.block, true);
+  assert.match(denied.reason, /local script .*entry\.sh before execution/i);
+
+  await writeFile(join(scope, "entry.sh"), "#!/bin/sh\nprintf ready\n");
+  assert.equal(await evaluateGuardedToolCall(event, ctx), undefined);
+});
+
+test("path-identity: nested PWD uses the same verified directory as a relative child", async (t) => {
+  const { cwd, ctx } = await createGuardContext({
+    localPolicy: 'version: 1\ndenyCommands:\n  - pattern: "printf blocked"\n',
+  });
+  t.after(() => stopGuardMeSession(ctx));
+  const scope = join(cwd, "scope");
+  await mkdir(scope);
+  await writeFile(join(cwd, "entry.sh"), "#!/bin/sh\nprintf ready\n");
+  await writeFile(join(scope, "entry.sh"), "#!/bin/sh\nprintf blocked\n");
+  await writeFile(join(cwd, "run.sh"), "#!/bin/sh\ncd scope\nsh parent.sh\n");
+  const event = { toolName: "bash", input: { command: "sh run.sh" } };
+  for (const operand of ["entry.sh", '"$PWD/entry.sh"']) {
+    await writeFile(join(scope, "parent.sh"), `#!/bin/sh\nsh ${operand}\n`);
+    const denied = await evaluateGuardedToolCall(event, ctx);
+    assert.equal(denied?.block, true, operand);
+    assert.match(denied.reason, /local script .*entry\.sh before execution/i);
+  }
+});
+
+test("path-identity: nested TMPDIR selection cannot substitute the scratch root after reassignment", async (t) => {
+  const { cwd, ctx } = await createGuardContext();
+  t.after(() => stopGuardMeSession(ctx));
+  const prompt = pathIdentityPromptSpy(t, ctx);
+  const previous = process.env.TMPDIR;
+  const scratch = await mkdtemp(join(tmpdir(), "guardme-nested-tmpdir-"));
+  process.env.TMPDIR = scratch;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    await rm(scratch, { recursive: true, force: true });
+  });
+  const narrow = join(scratch, "subdir");
+  await mkdir(narrow);
+  await writeFile(join(scratch, "entry.sh"), "#!/bin/sh\nprintf root\n");
+  await writeFile(join(narrow, "entry.sh"), "#!/bin/sh\nprintf subdir\n");
+  const parent = join(cwd, "inner.sh");
+  const event = { toolName: "bash", input: { command: "sh inner.sh" } };
+  await writeFile(parent, '#!/bin/sh\nsh "$TMPDIR/entry.sh"\n');
+  assert.equal(await evaluateGuardedToolCall(event, ctx), undefined);
+
+  await writeFile(parent, '#!/bin/sh\nTMPDIR="$TMPDIR/subdir"\nsh "$TMPDIR/entry.sh"\n');
+  const denied = await evaluateGuardedToolCall(event, ctx);
+  assert.equal(denied?.block, true);
+  assert.match(denied.reason, /unresolved shell path/);
+  assert.deepEqual(await evaluateGuardedToolCall(event, ctx), denied);
+  assert.equal(prompt.mock.callCount(), 0);
+});
+
+test("path-identity: a caller override cannot select an uninspected child through TMPDIR", async (t) => {
+  const { cwd, ctx } = await createGuardContext({
+    localPolicy: 'version: 1\ndenyCommands:\n  - pattern: "printf blocked"\n',
+  });
+  const prompt = pathIdentityPromptSpy(t, ctx);
+  const previous = process.env.TMPDIR;
+  const scratch = await mkdtemp(join(tmpdir(), "guardme-inherited-tmpdir-"));
+  process.env.TMPDIR = scratch;
+  t.after(async () => {
+    stopGuardMeSession(ctx);
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    await rm(scratch, { recursive: true, force: true });
+  });
+  const invocation = join(scratch, "invocation");
+  await mkdir(invocation);
+  await writeFile(join(scratch, "entry.sh"), "#!/bin/sh\nprintf ready\n");
+  await writeFile(join(invocation, "entry.sh"), "#!/bin/sh\nprintf blocked\n");
+  await writeFile(join(cwd, "inner.sh"), '#!/bin/sh\nsh "$TMPDIR/entry.sh"\n');
+  const call = (command) => evaluateGuardedToolCall({ toolName: "bash", input: { command } }, ctx);
+  assert.equal(await call("sh inner.sh"), undefined);
+
+  // Check both the tool invocation and an inspected caller, without running either.
+  await writeFile(join(cwd, "outer.sh"), `#!/bin/sh\nexport TMPDIR=${invocation}\nsh inner.sh\n`);
+  for (const command of [`TMPDIR=${invocation} sh inner.sh`, "env -i sh inner.sh", "sh outer.sh"]) {
+    const denied = await call(command);
+    assert.equal(denied?.block, true, command);
+    assert.match(denied.reason, /unresolved shell path/);
+    assert.deepEqual(await call(command), denied);
+  }
+  assert.equal(prompt.mock.callCount(), 0);
+});
+
+test("path-identity: a script alias cannot substitute the referent directory for dirname of the invocation", async (t) => {
+  const { root, cwd, ctx } = await createGuardContext({
+    localPolicy: 'version: 1\ndenyCommands:\n  - pattern: "printf blocked"\n',
+  });
+  t.after(() => stopGuardMeSession(ctx));
+  const prompt = pathIdentityPromptSpy(t, ctx);
+  const invocation = join(root, "invocation");
+  await mkdir(invocation);
+  await writeFile(join(cwd, "run.sh"), '#!/bin/sh\nsh "$(dirname "$0")/entry.sh"\n', { mode: 0o755 });
+  await writeFile(join(cwd, "entry.sh"), "#!/bin/sh\nprintf ready\n");
+  await writeFile(join(invocation, "entry.sh"), "#!/bin/sh\nprintf blocked\n");
+  await symlink(join(cwd, "run.sh"), join(invocation, "run.sh"));
+  const call = (command) => evaluateGuardedToolCall({ toolName: "bash", input: { command } }, ctx);
+  assert.equal(await call("./run.sh"), undefined);
+
+  const command = "../invocation/run.sh";
+  const denied = await call(command);
+  assert.equal(denied?.block, true);
+  assert.match(denied.reason, /invocation directory/);
+  assert.deepEqual(await call(command), denied);
+  assert.equal(prompt.mock.callCount(), 0);
+});
+
+test("path-identity: a later directory change retains the verified logical spelling", async (t) => {
+  const { cwd, ctx } = await createGuardContext();
+  t.after(() => stopGuardMeSession(ctx));
+  const prompt = pathIdentityPromptSpy(t, ctx);
+  const scope = join(cwd, "scope");
+  const physical = join(cwd, "physical", "child");
+  await mkdir(scope);
+  await mkdir(physical, { recursive: true });
+  await symlink(physical, join(scope, "linked"));
+  await writeFile(join(cwd, "run.sh"), "#!/bin/sh\ncd scope/linked\nsh entry.sh\n");
+  await writeFile(join(physical, "entry.sh"), "#!/bin/sh\ncd ..\n");
+  const event = { toolName: "bash", input: { command: "sh run.sh" } };
+
+  const first = await evaluateGuardedToolCall(event, ctx);
+  assert.equal(first?.block, true);
+  assert.match(first.reason, /could not safely resolve one or more tool paths/i);
+  assert.deepEqual(await evaluateGuardedToolCall(event, ctx), first);
+  assert.equal(prompt.mock.callCount(), 0);
 });
 
 test("path-identity: nested-only derived path errors block rather than skip", async (t) => {
@@ -692,7 +890,7 @@ test("blocked follow-up guidance stays redacted and sanitized across repeated cu
     assert.equal(result.message.customType, "guardme-guidance");
     assert.equal(result.message.display, true);
     assert.doesNotMatch(result.message.content, /supersecret/);
-    assert.doesNotMatch(result.message.content, /\u001B/);
+    assert.equal(result.message.content.includes("\u001B"), false);
     assert.match(result.message.content, /--token <redacted>/);
   } finally {
     stopGuardMeSession(ctx);
@@ -931,9 +1129,11 @@ test("compound shell scripts protect each path under its own segment's action", 
     assert.equal(blocked?.block, true, command);
     assert.match(blocked?.reason ?? "", /Repository metadata|\.git metadata/, command);
   }
-  const glob = await evaluateGuardedToolCall({ toolName: "bash", input: { command: "rm -rf *" } }, ctx);
-  assert.equal(glob?.block, true);
-  assert.match(glob?.reason ?? "", /exact allowCommands rule or user approval/);
+  const glob = { toolName: "bash", input: { command: "rm -rf *" } };
+  const blockedGlob = await evaluateGuardedToolCall(glob, ctx);
+  assert.equal(blockedGlob?.block, true);
+  assert.match(blockedGlob?.reason ?? "", /could not verify the objects matched by a shell path pattern/);
+  assert.deepEqual(await evaluateGuardedToolCall(glob, ctx), blockedGlob);
   stopGuardMeSession(ctx);
 });
 
@@ -1147,7 +1347,7 @@ test("agent mode audit-write failure blocks same-turn retries and defers approva
 });
 
 test("agent mode ignores persisted warnings until the first attempt in the new process is blocked", async () => {
-  const { home, cwd, ctx } = await createGuardContext();
+  const { home, ctx } = await createGuardContext();
   const call = { toolName: "bash", input: { command: "find build -delete" } };
 
   assert.equal((await evaluateGuardedToolCall(call, ctx))?.block, true);

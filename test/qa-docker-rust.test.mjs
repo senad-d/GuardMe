@@ -153,18 +153,59 @@ test("G6: outside-project refusals name the blocked path", async () => {
   assert.match(write.reason, /Outside-project write .*Blocked path: /);
 });
 
-// Mission my-shop 2026-11-14: an agent's cleanup of its own scratch files waited 267 minutes.
-test("scratch cleanup: a glob in the session's own TMPDIR is removed unattended, other globs are not", async () => {
+// The shell expands the pattern after inspection, even in the session's own TMPDIR.
+test("scratch cleanup: unverified wildcards are finally denied even in the session's TMPDIR", async () => {
   await withTmpDir(async (scratch) => {
     const cwd = outsideRoot("guardme-scratch-glob-");
     await mkdir(join(scratch, "results"), { recursive: true });
     await writeFile(join(scratch, "tester-ava-1.log"), "x");
     for (const command of [`rm -f ${scratch}/tester-ava-*`, `rm -rf ${scratch}/results/*.json`, `rm -f ${scratch}/tester-ava-* && rm -rf ${scratch}/results`]) {
-      assert.equal((await shell(command, cwd)).outcome, "allow", command);
+      const decision = await shell(command, cwd);
+      assert.deepEqual([decision.outcome, decision.hard, decision.prompt], ["deny", true, undefined], command);
+      assert.match(decision.reason, /could not verify the objects matched by a shell path pattern/, command);
     }
-    // A glob outside the scratch directory, one that climbs out of it, and one in the project keep asking.
+    // Outside, traversing, and project wildcards still cannot run unattended.
     for (const command of [`rm -f ${join(scratch, "..")}/other-*`, `rm -rf ${scratch}/../*`, `rm -rf ${scratch}/*/../../x*`, "rm -rf src/*", "rm -rf *"]) {
       assert.notEqual((await shell(command, cwd)).outcome, "allow", command);
+    }
+  });
+});
+
+test("scratch cleanup allows concrete targets but cannot trust patterns in directory components", async () => {
+  await withTmpDir(async (scratch) => {
+    const cwd = outsideRoot("guardme-scratch-glob-");
+    await mkdir(join(scratch, "results"), { recursive: true });
+    await writeFile(join(scratch, "tester-ava-1.log"), "x");
+    await writeFile(join(scratch, "results", "one.json"), "{}\n");
+    for (const command of [`rm -f ${scratch}/tester-ava-1.log`, `rm -rf ${scratch}/results/one.json`, `rm -f ${scratch}/tester-ava-1.log && rm -rf ${scratch}/results`]) {
+      assert.equal((await shell(command, cwd)).outcome, "allow", command);
+    }
+    const decision = await shell(`rm -f ${scratch}/res*/one.json`, cwd);
+    assert.deepEqual([decision.outcome, decision.hard, decision.prompt], ["deny", true, undefined]);
+    const traversal = await shell(`rm -rf ${scratch}/*/../../x*`, cwd);
+    assert.deepEqual([traversal.outcome, traversal.hard, traversal.prompt], ["deny", true, undefined]);
+  });
+});
+
+test("the shell hook blocks scratch globs even when all current matches are ordinary files", async (t) => {
+  await withTmpDir(async (scratch) => {
+    const cwd = outsideRoot("guardme-scratch-hook-");
+    const report = join(scratch, "report-next.log");
+    await writeFile(report, "report data");
+    const prompt = t.mock.fn(async () => undefined);
+    const ctx = { cwd, hasUI: true, mode: "tui", isProjectTrusted: () => true, ui: { setStatus: t.mock.fn(), custom: prompt, select: prompt } };
+    await startGuardMeSession(ctx, { homeDir: join(cwd, "home"), environment: {} });
+    try {
+      const call = (command) => evaluateGuardedToolCall({ toolName: "bash", input: { command } }, ctx);
+      assert.equal(await call(`rm -f ${report}`), undefined);
+      const pattern = `rm -f ${scratch}/report-*.log`;
+      const blocked = await call(pattern);
+      assert.equal(blocked?.block, true);
+      assert.match(blocked.reason, /could not verify the objects matched by a shell path pattern/);
+      assert.deepEqual(await call(pattern), blocked);
+      assert.equal(prompt.mock.callCount(), 0);
+    } finally {
+      stopGuardMeSession(ctx);
     }
   });
 });

@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { outsideRoot } from "./support/outside-root.mjs";
+import { mockedPathIdentity, mockedShellTargets } from "./support/mapped-paths.mjs";
 
 import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-policy.ts";
 import { createBuiltInDefaultPolicy, createEmptyPolicyConfig } from "../src/config/schema.ts";
@@ -34,7 +35,7 @@ function shellRequest(cwd, command) {
       action: classified.primaryAction,
       cwd,
       command,
-      targets: classified.pathAccesses.map(({ rawPath, action }) => ({ kind: "path", raw: rawPath, action })),
+      targets: mockedShellTargets(cwd, classified),
       riskHint: classified.risk,
     },
     classified,
@@ -98,6 +99,34 @@ test("path-identity: direct read and grep hard-deny original, canonical and abso
     }
   }
   assertFinalProcessDenials(results);
+});
+
+test("path-identity: recursive content roots hard-deny process and thread reads before grants", () => {
+  const processRoot = "/proc/987654321";
+  const threadRoot = `${processRoot}/task/987654322`;
+  const searchCommand = (raw) => `grep -r sample ${raw}`;
+  const policy = policyFrom({ ...createEmptyPolicyConfig(),
+    allowCommands: ["reports", processRoot].map((raw) => ({ pattern: searchCommand(raw) })),
+    allowPaths: [{ pattern: "/proc/**", actions: ["read"] }],
+  });
+  const search = (raw, canonicalPath) => ({
+    ...identityRequest("bash", "read", mappedIdentity(raw, canonicalPath, { action: "read", recursiveSearch: true })),
+    command: searchCommand(raw),
+  });
+  const fromProcessRoot = search(processRoot, `${identityCwd}/reports`);
+  const fromThreadRoot = search("reports", threadRoot);
+  const evaluate = (request, retried = false) => evaluatePolicyRequest({
+    policy, request, warnedFingerprints: retried ? new Set([createPolicyFingerprint(request)]) : undefined,
+  });
+  assertFinalProcessDenials([
+    ["original process root", evaluate(fromProcessRoot)],
+    ["canonical thread root", evaluate(fromThreadRoot)],
+    ["identical retry", evaluate(fromThreadRoot, true)],
+    ["built-in grep", evaluate(identityRequest("grep", "read", ...fromThreadRoot.targets))],
+  ]);
+  assert.equal(evaluate(search("reports", `${identityCwd}/reports`)).outcome, "allow");
+  const list = identityRequest("ls", "list", mappedIdentity("reports", threadRoot, { action: "list" }));
+  assert.equal(evaluate(list).outcome, "allow");
 });
 
 test("path-identity: mixed shell reads precede exact, wildcard, harmless and retry decisions", () => {
@@ -618,8 +647,8 @@ test("discovery-synthesized protections are approval-gated while zero-access sta
     action: "read",
     cwd,
     targets: [
-      { kind: "path", raw: "." },
-      { kind: "path", raw: "vault/notes.txt", discovery: true },
+      mockedPathIdentity(cwd, "."),
+      mockedPathIdentity(cwd, "vault/notes.txt", { discovery: true }),
     ],
   };
 
@@ -628,7 +657,7 @@ test("discovery-synthesized protections are approval-gated while zero-access sta
   const zero = evaluatePolicyRequest({ policy: zeroPolicy, request });
   const direct = evaluatePolicyRequest({
     policy: denyPolicy,
-    request: { ...request, targets: [{ kind: "path", raw: "vault/notes.txt" }] },
+    request: { ...request, targets: [mockedPathIdentity(cwd, "vault/notes.txt")] },
   });
 
   assert.equal(coached.outcome, "coach");
@@ -864,11 +893,11 @@ test("security scanner defaults allow bare, version and scan commands without we
       const decision = evaluatePolicyRequest({ policy, request, commandClassification: classified });
       assert.equal(decision.outcome, "allow", command);
     }
-    for (const suffix of ["&& aws sts get-caller-identity", "&& cat .env", "&& cat ~/.aws/credentials", "> .env"]) {
+    for (const suffix of ["&& aws sts get-caller-identity", "&& cat .env", "&& cat ~/.aws/credentials", "&& rm -rf build/*.txt", "> .env"]) {
       const { request, classified } = shellRequest(cwd, `${scanner} --version ${suffix}`);
       assert.equal(evaluatePolicyRequest({ policy, request, commandClassification: classified }).outcome, "deny", `${scanner}: ${suffix}`);
     }
-    for (const suffix of ["&& unknown-scanner", "&& rm -rf build/*.txt"]) {
+    for (const suffix of ["&& unknown-scanner", "&& find build -delete"]) {
       const { request, classified } = shellRequest(cwd, `${scanner} --version ${suffix}`);
       assert.equal(evaluatePolicyRequest({ policy, request, commandClassification: classified }).outcome, "coach", `${scanner}: ${suffix}`);
     }
@@ -907,12 +936,11 @@ test("inside-project delete defaults coach first and ask on repeated fingerprint
   const policy = policyFrom(createEmptyPolicyConfig());
   const { request, classified } = shellRequest(cwd, "rm old.txt");
   const first = evaluatePolicyRequest({ policy, request, commandClassification: classified });
-  const fingerprint = createPolicyFingerprint(request);
   const repeated = evaluatePolicyRequest({
     policy,
     request,
     commandClassification: classified,
-    warnedFingerprints: new Set([fingerprint]),
+    warnedFingerprints: new Set([first.fingerprint]),
   });
 
   assert.equal(first.outcome, "coach");
@@ -999,8 +1027,7 @@ test("allowed commands can read stdin from /dev/null", async () => {
   const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
   for (const command of ["npm run dev </dev/null", "nohup npm run dev >/dev/null 2>&1 </dev/null &"]) {
     const { request, classified } = shellRequest(cwd, command);
-    const targets = classified.pathAccesses.map((access) => ({ kind: "path", raw: access.rawPath, action: access.action }));
-    const decision = evaluatePolicyRequest({ policy, request: { ...request, targets }, commandClassification: classified });
+    const decision = evaluatePolicyRequest({ policy, request, commandClassification: classified });
 
     assert.equal(decision.outcome, "allow", command);
   }
@@ -1234,12 +1261,11 @@ test("dangerous command evaluation returns coach first and user decision after w
   const policy = policyFrom({ ...createEmptyPolicyConfig(), dangerousCommands: [{ pattern: "rm -rf *" }] });
   const { request, classified } = shellRequest(cwd, "rm -rf build");
   const first = evaluatePolicyRequest({ policy, request, commandClassification: classified });
-  const fingerprint = createPolicyFingerprint(request);
   const repeated = evaluatePolicyRequest({
     policy,
     request,
     commandClassification: classified,
-    warnedFingerprints: new Set([fingerprint]),
+    warnedFingerprints: new Set([first.fingerprint]),
   });
 
   assert.equal(first.outcome, "coach");
@@ -1287,8 +1313,7 @@ test("shell-expanded variable paths are not treated as inside-project", async ()
   const shellNormalized = await normalizePolicyPath("$HOME/.bash_history", { cwd, shellExpansion: true });
   assert.equal(shellNormalized.isInsideProject, false);
 
-  const tildeUser = await normalizePolicyPath("~root/.bash_history", { cwd, shellExpansion: true });
-  assert.equal(tildeUser.isInsideProject, false);
+  await assert.rejects(normalizePolicyPath("~root/.bash_history", { cwd, shellExpansion: true }), /ambiguous leading tilde/);
 
   const literal = await normalizePolicyPath("$HOME/.bash_history", { cwd });
   assert.equal(literal.isInsideProject, true);
@@ -1376,11 +1401,11 @@ test("shell control-word headers and builtins do not block compound commands, hi
     "while read -r l; do echo $l; done < old.txt", "until false; do echo; done", "case x in a) echo;; esac",
     "head -n $((n+1)) file.txt", "echo $((1+2)) done", "sleep $((RANDOM % 5)); ls",
     "cd site && ls", "export X=1; echo $X", "unset X", "exec node x.js", "wait", "wait 123", "exit 0", "false || true", ":", "type node", "jobs", "disown",
-    "for i in 1 2 3; do if [ -f old.txt ]; then break; fi; continue; done", "ls /opt/homebrew/opt/node@24/bin/node", "head -1 /usr/local/bin/pnpm", "cat /usr/bin/env", "ls ~/Library/pnpm/nodejs",
+    "for i in 1 2 3; do if [ -f old.txt ]; then break; fi; continue; done", "ls /opt/homebrew/opt/node@24/bin/node", "head -1 /usr/local/bin/pnpm", "cat /usr/bin/env", `ls ${join(homedir(), "Library/pnpm/nodejs")}`,
   ]) {
     assert.equal(decide(command).outcome, "allow", command);
   }
-  for (const command of ["cd /etc && ls", "cd ../.. && ls", "export PATH=/evil:$PATH", 'export "PATH=/evil"', "export LD_PRELOAD=/evil.so", "exec aws s3 ls", "for f in $(aws s3 ls); do echo; done", "cat /opt/homebrew/etc/secrets.yaml", "echo x > /opt/homebrew/bin/pnpm", "head -n $((n+1)) .env"]) {
+  for (const command of ["cd /etc && ls", "cd ../.. && ls", "ls ~/Library/pnpm/nodejs", "export PATH=/evil:$PATH", 'export "PATH=/evil"', "export LD_PRELOAD=/evil.so", "exec aws s3 ls", "for f in $(aws s3 ls); do echo; done", "cat /opt/homebrew/etc/secrets.yaml", "echo x > /opt/homebrew/bin/pnpm", "head -n $((n+1)) .env"]) {
     assert.equal(decide(command).outcome, "deny", command);
   }
 });
