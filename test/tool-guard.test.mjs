@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -314,6 +315,124 @@ test("bash local script execution inspects script content before running", async
   assert.equal(blocked?.block, true);
   assert.match(blocked?.reason ?? "", /local script|Cloud CLI|az/i);
   stopGuardMeSession(ctx);
+});
+
+function pathIdentityPromptSpy(t, ctx) {
+  ctx.hasUI = true;
+  ctx.mode = "tui";
+  const prompt = t.mock.fn(async () => undefined);
+  ctx.ui.custom = prompt;
+  ctx.ui.select = prompt;
+  return prompt;
+}
+
+test("path-identity: derived package path errors block even with a fallback allow", async (t) => {
+  const { cwd, ctx } = await createGuardContext({
+    localPolicy: 'version: 1\nallowCommands:\n  - pattern: "npm run *"\n  - pattern: "local-script:package.json"\n',
+  });
+  t.after(() => stopGuardMeSession(ctx));
+  const prompt = pathIdentityPromptSpy(t, ctx);
+  await mkdir(join(cwd, "ready"));
+  await writeFile(join(cwd, "ready", "note.txt"), "ordinary text\n");
+  await writeFile(join(cwd, "regular.txt"), "not a directory\n");
+  await writeFile(join(cwd, "package.json"), JSON.stringify({
+    scripts: { old: "cat ready/note.txt", fresh: "echo sample > ready/new.txt", invalid: "cat regular.txt/leaf.txt" },
+  }));
+  const evaluate = (name) => evaluateGuardedToolCall({ toolName: "bash", input: { command: "npm run " + name } }, ctx);
+
+  assert.equal(await evaluate("old"), undefined, "existing ordinary file");
+  assert.equal(await evaluate("fresh"), undefined, "ordinary new leaf");
+  const first = await evaluate("invalid");
+  const retry = await evaluate("invalid");
+  assert.equal(prompt.mock.callCount(), 0);
+  assert.equal(first?.block, true, "matching fallback rule cannot allow an unresolved derived path");
+  assert.match(first.reason, /could not safely resolve one or more tool paths/i);
+  assert.deepEqual(retry, first, "retry stays a final resolution block");
+});
+
+test("path-identity: a derived package error never becomes an approval on retry", async (t) => {
+  const { cwd, ctx } = await createGuardContext({
+    localPolicy: 'version: 1\nallowCommands:\n  - pattern: "npm run invalid"\n',
+  });
+  t.after(() => stopGuardMeSession(ctx));
+  const prompt = pathIdentityPromptSpy(t, ctx);
+  await writeFile(join(cwd, "regular.txt"), "not a directory\n");
+  await writeFile(join(cwd, "package.json"), JSON.stringify({ scripts: { invalid: "cat regular.txt/leaf.txt" } }));
+  const event = { toolName: "bash", input: { command: "npm run invalid" } };
+  const first = await evaluateGuardedToolCall(event, ctx);
+  const retry = await evaluateGuardedToolCall(event, ctx);
+
+  assert.equal(first?.block, true);
+  assert.equal(retry?.block, true);
+  assert.equal(prompt.mock.callCount(), 0, "an unresolved path must not enter the approval UI on retry");
+  assert.match(first.reason, /could not safely resolve one or more tool paths/i);
+  assert.deepEqual(retry, first, "retry stays a final resolution block");
+});
+
+test("path-identity: nested-only derived path errors block rather than skip", async (t) => {
+  const { cwd, ctx } = await createGuardContext({
+    localPolicy: 'version: 1\nallowCommands:\n  - pattern: "bash check-path.sh"\n  - pattern: "cat *"\n',
+  });
+  t.after(() => stopGuardMeSession(ctx));
+  const prompt = pathIdentityPromptSpy(t, ctx);
+  await mkdir(join(cwd, "scope"));
+  await mkdir(join(cwd, "documents"));
+  await writeFile(join(cwd, "documents", "note.txt"), "ordinary text\n");
+  await writeFile(join(cwd, "scope", "documents"), "not a directory\n");
+  // The whole-file inventory can resolve the project-relative name. The existing nested inspection base cannot.
+  await writeFile(join(cwd, "check-path.sh"), "#!/bin/sh\ncd scope\ncat documents/note.txt\n");
+  const event = { toolName: "bash", input: { command: "bash check-path.sh" } };
+  const first = await evaluateGuardedToolCall(event, ctx);
+  const retry = await evaluateGuardedToolCall(event, ctx);
+  assert.equal(prompt.mock.callCount(), 0);
+  assert.equal(first?.block, true, "nested-only inspection must not skip the failed derivation");
+  assert.match(first.reason, /could not safely resolve one or more tool paths/i);
+  assert.deepEqual(retry, first, "retry stays a final resolution block");
+});
+
+test("path-identity: nested-only inspection still checks a mapped process read", async (t) => {
+  const { cwd, ctx } = await createGuardContext({
+    localPolicy: 'version: 1\nallowCommands:\n  - pattern: "bash check-path.sh"\n  - pattern: "cat *"\n',
+  });
+  t.after(() => stopGuardMeSession(ctx));
+  const prompt = pathIdentityPromptSpy(t, ctx);
+  const scope = join(cwd, "scope");
+  const localFile = join(cwd, "note.txt");
+  const alias = join(scope, "note.txt");
+  const virtualIdentity = "/proc/987654321/environ";
+  await mkdir(scope);
+  await writeFile(localFile, "ordinary text\n");
+  await writeFile(join(cwd, "check-path.sh"), "#!/bin/sh\ncd scope\ncat note.txt\n");
+
+  const directory = await fs.stat(scope);
+  const file = await fs.stat(localFile);
+  const { lstat, stat } = fs;
+  const isVirtual = (path) => typeof path === "string" && (path === "/proc" || path.startsWith("/proc/"));
+  t.mock.method(fs, "lstat", (path, ...args) => {
+    if (path === alias) return Promise.resolve({ isSymbolicLink: () => true });
+    if (!isVirtual(path)) return lstat(path, ...args);
+    return Promise.resolve(path === virtualIdentity ? file : directory);
+  });
+  t.mock.method(fs, "stat", (path, ...args) => {
+    if (path === alias || path === virtualIdentity) return Promise.resolve(file);
+    return isVirtual(path) ? Promise.resolve(directory) : stat(path, ...args);
+  });
+  const { readlink } = fs;
+  t.mock.method(fs, "readlink", (path, ...args) => {
+    if (path === alias) return Promise.resolve(virtualIdentity);
+    if (isVirtual(path)) return Promise.reject(new TypeError("Unexpected readlink in virtual procfs"));
+    return readlink(path, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const result = await evaluateGuardedToolCall({ toolName: "bash", input: { command: "bash check-path.sh" } }, ctx);
+  assert.equal(result?.block, true);
+  assert.match(result.reason, /blocks reads of process and thread environment files/);
+  assert.equal(prompt.mock.callCount(), 0);
 });
 
 test("bash package script execution inspects package.json scripts before running", async () => {
@@ -986,7 +1105,7 @@ test("agent mode audit-write failure blocks same-turn retries and defers approva
 });
 
 test("agent mode ignores persisted warnings until the first attempt in the new process is blocked", async () => {
-  const { home, cwd, ctx } = await createGuardContext();
+  const { home, ctx } = await createGuardContext();
   const call = { toolName: "bash", input: { command: "find build -delete" } };
 
   assert.equal((await evaluateGuardedToolCall(call, ctx))?.block, true);

@@ -17,7 +17,7 @@ import {
   type LocalScriptExecution,
   type PackageScriptExecution,
 } from "../policy/commands.ts";
-import { ASK_BY_RETRY, createPolicyFingerprint, evaluatePolicyRequest, isAgentAutomaticApprovalEligible, scriptFindingDecision } from "../policy/evaluate.ts";
+import { ASK_BY_RETRY, createPolicyFingerprint, evaluatePolicyRequest, inspectPolicyPathIdentities, isAgentAutomaticApprovalEligible, scriptFindingDecision } from "../policy/evaluate.ts";
 import {
   analyzeInterpreterScript,
   detectInterpreterScriptExecutions,
@@ -831,7 +831,13 @@ async function evaluateInterpreterPathAccess(
     fingerprintSeed: `interpreter-script-path:${script.rawPath}:${access.line}:${access.path}`,
     reasonCode: "script-content-denied",
   };
-  const decision = evaluatePolicyRequest({ policy: state.config.config, request: pathRequest, warnedFingerprints: currentWarnedFingerprints(state) });
+  // Interpreter analysis may label every literal operand as a write, including a source.
+  const decision = evaluatePolicyRequest({
+    policy: state.config.config,
+    request: pathRequest,
+    coarsePathActions: true,
+    warnedFingerprints: currentWarnedFingerprints(state),
+  });
   const handled = await handlePolicyDecision(state, ctx, pathRequest, decision);
   return handled
     ? block(`GuardMe blocked script ${script.rawPath} at line ${access.line} before execution: it would ${access.action} '${redactSensitiveText(access.path)}'. Code: ${redactSensitiveText(access.preview)}\n\n${handled.reason}`)
@@ -870,10 +876,7 @@ async function evaluateScriptContentInspection(
   for (const command of inspection.commands) {
     const derived = await scriptCommandPolicyRequest(parentRequest, command, source, state.homeDir, shellDirectory);
     if ("error" in derived) {
-      if (source.nestedScriptsOnly) {
-        continue;
-      }
-      return handleUninspectableScriptContent(state, ctx, parentRequest, source, derived.error);
+      return block(derived.error);
     }
 
     const lineBlock = await scriptLineBlock(state, ctx, derived, command, source);
@@ -917,7 +920,10 @@ async function scriptLineBlock(
   source: ScriptContentInspectionOptions,
 ): Promise<ToolCallBlockResult | "skip" | undefined> {
   if (source.nestedScriptsOnly) {
-    return undefined;
+    // Normal command rules were already evaluated, but this pass can map a
+    // different identity using an existing script-directory fact.
+    const denied = inspectPolicyPathIdentities(derived.request, derived.commandClassification);
+    return denied ? block(denied.reason) : undefined;
   }
   const decision = evaluatePolicyRequest({
     policy: state.config.config,
@@ -1751,7 +1757,9 @@ async function shellCommandTargets(
   homeDir: string | undefined,
   baseDirectory?: string,
 ): Promise<{ readonly targets: readonly PathTarget[] } | { readonly error: string }> {
-  const normalized = await normalizeTargets(commandClassification.targetPaths, cwd, homeDir, true, baseDirectory);
+  const operands = new Set(commandClassification.targetPaths);
+  for (const access of commandClassification.pathAccesses) operands.add(access.rawPath);
+  const normalized = await normalizeTargets([...operands], cwd, homeDir, true, baseDirectory);
   if ("error" in normalized) {
     return normalized;
   }

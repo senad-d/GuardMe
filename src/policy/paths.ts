@@ -1,5 +1,6 @@
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { realpath, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep } from "node:path";
+import type { Stats } from "node:fs";
+import { lstat, readlink, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 
 import type { PathTarget, PolicyAction } from "./action.ts";
@@ -28,11 +29,15 @@ export interface NormalizedPolicyPath {
   readonly inputPath: string;
   readonly absolutePath: string;
   readonly canonicalPath: string;
+  /** Physical directory entry, when the final component is a symlink. */
+  readonly finalSymlinkPath?: string;
   readonly projectRoot: string;
   readonly projectRelativePath?: string;
   readonly exists: boolean;
   readonly isInsideProject: boolean;
   readonly hadTraversal: boolean;
+  /** False for evaluator identities retained only for deny-direction matching. */
+  readonly identityVerified?: boolean;
   readonly nearestExistingParent?: string;
   /** Mirrors PathTarget.discovery for targets synthesized by discovery scans. */
   readonly discovery?: boolean;
@@ -47,14 +52,14 @@ export interface NormalizedPolicyPath {
   readonly action?: PolicyAction;
 }
 
+export type MappedPathTarget = PathTarget & Pick<NormalizedPolicyPath, "finalSymlinkPath">;
+
 export interface PolicyPathMatchOptions {
   readonly cwd: string;
   readonly homeDir?: string;
   /**
-   * "all" (default) also matches the raw input path, which is safe only for
-   * deny-direction rules. "resolved" matches canonical/absolute forms alone so
-   * traversal (`docs/../..`) or symlink escapes cannot satisfy an allow rule
-   * written for the un-escaped location.
+   * "all" (default) also matches the original path and is for deny rules.
+   * "resolved" matches only the canonical and project-relative identities.
    */
   readonly candidateScope?: "all" | "resolved";
 }
@@ -70,14 +75,21 @@ export async function normalizePolicyPath(
   rawPath: string,
   options: NormalizePolicyPathOptions,
 ): Promise<NormalizedPolicyPath> {
-  const homeDir = resolve(options.homeDir ?? homedir());
   const projectRoot = await canonicalizeProjectRoot(options.cwd);
-  const inputPath = stripPiPathPrefix(rawPath.trim());
+  const inputPath = options.shellExpansion ? rawPath : stripPiPathPrefix(rawPath.trim());
+  const homeDir = options.homeDir ?? homedir();
   const expandedPath = expandHome(inputPath, homeDir);
-  const hadTraversal = hasTraversalSegment(expandedPath);
+  const baseSpelling = options.baseDirectory ?? options.cwd;
+  const absolutePath = absoluteSpelling(expandedPath, absoluteSpelling(baseSpelling));
+  const hadTraversal = hasTraversalSegment(absolutePath);
   const unresolvedShellReference = options.shellExpansion === true && containsUnresolvedShellReference(expandedPath);
-  const absolutePath = isAbsolute(expandedPath) ? resolve(expandedPath) : resolve(options.baseDirectory ?? projectRoot, expandedPath);
-  const canonical = await canonicalizePath(absolutePath);
+  const base = !isAbsolute(expandedPath) && options.baseDirectory !== undefined
+    ? await canonicalizeProjectRoot(options.baseDirectory)
+    : projectRoot;
+  const resolutionPath = expandedPath === inputPath
+    ? absoluteSpelling(expandedPath, base)
+    : expandHome(inputPath, await canonicalizeProjectRoot(homeDir));
+  const canonical = await canonicalizePath(resolutionPath, true);
   const isInsideProject = !unresolvedShellReference && isPathInside(projectRoot, canonical.canonicalPath);
   const projectRelativePath = isInsideProject ? toPosixPath(relative(projectRoot, canonical.canonicalPath) || ".") : undefined;
 
@@ -89,18 +101,20 @@ export async function normalizePolicyPath(
     projectRoot,
     projectRelativePath,
     exists: canonical.exists,
+    ...(canonical.finalSymlinkPath ? { finalSymlinkPath: canonical.finalSymlinkPath } : {}),
     isInsideProject,
     hadTraversal,
     ...(canonical.nearestExistingParent ? { nearestExistingParent: canonical.nearestExistingParent } : {}),
   };
 }
 
-export function pathTargetFromNormalizedPath(normalizedPath: NormalizedPolicyPath): PathTarget {
+export function pathTargetFromNormalizedPath(normalizedPath: NormalizedPolicyPath): MappedPathTarget {
   return {
     kind: "path",
     raw: normalizedPath.rawPath,
     absolutePath: normalizedPath.absolutePath,
     canonicalPath: normalizedPath.canonicalPath,
+    ...(normalizedPath.finalSymlinkPath ? { finalSymlinkPath: normalizedPath.finalSymlinkPath } : {}),
     projectRoot: normalizedPath.projectRoot,
     projectRelativePath: normalizedPath.projectRelativePath,
     exists: normalizedPath.exists,
@@ -115,10 +129,10 @@ export function stripPiPathPrefix(pathValue: string): string {
 
 export function expandHome(pathValue: string, homeDir = homedir()): string {
   if (pathValue === "~") {
-    return resolve(homeDir);
+    return absoluteSpelling(homeDir);
   }
   if (pathValue.startsWith(`~${sep}`) || pathValue.startsWith("~/")) {
-    return join(resolve(homeDir), pathValue.slice(2));
+    return `${absoluteSpelling(homeDir)}${sep}${pathValue.slice(2)}`;
   }
   return pathValue;
 }
@@ -138,7 +152,7 @@ export function isPathInside(parentPath: string, childPath: string): boolean {
   const parent = resolve(parentPath);
   const child = resolve(childPath);
   const childRelative = relative(parent, child);
-  return childRelative === "" || (!childRelative.startsWith("..") && !isAbsolute(childRelative));
+  return childRelative !== ".." && !childRelative.startsWith(`..${sep}`) && !isAbsolute(childRelative);
 }
 
 export function matchPolicyPathPattern(
@@ -206,61 +220,110 @@ function normalizePattern(pattern: string, projectRoot: string, homeDir: string)
 }
 
 function pathMatchCandidates(normalizedPath: NormalizedPolicyPath, scope: "all" | "resolved"): readonly string[] {
-  const candidates = new Set<string>();
-  candidates.add(toPosixPath(normalizedPath.canonicalPath));
-  candidates.add(toPosixPath(normalizedPath.absolutePath));
+  const candidates = new Set([toPosixPath(normalizedPath.canonicalPath)]);
   if (normalizedPath.projectRelativePath) {
     candidates.add(normalizedPath.projectRelativePath);
   }
-  if (scope === "all" && normalizedPath.inputPath !== "") {
-    candidates.add(toPosixPath(normalizedPath.inputPath));
+  if (scope === "all") {
+    candidates.add(toPosixPath(normalizedPath.absolutePath));
+    candidates.add(toPosixPath(resolve(normalizedPath.absolutePath)));
+    if (normalizedPath.finalSymlinkPath) {
+      candidates.add(toPosixPath(normalizedPath.finalSymlinkPath));
+      if (isPathInside(normalizedPath.projectRoot, normalizedPath.finalSymlinkPath)) {
+        candidates.add(toPosixPath(relative(normalizedPath.projectRoot, normalizedPath.finalSymlinkPath)));
+      }
+    }
+    if (normalizedPath.inputPath !== "") {
+      candidates.add(toPosixPath(normalizedPath.inputPath));
+      candidates.add(toPosixPath(normalizedPath.rawPath));
+    }
   }
   return [...candidates];
 }
 
-async function canonicalizeProjectRoot(cwd: string): Promise<string> {
-  try {
-    return await realpath(cwd);
-  } catch {
-    return resolve(cwd);
-  }
+export async function canonicalizeProjectRoot(cwd: string): Promise<string> {
+  const root = await canonicalizePath(absoluteSpelling(cwd), false);
+  requireDirectory(root.info);
+  return root.canonicalPath;
 }
 
-async function canonicalizePath(absolutePath: string): Promise<{
-  readonly canonicalPath: string;
-  readonly exists: boolean;
-  readonly nearestExistingParent?: string;
-}> {
-  try {
-    await stat(absolutePath);
-    return { canonicalPath: await realpath(absolutePath), exists: true };
-  } catch (error) {
-    if (!isMissingPathError(error)) {
+function absoluteSpelling(path: string, base?: string): string {
+  const nativePath = sep === "/" ? path : path.replaceAll("/", sep);
+  return isAbsolute(nativePath) ? nativePath : `${base ?? process.cwd()}${sep}${nativePath}`;
+}
+
+type CanonicalPath =
+  | { readonly canonicalPath: string; readonly exists: true; readonly info: Stats; readonly nearestExistingParent?: never; readonly finalSymlinkPath?: string }
+  | { readonly canonicalPath: string; readonly exists: false; readonly info?: never; readonly nearestExistingParent: string; readonly finalSymlinkPath?: never };
+
+// Follow each component before interpreting the next one. Only the original
+// operand (not a link destination or a base) may have a missing suffix.
+async function canonicalizePath(absolutePath: string, allowMissing: boolean, links = { remaining: 40 }): Promise<CanonicalPath> {
+  const { root } = parse(absolutePath);
+  const components = absolutePath.slice(root.length).split(sep).filter(Boolean);
+  let current = root;
+  let finalSymlinkPath: string | undefined;
+  let info = await lstat(root);
+  for (const [index, component] of components.entries()) {
+    requireDirectory(info);
+    if (component === ".") continue;
+    if (component === "..") {
+      current = dirname(current);
+      info = await lstat(current);
+      requireDirectory(info);
+      continue;
+    }
+
+    const entry = join(current, component);
+    const entryInfo = await lstat(entry).catch((error: unknown) => {
+      if (allowMissing && isMissingPathError(error)) return undefined;
       throw error;
-    }
+    });
+    if (!entryInfo) return missingSuffix(current, components.slice(index));
+    const symbolicLink = entryInfo.isSymbolicLink();
+    if (symbolicLink && index === components.length - 1) finalSymlinkPath = entry;
+    const resolved = symbolicLink
+      ? await followLink(entry, current, links)
+      : { canonicalPath: entry, info: entryInfo };
+    current = resolved.canonicalPath;
+    info = resolved.info;
   }
+  if (absolutePath.endsWith(sep)) requireDirectory(info);
+  return { canonicalPath: current, exists: true, info, finalSymlinkPath };
+}
 
-  const missingSegments: string[] = [];
-  let current = absolutePath;
-  while (dirname(current) !== current) {
-    missingSegments.unshift(current.slice(dirname(current).length + 1));
-    current = dirname(current);
-    try {
-      await stat(current);
-      const canonicalParent = await realpath(current);
-      return {
-        canonicalPath: resolve(canonicalParent, ...missingSegments),
-        exists: false,
-        nearestExistingParent: canonicalParent,
-      };
-    } catch (error) {
-      if (!isMissingPathError(error)) {
-        throw error;
-      }
-    }
+async function followLink(entry: string, parent: string, links: { remaining: number }): Promise<{ canonicalPath: string; info: Stats }> {
+  if (links.remaining === 0) throw new Error("Too many symbolic links in policy path.");
+  links.remaining -= 1;
+  const destination = absoluteSpelling(await readlink(entry), parent);
+  const resolved = await canonicalizePath(destination, false, links);
+  // Some filesystem links do not behave like textual link destinations.
+  const actual = await stat(entry);
+  if (!resolved.exists || resolved.info.dev !== actual.dev || resolved.info.ino !== actual.ino) {
+    throw new Error("Symbolic link target could not be verified.");
   }
+  return resolved;
+}
 
-  return { canonicalPath: absolutePath, exists: false };
+function requireDirectory(info: Stats | undefined): void {
+  if (!info?.isDirectory()) throw new Error("Policy path requires an existing directory.");
+}
+
+function missingSuffix(parent: string, suffix: readonly string[]): CanonicalPath {
+  if (suffix.includes("..") || suffix.includes(".")) {
+    throw new Error("Cannot resolve dot components after a missing path component.");
+  }
+  return { canonicalPath: join(parent, ...suffix), exists: false, nearestExistingParent: parent };
+}
+
+/** Recognize Linux process and thread environment names without filesystem access. */
+export function isProcessEnvironmentPath(path: string): boolean {
+  const spelling = stripPiPathPrefix(path);
+  if (!spelling.startsWith("/")) return false;
+  const [mount, processId, ...tail] = posix.normalize(spelling).split("/").filter(Boolean);
+  if (mount !== "proc" || !processId || !/^(?:[0-9]+|self|thread-self)$/u.test(processId)) return false;
+  if (tail.length === 1) return tail[0] === "environ";
+  return tail.length === 3 && tail[0] === "task" && /^[0-9]+$/u.test(tail[1] ?? "") && tail[2] === "environ";
 }
 
 function hasTraversalSegment(pathValue: string): boolean {

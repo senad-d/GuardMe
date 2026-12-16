@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { basename, relative, resolve } from "node:path";
+import { basename, isAbsolute, relative, resolve } from "node:path";
 
 import type { MergedGuardMePolicyConfig, SourcedGuardMePathRule, SourcedGuardMeRule } from "../config/merge-policy.ts";
 import {
@@ -30,7 +30,7 @@ import {
   tokenizeShellCommand,
   withoutOutputRedirections,
 } from "./commands.ts";
-import { type NormalizedPolicyPath, isAnchoredPolicyPathPattern, isPathInside, matchPolicyPathPattern, toPosixPath } from "./paths.ts";
+import { type MappedPathTarget, type NormalizedPolicyPath, isAnchoredPolicyPathPattern, isPathInside, isProcessEnvironmentPath, matchPolicyPathPattern, stripPiPathPrefix, toPosixPath } from "./paths.ts";
 import { isHarmlessShellSegment } from "./harmless-segments.ts";
 import { protectedRuleUnderRoot } from "./recursive-search.ts";
 import { redactSensitiveText } from "./redact.ts";
@@ -40,6 +40,8 @@ export interface EvaluatePolicyRequestOptions {
   readonly policy: MergedGuardMePolicyConfig;
   readonly request: PolicyRequest;
   readonly commandClassification?: CommandClassification;
+  /** The caller maps possible inputs and outputs to the same action (e.g. interpreter analysis). */
+  readonly coarsePathActions?: boolean;
   readonly warnedFingerprints?: ReadonlySet<string>;
 }
 
@@ -70,10 +72,12 @@ export const ASK_BY_RETRY =
 export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): PolicyDecision {
   const { policy, request } = options;
   const command = options.commandClassification ?? (request.command ? classifyShellCommand(request.command) : undefined);
-  const pathTargets = request.targets.filter((target): target is PathTarget => target.kind === "path");
-  const normalizedPaths = pathTargets.map((target) => withCommandAccessFlags(normalizedPathFromTarget(target, request.cwd), command));
+  const normalizedPaths = normalizedRequestPaths(request, command);
   const directPaths = normalizedPaths.filter((path) => !path.discovery);
   const discoveryPaths = normalizedPaths.filter((path) => path.discovery);
+
+  const identityDenial = pathIdentityDenial(request, normalizedPaths, command, options.coarsePathActions === true);
+  if (identityDenial) return identityDenial;
 
   if (command?.hardDenied) {
     return denyDecision(request, "hard-denied", command.reason, [hardDenyMatchedRule(command)], true, request.reasonCode ?? "hard-denied-command");
@@ -99,7 +103,9 @@ export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): Po
     return denyDecision(request, "medium", pathDeny.reason ?? `Path denied by ${pathDeny.source.kind} policy.`, [matchedRule(pathDeny)], false);
   }
 
-  const outsidePathDenial = firstOutsidePathDefaultDenial(policy, request, normalizedPaths);
+  // Pattern-only discovery targets can trigger protections but never grant access.
+  const concretePaths = normalizedPaths.filter((path) => path.identityVerified);
+  const outsidePathDenial = firstOutsidePathDefaultDenial(policy, request, concretePaths);
   if (outsidePathDenial) {
     return outsidePathDenial;
   }
@@ -118,8 +124,8 @@ export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): Po
     return evaluateCommandSegments(policy, request, command, options.warnedFingerprints);
   }
 
-  if (normalizedPaths.length > 0) {
-    return evaluatePathDefaultsAndAllows(policy, request, normalizedPaths, options.warnedFingerprints);
+  if (concretePaths.length > 0) {
+    return evaluatePathDefaultsAndAllows(policy, request, concretePaths, options.warnedFingerprints);
   }
 
   return allowDecision(request, "No GuardMe deny rule matched this request.", []);
@@ -271,7 +277,7 @@ function evaluateCommandSegment(
   if (!exactAllow && builtinReason) {
     return { failure: builtinApprovalFailure(request, segment, builtinReason, failureIndex) };
   }
-  const projectScopedDelete = isUnattendedPathMutation(segment, request.cwd, policy, request.scratchRoots ?? []);
+  const projectScopedDelete = isUnattendedPathMutation(segment, request, policy);
   const dangerousRule = firstMatchingSegmentCommandRule(policy.dangerousCommands, segment);
   const segmentRequiresExact = commandSegmentRequiresExactAllow(segment, Boolean(request.requiresExactCommandAllow), projectScopedDelete);
 
@@ -365,14 +371,17 @@ function isNullOutputAccess(access: CommandPathAccess): boolean {
   return access.action === "write" && isNullOutputSink(access.rawPath);
 }
 
-// Resolves a segment operand through the request's normalized targets, which
-// carry symlink-resolved paths, and falls back to resolving it against the
-// shell directory (cwd unless an inspected script changed it). Returns the
-// path relative to the project or the session TMPDIR, whichever holds it.
+// The request-wide gate must prove all mappings for an operand agree before
+// any segment can use its path relative to the project or session TMPDIR.
+function mappedOperand(request: PolicyRequest, rawPath: string): NormalizedPolicyPath | undefined {
+  const target = request.targets.find((candidate): candidate is PathTarget => candidate.kind === "path" && !candidate.discovery && candidate.raw === rawPath);
+  const path = target && normalizedPathFromTarget(target, request.cwd);
+  return path?.identityVerified ? path : undefined;
+}
+
 function allowedRootRelativePath(request: PolicyRequest, rawPath: string): string | undefined {
-  const target = request.targets.find((candidate): candidate is PathTarget => candidate.kind === "path" && candidate.raw === rawPath);
-  const fallback: PathTarget = request.shellDirectory ? { kind: "path", raw: rawPath, absolutePath: resolve(request.shellDirectory, rawPath) } : { kind: "path", raw: rawPath };
-  const path = normalizedPathFromTarget(target ?? fallback, request.cwd);
+  const path = mappedOperand(request, rawPath);
+  if (!path) return undefined;
   if (path.isInsideProject) {
     return path.projectRelativePath;
   }
@@ -547,9 +556,8 @@ const COMMAND_GLOB_CHARACTERS = /[*?[\]{}]/u;
 // a recursive removal of git-tracked paths asks first (trackedRemovalTarget).
 function isUnattendedPathMutation(
   segment: ExecutableCommandSegment,
-  cwd: string,
+  request: PolicyRequest,
   policy: MergedGuardMePolicyConfig,
-  scratchRoots: readonly string[],
 ): boolean {
   if (segment.hardDenied || segment.targetPaths.length === 0) {
     return false;
@@ -562,19 +570,18 @@ function isUnattendedPathMutation(
   } else if (!UNATTENDED_WRITE_ACTIONS.has(segment.action)) {
     return false;
   }
-  return segment.targetPaths.every((raw) => isUnattendedTarget(segment, raw, cwd, policy, scratchRoots));
+  return segment.targetPaths.every((raw) => isUnattendedTarget(segment, raw, request, policy));
 }
 
 // `rm -f /tmp/session/tester-*`: a glob expands below its literal directory, so one whose
 // directory is the session's own scratch directory (TMPDIR) removes only that session's files
 // (Mission my-shop: an agent's cleanup of its own scratch files waited 267 minutes for approval).
-function isScratchGlob(raw: string, cwd: string, scratchRoots: readonly string[]): boolean {
-  const directory = raw.slice(0, raw.lastIndexOf("/", raw.search(COMMAND_GLOB_CHARACTERS)));
-  if (directory === "" || raw.includes("..")) {
-    return false;
-  }
-  const path = normalizedPathFromTarget({ kind: "path", raw: directory }, cwd);
-  return scratchRoots.some((root) => path.canonicalPath === root || isPathInside(root, path.canonicalPath));
+function isScratchGlob(canonicalPath: string, scratchRoots: readonly string[]): boolean {
+  const path = toPosixPath(canonicalPath);
+  const firstGlob = path.search(COMMAND_GLOB_CHARACTERS);
+  if (firstGlob < 0) return false;
+  const directory = path.slice(0, path.lastIndexOf("/", firstGlob));
+  return directory !== "" && scratchRoots.some((root) => isPathInside(root, directory));
 }
 
 // Each path is judged by its own access: the read source of `cat /etc/hosts >
@@ -582,10 +589,11 @@ function isScratchGlob(raw: string, cwd: string, scratchRoots: readonly string[]
 function isUnattendedTarget(
   segment: ExecutableCommandSegment,
   raw: string,
-  cwd: string,
+  request: PolicyRequest,
   policy: MergedGuardMePolicyConfig,
-  scratchRoots: readonly string[],
 ): boolean {
+  const path = mappedOperand(request, raw);
+  if (!path) return false;
   const accessActions = segment.classification.pathAccesses.filter((access) => access.rawPath === raw).map((access) => access.action);
   const actions = accessActions.length > 0 ? accessActions : [segment.action];
   if (actions.every((action) => action === "read" || action === "list")) {
@@ -595,9 +603,8 @@ function isUnattendedTarget(
     return false;
   }
   if (COMMAND_GLOB_CHARACTERS.test(raw)) {
-    return isScratchGlob(raw, cwd, scratchRoots);
+    return !raw.includes("..") && isScratchGlob(path.canonicalPath, request.scratchRoots ?? []);
   }
-  const path = normalizedPathFromTarget({ kind: "path", raw }, cwd);
   if (path.isInsideProject) {
     return path.projectRelativePath !== undefined && path.projectRelativePath !== ".";
   }
@@ -1009,6 +1016,119 @@ function formatProtectedRuleReason(rule: MatchedRule, reason: string): string {
   return `Protected by GuardMe: ${rule.category}${patternLabel} -> ${reason} What it holds would be sent to the model, so this is blocked and no approval allows it.\nNote: Try using the tool when one is available that matches the command intent.`;
 }
 
+/** Check the identity invariants even in a pass that skips normal command policy. */
+export function inspectPolicyPathIdentities(request: PolicyRequest, command: CommandClassification): PolicyDecision | undefined {
+  return pathIdentityDenial(request, normalizedRequestPaths(request, command), command, true);
+}
+
+function normalizedRequestPaths(request: PolicyRequest, command: CommandClassification | undefined): readonly NormalizedPolicyPath[] {
+  return request.targets
+    .filter((target): target is PathTarget => target.kind === "path")
+    .map((target) => withCommandAccessFlags(normalizedPathFromTarget(target, request.cwd), command));
+}
+
+function pathIdentityDenial(
+  request: PolicyRequest,
+  paths: readonly NormalizedPolicyPath[],
+  command: CommandClassification | undefined,
+  coarsePathActions: boolean,
+): PolicyDecision | undefined {
+  const accesses = command?.pathAccesses ?? [];
+  const coarse = coarsePathActions || command !== undefined;
+  if (readsProcessEnvironment(paths, request.action, command, coarse)) {
+    return hardIdentityDenial(request, "GuardMe blocks reads of process and thread environment files.");
+  }
+  if (hasUnverifiedPathIdentity(paths, accesses)) {
+    return hardIdentityDenial(request, "GuardMe could not verify an unambiguous identity for one or more paths.");
+  }
+  if (mayReplaceOutsideLink(paths, accesses, request.action, coarse)) {
+    return hardIdentityDenial(request, "GuardMe blocks operations that may remove or replace a symbolic link outside the project.");
+  }
+  return undefined;
+}
+
+function mayReplaceOutsideLink(
+  paths: readonly NormalizedPolicyPath[],
+  accesses: readonly CommandPathAccess[],
+  requestAction: PolicyAction,
+  coarsePathActions: boolean,
+): boolean {
+  const canReplace = (action: PolicyAction) => DELETE_LIKE_ACTIONS.has(action) || (coarsePathActions && PATH_MUTATION_ACTIONS.has(action));
+  return paths.some((path) => path.finalSymlinkPath !== undefined && !isPathInside(path.projectRoot, path.finalSymlinkPath)
+    && (canReplace(path.action ?? requestAction) || accesses.some((access) => access.rawPath === path.rawPath && canReplace(access.action))));
+}
+
+function hardIdentityDenial(request: PolicyRequest, reason: string): PolicyDecision {
+  return denyDecision(request, "hard-denied", reason, [
+    { category: "hardDeny", source: { kind: "builtin", label: "path identity protection" }, reason },
+  ], true);
+}
+
+function readsProcessEnvironment(
+  paths: readonly NormalizedPolicyPath[],
+  requestAction: PolicyAction,
+  command: CommandClassification | undefined,
+  coarsePathActions: boolean,
+): boolean {
+  const protectedPaths = paths.filter((path) => [path.rawPath, path.inputPath, path.absolutePath, path.canonicalPath, path.finalSymlinkPath]
+    .some((candidate) => candidate !== undefined && isProcessEnvironmentPath(candidate)));
+  const protectedOperands = new Set(protectedPaths.map((path) => path.rawPath));
+  const accesses = command?.pathAccesses.filter((access) => protectedOperands.has(access.rawPath) || isProcessEnvironmentPath(access.rawPath)) ?? [];
+  // A coarse tag is not proof: a transfer may tag both operands as writes,
+  // and a command that normally lists may read a file in some modes.
+  if (accesses.some((access) => access.action !== "list")) return true;
+  const listings = new Set(accesses.filter((access) => !access.existenceOnly && !access.directoryChange).map((access) => access.rawPath));
+  if (command && listings.size > 0) {
+    const segments = extractExecutableCommandSegments(command.rawCommand);
+    if ([...listings].some((operand) => !isProvenShellListing(segments, operand))) return true;
+  }
+
+  const checkedOperands = new Set(accesses.map((access) => access.rawPath));
+  return protectedPaths.some((path) => {
+    const hasNonContentAccess = checkedOperands.has(path.rawPath);
+    if (path.action === undefined && path.existenceCheck && hasNonContentAccess) return false;
+    const action = path.action ?? requestAction;
+    if (action === "list") return coarsePathActions && !hasNonContentAccess;
+    return action === "read" || action === "edit" || action === "shell" || coarsePathActions;
+  });
+}
+
+function isProvenShellListing(segments: readonly ExecutableCommandSegment[], operand: string): boolean {
+  const matching = segments.filter((segment) => segment.classification.pathAccesses.some((access) => access.rawPath === operand));
+  return matching.length > 0 && matching.every((segment) => isNonContentListing(segment, operand));
+}
+
+function isNonContentListing(segment: ExecutableCommandSegment, operand: string): boolean {
+  const accesses = segment.classification.pathAccesses.filter((access) => access.rawPath === operand);
+  if (accesses.some((access) => access.action !== "list")) return false;
+  if (accesses.every((access) => access.existenceOnly || access.directoryChange) || segment.commandName === "ls") return true;
+  if (segment.commandName !== "tree" && segment.commandName !== "find") return false;
+  // Only ordinary operand-only listings are proven here. Do not infer the
+  // effects of options, such as a file-input mode, from a list label.
+  const words = tokenizeShellCommand(segment.normalizedText);
+  const executable = words.findIndex((word) => !isEnvAssignment(word));
+  return basename(words[executable] ?? "") === segment.commandName
+    && words.slice(executable + 1).every((word) => !word.startsWith("-") && segment.targetPaths.includes(word));
+}
+
+function hasUnverifiedPathIdentity(paths: readonly NormalizedPolicyPath[], accesses: readonly CommandPathAccess[]): boolean {
+  const mapped = new Map<string, NormalizedPolicyPath>();
+  for (const path of paths) {
+    if (path.identityVerified === false) return true;
+    if (path.identityVerified === undefined) continue; // A pattern-only discovery hint.
+    const previous = mapped.get(path.rawPath);
+    if (previous && !samePathIdentity(previous, path)) return true;
+    mapped.set(path.rawPath, path);
+  }
+  return accesses.some((access) => !mapped.has(access.rawPath) || hasUnresolvedShellReference(access.rawPath));
+}
+
+function samePathIdentity(left: NormalizedPolicyPath, right: NormalizedPolicyPath): boolean {
+  return left.canonicalPath === right.canonicalPath && left.absolutePath === right.absolutePath && left.finalSymlinkPath === right.finalSymlinkPath
+    && left.projectRoot === right.projectRoot && left.isInsideProject === right.isInsideProject
+    && left.exists === right.exists;
+}
+
 function firstHardPathDenial(
   policy: MergedGuardMePolicyConfig,
   paths: readonly NormalizedPolicyPath[],
@@ -1048,6 +1168,7 @@ function firstPathAllow(
   path: NormalizedPolicyPath,
   action: PolicyAction,
 ): SourcedGuardMePathRule | undefined {
+  if (!path.identityVerified) return undefined;
   const allow = firstMatchingPathRule(policy.allowPaths, [path], action, false, "resolved");
   if (allow) {
     return allow;
@@ -1485,7 +1606,7 @@ function keywordCredentialPattern(basename: string): string | undefined {
 }
 
 function credentialPathCandidates(path: NormalizedPolicyPath): readonly string[] {
-  return [path.rawPath, path.inputPath, path.projectRelativePath, path.absolutePath, path.canonicalPath]
+  return [path.rawPath, path.inputPath, path.projectRelativePath, path.absolutePath, path.canonicalPath, path.finalSymlinkPath]
     .filter((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "")
     .map((candidate) => toPosixPath(candidate).toLowerCase());
 }
@@ -1518,23 +1639,38 @@ function hardDenyMatchedRule(command: CommandClassification, category: MatchedRu
   };
 }
 
-function normalizedPathFromTarget(target: PathTarget, cwd: string): NormalizedPolicyPath {
+function isCanonicalSpelling(path: string | undefined): path is string {
+  return path !== undefined && isAbsolute(path) && resolve(path) === path;
+}
+
+function normalizedPathFromTarget(target: MappedPathTarget, cwd: string): NormalizedPolicyPath {
   const projectRoot = target.projectRoot ?? resolve(cwd);
-  const absolutePath = target.absolutePath ?? target.canonicalPath ?? resolve(projectRoot, target.raw);
+  const inputPath = stripPiPathPrefix(target.raw);
+  // Incomplete identities are retained for protection checks, never for grants.
+  const absolutePath = target.absolutePath ?? resolve(cwd, inputPath);
   const canonicalPath = target.canonicalPath ?? absolutePath;
-  const isInsideProject = target.isInsideProject ?? isPathInside(projectRoot, canonicalPath);
-  const projectRelativePath = target.projectRelativePath ?? (isInsideProject ? toPosixPath(relative(projectRoot, canonicalPath) || ".") : undefined);
+  const isInsideProject = target.isInsideProject !== false && isPathInside(projectRoot, canonicalPath);
+  const projectRelativePath = isInsideProject ? toPosixPath(relative(projectRoot, canonicalPath) || ".") : undefined;
+  const patternOnly = target.discovery && target.action !== "read" && target.absolutePath === undefined
+    && target.canonicalPath === undefined && target.projectRoot === undefined && target.exists === undefined;
+  const identityVerified = !patternOnly && isCanonicalSpelling(target.canonicalPath) && isCanonicalSpelling(target.projectRoot)
+    && (target.absolutePath === undefined || isAbsolute(target.absolutePath))
+    && (target.finalSymlinkPath === undefined || (target.exists === true && isCanonicalSpelling(target.finalSymlinkPath)))
+    && (target.isInsideProject !== true || isInsideProject)
+    && (target.projectRelativePath === undefined || target.projectRelativePath === projectRelativePath);
 
   return {
     rawPath: target.raw,
-    inputPath: target.raw,
+    inputPath,
     absolutePath,
     canonicalPath,
+    finalSymlinkPath: target.finalSymlinkPath,
     projectRoot,
     projectRelativePath,
     exists: target.exists ?? false,
     isInsideProject,
     hadTraversal: target.hadTraversal ?? false,
+    identityVerified: patternOnly ? undefined : identityVerified,
     ...(target.discovery ? { discovery: true } : {}),
     ...(target.existenceCheck ? { existenceCheck: true } : {}),
     ...(target.directoryChange ? { directoryChange: true } : {}),

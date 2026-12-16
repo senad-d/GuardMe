@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, symlink, writeFile } from "node:fs/promises";
+import fs, { chmod, mkdir, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -12,6 +13,133 @@ async function nativeFile(path, hex = "7f454c46") {
   await writeFile(path, Buffer.from(hex, "hex"));
   await chmod(path, 0o755);
 }
+
+test("path-identity: native header probes never open protected or ambiguous identities", async (t) => {
+  const cwd = outsideRoot("guardme-path-identity-native-");
+  const safe = join(cwd, "safe");
+  const ambiguous = join(cwd, "ambiguous");
+  const original = "/proc/987654320/environ";
+  const canonical = "/proc/987654321/environ";
+  const virtual = join(cwd, "virtual");
+  const scratch = join(cwd, "scratch");
+  await Promise.all([nativeFile(safe), nativeFile(ambiguous), mkdir(scratch)]);
+  const executable = await fs.stat(safe);
+  const directory = await fs.stat(scratch);
+  const virtualRoot = "/proc/987654321";
+  const links = new Map([[original, safe], [virtual, canonical], [scratch, virtualRoot]]);
+  const resolved = new Map([...links, [virtualRoot, virtualRoot], [canonical, canonical]]);
+  const virtualProc = (path) => typeof path === "string" && (path === "/proc" || path.startsWith("/proc/"));
+  const regular = (path) => path === canonical || path === original;
+  const fsRealpath = fs.realpath;
+  const fsStat = fs.stat;
+  const fsLstat = fs.lstat;
+  const fsReadlink = fs.readlink;
+  const fsOpen = fs.open;
+  t.mock.method(fs, "realpath", (path, ...args) => {
+    if (resolved.has(path)) return Promise.resolve(resolved.get(path));
+    if (virtualProc(path)) return Promise.resolve(path);
+    return fsRealpath(path, ...args);
+  });
+  t.mock.method(fs, "stat", (path, ...args) => {
+    if (virtualProc(path)) return Promise.resolve(regular(path) ? executable : directory);
+    return fsStat(path, ...args);
+  });
+  t.mock.method(fs, "lstat", (path, ...args) => {
+    if (links.has(path)) return Promise.resolve({ isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false });
+    if (virtualProc(path)) return Promise.resolve(regular(path) ? executable : directory);
+    return fsLstat(path, ...args);
+  });
+  t.mock.method(fs, "readlink", (path, ...args) => {
+    if (links.has(path)) return Promise.resolve(links.get(path));
+    if (virtualProc(path)) return Promise.reject(new TypeError("Unexpected readlink in virtual procfs"));
+    return fsReadlink(path, ...args);
+  });
+  const openMock = t.mock.method(fs, "open", (path, ...args) => {
+    if (virtualProc(path)) {
+      return Promise.resolve({
+        async read(buffer) {
+          buffer.set([0x7f, 0x45, 0x4c, 0x46]);
+          return { bytesRead: 4 };
+        },
+        async close() { return undefined; },
+      });
+    }
+    return fsOpen(path, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  // The token inventory only examines names; it does not execute them. All procfs operations above are virtual.
+  const facts = await nativeExecutableTokens([original, "./virtual", "./absent/../ambiguous", "./safe"].join("; "), cwd, scratch);
+  assert.deepEqual({
+    facts,
+    opened: openMock.mock.calls.map(({ arguments: [path] }) => path).toSorted((a, b) => a.localeCompare(b)),
+  }, { facts: ["./safe"], opened: [safe] });
+});
+
+test("path-identity: a verified native alias cannot probe a protected identity inside a trusted root", async (t) => {
+  const cwd = outsideRoot("guardme-path-identity-native-root-");
+  const scratch = join(cwd, "scratch");
+  const sample = join(cwd, "sample");
+  await nativeFile(sample);
+  const directory = await fs.stat(cwd);
+  const executable = await fs.stat(sample);
+  const virtualRoot = "/proc/987654321";
+  const protectedFile = virtualRoot + "/environ";
+  const metadataFile = virtualRoot + "/status";
+  const links = new Map([[scratch, virtualRoot], [join(cwd, "protected"), protectedFile], [join(cwd, "ordinary"), metadataFile]]);
+  const isVirtual = (path) => typeof path === "string" && (path === "/proc" || path.startsWith("/proc/"));
+  const { lstat, readlink, stat } = fs;
+  const virtualStat = (path) => [protectedFile, metadataFile].includes(links.get(path) ?? path) ? executable : directory;
+  t.mock.method(fs, "lstat", (path, ...args) => {
+    if (links.has(path)) return Promise.resolve({ isSymbolicLink: () => true });
+    return isVirtual(path) ? Promise.resolve(virtualStat(path)) : lstat(path, ...args);
+  });
+  t.mock.method(fs, "stat", (path, ...args) => links.has(path) || isVirtual(path) ? Promise.resolve(virtualStat(path)) : stat(path, ...args));
+  t.mock.method(fs, "readlink", (path, ...args) => {
+    if (links.has(path)) return Promise.resolve(links.get(path));
+    if (isVirtual(path)) return Promise.reject(new TypeError("Unexpected readlink in virtual procfs"));
+    return readlink(path, ...args);
+  });
+  const openMock = t.mock.method(fs, "open", async () => ({
+    async read(buffer) {
+      buffer.set([0x7f, 0x45, 0x4c, 0x46]);
+      return { bytesRead: 4 };
+    },
+    async close() { return undefined; },
+  }));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const facts = await nativeExecutableTokens("./protected; ./ordinary", cwd, scratch);
+  assert.deepEqual(facts, ["./ordinary"]);
+  assert.deepEqual(openMock.mock.calls.map(({ arguments: [path] }) => path), [metadataFile]);
+});
+
+test("path-identity: a quoted native probe never opens the unspaced sibling", async (t) => {
+  const cwd = outsideRoot("guardme-path-identity-native-literal-");
+  const sibling = join(cwd, "sample");
+  const literal = join(cwd, "sample ");
+  await nativeFile(sibling);
+  await nativeFile(literal, "74657874");
+  const openSpy = t.mock.method(fs, "open", fs.open);
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const facts = await nativeExecutableTokens('"./sample "', cwd, undefined);
+  assert.deepEqual({ facts, opened: openSpy.mock.calls.map(({ arguments: [path] }) => path) }, {
+    facts: [], opened: [literal],
+  });
+});
 
 test("tracked-removal probes use trusted git even when PATH is hijacked", { skip: process.platform === "win32" }, async () => {
   const cwd = outsideRoot("guardme-git-probe-");

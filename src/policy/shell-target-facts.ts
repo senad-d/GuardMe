@@ -4,7 +4,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 
 import type { PolicyAction, TrackedPath } from "./action.ts";
 import { type CommandClassification, extractExecutableCommandSegments, isEnvAssignment, tokenizeShellCommand } from "./commands.ts";
-import { isPathInside, toPosixPath } from "./paths.ts";
+import { canonicalizeProjectRoot, isPathInside, isProcessEnvironmentPath, normalizePolicyPath, toPosixPath } from "./paths.ts";
 
 // Filesystem and git facts the synchronous policy evaluation cannot gather
 // itself. Each helper fails open to "no fact" (the pre-existing decision).
@@ -74,16 +74,20 @@ function segmentExecutableToken(segmentText: string): string | undefined {
 
 async function executableRoots(cwd: string, tmpDir: string | undefined): Promise<readonly string[]> {
   const candidates = [cwd, ...(tmpDir && isAbsolute(tmpDir) ? [tmpDir] : [])];
-  const roots = await Promise.all(candidates.map((candidate) => realpath(candidate).catch(() => undefined)));
+  const roots = await Promise.all(candidates.map((candidate) => canonicalizeProjectRoot(candidate).catch(() => undefined)));
   return roots.filter((root): root is string => root !== undefined && root !== "/");
 }
 
 async function isNativeExecutableIn(token: string, cwd: string, roots: readonly string[]): Promise<boolean> {
-  if (!token.includes("/") || token.startsWith("~") || UNRESOLVED_PATH.test(token)) {
+  if (!token.includes("/") || token.startsWith("~") || UNRESOLVED_PATH.test(token) || isProcessEnvironmentPath(token)) {
     return false;
   }
-  const real = await realpath(resolve(cwd, token)).catch(() => undefined);
-  if (!real || !roots.some((root) => isPathInside(root, real))) {
+  const path = await normalizePolicyPath(token, { cwd, shellExpansion: true }).catch(() => undefined);
+  if (!path?.exists || isProcessEnvironmentPath(path.absolutePath) || isProcessEnvironmentPath(path.canonicalPath)) {
+    return false;
+  }
+  const real = path.canonicalPath;
+  if (!roots.some((root) => isPathInside(root, real))) {
     return false;
   }
   const info = await stat(real).catch(() => undefined);

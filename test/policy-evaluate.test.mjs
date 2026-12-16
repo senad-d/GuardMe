@@ -41,6 +41,261 @@ function shellRequest(cwd, command) {
   };
 }
 
+// These identities exist only in policy inputs; no test resolves them on the host.
+const identityCwd = "/mock/workspace";
+const processIdentity = "/proc/987654321/task/987654322/environ";
+
+function mappedIdentity(raw, canonicalPath, fields = {}) {
+  const isInsideProject = canonicalPath.startsWith(identityCwd + "/");
+  return {
+    kind: "path", raw, canonicalPath, absolutePath: canonicalPath, exists: true,
+    projectRoot: identityCwd, isInsideProject,
+    ...(isInsideProject ? { projectRelativePath: canonicalPath.slice(identityCwd.length + 1) } : {}),
+    ...fields,
+  };
+}
+
+function mockProcessIdentities() {
+  const benign = identityCwd + "/report.txt";
+  return {
+    original: mappedIdentity(processIdentity, benign),
+    canonical: mappedIdentity("report.txt", processIdentity, { absolutePath: benign }),
+    absolute: mappedIdentity("report.txt", benign, { absolutePath: processIdentity }),
+  };
+}
+
+function assertFinalProcessDenials(results) {
+  for (const [label, decision] of results) {
+    assert.deepEqual({
+      outcome: decision.outcome, risk: decision.risk, hard: decision.hard, block: decision.block,
+      builtin: decision.matchedRules.some(({ category, source }) => category === "hardDeny" && source.kind === "builtin"),
+      prompt: Boolean(decision.prompt), automatic: isAgentAutomaticApprovalEligible(decision),
+      redacted: !decision.reason.includes(processIdentity),
+    }, {
+      outcome: "deny", risk: "hard-denied", hard: true, block: true, builtin: true,
+      prompt: false, automatic: false, redacted: true,
+    }, label);
+  }
+}
+
+function identityRequest(toolName, action, ...targets) {
+  return { toolName, action, cwd: identityCwd, targets };
+}
+
+test("path-identity: direct read and grep hard-deny original, canonical and absolute identities", () => {
+  const empty = createEmptyPolicyConfig();
+  const policies = {
+    defaults: mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config,
+    allowPaths: policyFrom({ ...empty, allowPaths: [{ pattern: "**", actions: ["read"] }] }),
+    readOnlyPaths: policyFrom({ ...empty, readOnlyPaths: [{ pattern: "/proc/**" }, { pattern: identityCwd + "/**" }] }),
+  };
+  const results = [];
+  for (const [via, target] of Object.entries(mockProcessIdentities())) {
+    for (const tool of ["read", "grep"]) {
+      for (const [name, policy] of Object.entries(policies)) {
+        results.push([tool + " " + via + " " + name, evaluatePolicyRequest({ policy, request: identityRequest(tool, "read", target) })]);
+      }
+    }
+  }
+  assertFinalProcessDenials(results);
+});
+
+test("path-identity: mixed shell reads precede exact, wildcard, harmless and retry decisions", () => {
+  const empty = createEmptyPolicyConfig();
+  const command = "echo sample > output.txt";
+  const shell = classifyShellCommand(command);
+  const report = mockProcessIdentities().canonical;
+  const output = mappedIdentity("output.txt", identityCwd + "/output.txt", { action: "write" });
+  const results = [];
+  for (const otherAction of ["list", "write"]) {
+    // Only the classifier carries the protected content-read tag. It must not be hidden by the mapped target's action.
+    const request = { ...identityRequest("bash", "write", { ...report, action: otherAction }, output), command };
+    const commandClassification = {
+      ...shell, actions: ["write", "read", otherAction], targetPaths: [report.raw, output.raw],
+      pathAccesses: [
+        { rawPath: report.raw, action: otherAction }, { rawPath: report.raw, action: "read" },
+        { rawPath: output.raw, action: "write" },
+      ],
+    };
+    for (const [name, rule] of [["exact", command], ["wildcard", "echo *"], ["harmless", undefined], ["warned retry", undefined]]) {
+      const policy = policyFrom({
+        ...empty,
+        allowPaths: [{ pattern: "/proc/**", actions: ["write"] }],
+        ...(rule ? { allowCommands: [{ pattern: rule }] } : {}),
+      });
+      const warnedFingerprints = new Set(name === "warned retry" ? [createPolicyFingerprint(request)] : []);
+      results.push([otherAction + " plus read, " + name, evaluatePolicyRequest({ policy, request, commandClassification, warnedFingerprints })]);
+    }
+  }
+  // An input redirect is still a read when the outer command's primary action is write.
+  const redirected = "cat < report.txt > output.txt";
+  const redirectClassification = classifyShellCommand(redirected);
+  assert.ok(redirectClassification.pathAccesses.some(({ rawPath, action }) => rawPath === report.raw && action === "read"));
+  results.push(["shell input redirect", evaluatePolicyRequest({
+    policy: policyFrom({ ...empty, allowCommands: [{ pattern: redirected }] }),
+    request: { ...identityRequest("bash", "write", { ...report, action: "read" }, output), command: redirected },
+    commandClassification: redirectClassification,
+  })]);
+  assertFinalProcessDenials(results);
+});
+
+test("path-identity: list-only shell file input hard-denies but listing and metadata pass", () => {
+  const defaults = createBuiltInDefaultPolicy();
+  const results = [];
+  for (const [label, target] of Object.entries(mockProcessIdentities())) {
+    const command = "tree --fromfile " + target.raw;
+    const commandClassification = classifyShellCommand(command);
+    assert.deepEqual(commandClassification.pathAccesses, [{ rawPath: target.raw, action: "list" }]);
+    const request = { ...identityRequest("bash", "list", { ...target, action: "list" }), command };
+    for (const policy of [policyFrom(defaults), policyFrom({ ...defaults, allowCommands: [{ pattern: command }] })]) {
+      results.push([label, evaluatePolicyRequest({ policy, request, commandClassification })]);
+      results.push([label + " retry", evaluatePolicyRequest({
+        policy, request, commandClassification, warnedFingerprints: new Set([createPolicyFingerprint(request)]),
+      })]);
+    }
+  }
+  assertFinalProcessDenials(results);
+
+  const target = mockProcessIdentities().canonical;
+  for (const command of ["ls -l report.txt", "tree report.txt", "test -e report.txt"]) {
+    const request = { ...identityRequest("bash", "list", { ...target, action: "list" }), command };
+    assert.equal(evaluatePolicyRequest({ policy: policyFrom(defaults), request }).outcome, "allow", command);
+  }
+});
+
+test("path-identity: inspection, edit and marked discovery reads are gated without blocking metadata", () => {
+  const policy = policyFrom({
+    ...createEmptyPolicyConfig(), allowPaths: [{ pattern: "/proc/**", actions: ["read", "list", "edit"] }],
+    allowCommands: [{ pattern: "test -e report.txt" }],
+  });
+  const { original, canonical } = mockProcessIdentities();
+  const cases = [
+    ["script", { ...identityRequest("bash", "read", canonical), fingerprintSeed: "local-script-read" }],
+    ["interpreter", { ...identityRequest("bash", "read", original), fingerprintSeed: "interpreter-script-read" }],
+    ["manifest", { ...identityRequest("bash", "read", { ...canonical, directoryChange: true }), fingerprintSeed: "package-script-read" }],
+    ["edit reconstruction", identityRequest("edit", "edit", canonical)],
+    ["marked discovery", identityRequest("grep", "read", mappedIdentity("docs", identityCwd + "/docs"), { ...original, action: "read", discovery: true })],
+  ];
+  const metadata = [
+    identityRequest("read", "read", mappedIdentity("status", "/proc/987654321/status")),
+    identityRequest("ls", "list", canonical),
+    { ...identityRequest("bash", "read", { ...canonical, existenceCheck: true }), command: "test -e report.txt" },
+  ];
+  assert.deepEqual(metadata.map((request) => evaluatePolicyRequest({ policy, request }).outcome), ["allow", "allow", "allow"]);
+  assertFinalProcessDenials(cases.map(([label, request]) => [label, evaluatePolicyRequest({ policy, request })]));
+});
+
+test("path-identity: a protected copy or transfer input tagged only write is still a hard denial", () => {
+  const results = [];
+  const { original, canonical } = mockProcessIdentities();
+  for (const command of ["cp input.dat output.dat", "curl --upload-file input.dat --output output.dat"]) {
+    const output = mappedIdentity("output.dat", identityCwd + "/output.dat", { action: "write" });
+    for (const [name, target] of [["original", original], ["canonical", canonical]]) {
+      const input = { ...target, raw: name === "original" ? target.raw : "input.dat", action: "write" };
+      const request = { ...identityRequest("bash", "write", input, output), command };
+      const commandClassification = {
+        ...classifyShellCommand(command), primaryAction: "write", actions: ["write"], targetPaths: [input.raw, output.raw],
+        pathAccesses: [input, output].map(({ raw }) => ({ rawPath: raw, action: "write" })),
+      };
+      const policy = policyFrom({
+        ...createEmptyPolicyConfig(), allowPaths: [{ pattern: "**", actions: ["write"] }],
+        allowCommands: [{ pattern: command }],
+      });
+      for (const fingerprints of [[], [createPolicyFingerprint(request)]]) {
+        const decision = evaluatePolicyRequest({ policy, request, commandClassification, warnedFingerprints: new Set(fingerprints) });
+        results.push([command + ", " + name + ", retry=" + Boolean(fingerprints.length), decision]);
+      }
+    }
+  }
+  assertFinalProcessDenials(results);
+});
+
+test("path-identity: lexical-only grants cannot authorize a mapped outside write", () => {
+  const raw = "draft/../output.txt";
+  const lexical = identityCwd + "/output.txt";
+  const canonical = "/mock/other/output.txt";
+  const target = mappedIdentity(raw, canonical, { absolutePath: lexical, hadTraversal: true, action: "write" });
+  const direct = identityRequest("write", "write", target);
+  const defaultPolicy = policyFrom(createEmptyPolicyConfig());
+  const lexicalAllow = { ...createEmptyPolicyConfig(), allowPaths: [{ pattern: lexical, actions: ["write"] }] };
+  const explicitPolicy = policyFrom(lexicalAllow);
+  const unattendedPolicy = policyFrom({ ...lexicalAllow, allowCommands: [{ pattern: "cp *" }] });
+  const harmless = { ...identityRequest("bash", "write", target), command: "echo sample > " + raw };
+  const copy = { ...identityRequest("bash", "write", mappedIdentity("input.txt", identityCwd + "/input.txt", { action: "read" }), target), command: "cp input.txt " + raw };
+
+  const matchesDeny = [lexical, canonical].map((pattern) => evaluatePolicyRequest({
+    policy: policyFrom({ ...lexicalAllow, denyPaths: [{ pattern, actions: ["write"] }] }), request: direct,
+  }).outcome);
+  assert.deepEqual(matchesDeny, ["deny", "deny"]);
+  assert.deepEqual({
+    explicit: evaluatePolicyRequest({ policy: explicitPolicy, request: direct }).outcome === "allow",
+    default: evaluatePolicyRequest({ policy: defaultPolicy, request: direct }).outcome === "allow",
+    harmless: evaluatePolicyRequest({ policy: explicitPolicy, request: harmless }).outcome === "allow",
+    unattended: evaluatePolicyRequest({ policy: unattendedPolicy, request: copy }).outcome === "allow",
+  }, { explicit: false, default: false, harmless: false, unattended: false });
+});
+
+test("path-identity: unverified traversal and conflicting maps cannot grant on the first or invented target", () => {
+  const policy = policyFrom(createEmptyPolicyConfig());
+  const raw = "./entry.sh";
+  const inside = mappedIdentity(raw, identityCwd + "/entry.sh", { action: "read" });
+  const outside = mappedIdentity(raw, "/mock/other/entry.sh", { action: "read" });
+  const unverified = { kind: "path", raw: "draft/../entry.sh", action: "read", hadTraversal: true };
+  const shell = (target, ...targets) => ({ ...identityRequest("bash", "read", target, ...targets), command: "bash " + target.raw });
+
+  const requests = {
+    unverified: shell(unverified), conflicting: shell(inside, outside),
+    reversed: shell(outside, inside), consistent: shell(inside, { ...inside }),
+  };
+  const outcomes = Object.fromEntries(Object.entries(requests).map(([name, request]) => [
+    name, evaluatePolicyRequest({ policy, request }).outcome === "allow",
+  ]));
+  assert.deepEqual(outcomes, { unverified: false, conflicting: false, reversed: false, consistent: true });
+});
+
+test("path-identity: an in-project referent cannot authorize mutating an outside link entry", async () => {
+  const root = outsideRoot("guardme-path-identity-entry-");
+  const cwd = join(root, "project");
+  const outside = join(root, "outside");
+  await Promise.all([mkdir(cwd), mkdir(outside)]);
+  await writeFile(join(cwd, "sample.txt"), "ordinary data");
+  await symlink(outside, join(cwd, "linked"));
+  await symlink(join(cwd, "sample.txt"), join(outside, "entry.txt"));
+  await symlink("sample.txt", join(cwd, "local-link.txt"));
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [{ pattern: "mv *" }, { pattern: "rm *" }] });
+  const decide = async (command) => {
+    const commandClassification = classifyShellCommand(command);
+    const targets = await Promise.all(commandClassification.pathAccesses.map(async ({ rawPath, action }) => ({
+      ...pathTargetFromNormalizedPath(await normalizePolicyPath(rawPath, { cwd, shellExpansion: true })), action,
+    })));
+    return evaluatePolicyRequest({ policy, commandClassification, request: {
+      toolName: "bash", action: commandClassification.primaryAction, cwd, targets, command,
+    } });
+  };
+
+  assert.equal((await decide("mv sample.txt linked/entry.txt")).block, true);
+  assert.equal((await decide("rm linked/entry.txt")).block, true);
+  assert.equal((await decide("mv sample.txt next.txt")).outcome, "allow");
+  assert.equal((await decide("rm local-link.txt")).outcome, "allow");
+});
+
+test("path-identity: coarse interpreter accesses need no shell command to hard-deny a protected input", () => {
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowPaths: [{ pattern: "**", actions: ["write"] }] });
+  const target = { ...mockProcessIdentities().canonical, action: "write" };
+  const request = identityRequest("bash", "write", target);
+  assertFinalProcessDenials([["interpreter input", evaluatePolicyRequest({ policy, request, coarsePathActions: true })]]);
+});
+
+test("path-identity: a concrete access without a mapped identity cannot be granted by a command", () => {
+  const command = "cat report.txt";
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [{ pattern: command }] });
+  const request = { ...identityRequest("bash", "read", { kind: "path", raw: "report.txt", action: "read" }), command };
+  const decision = evaluatePolicyRequest({ policy, request, warnedFingerprints: new Set([createPolicyFingerprint(request)]) });
+  assert.equal(decision.outcome, "deny");
+  assert.equal(decision.block, true);
+  assert.equal(Boolean(decision.prompt), false);
+});
+
 test("agent automatic approval eligibility rejects synthetic deny and protection decisions", () => {
   const eligibleDecision = {
     outcome: "needs-user-decision",
