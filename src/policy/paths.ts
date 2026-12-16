@@ -1,6 +1,6 @@
 import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep } from "node:path";
 import type { Stats } from "node:fs";
-import { lstat, readdir, readlink, realpath, stat } from "node:fs/promises";
+import { lstat, readdir, readlink, realpath, stat, statfs } from "node:fs/promises";
 import { homedir } from "node:os";
 
 import type { PathTarget, PolicyAction } from "./action.ts";
@@ -284,7 +284,7 @@ async function canonicalizePath(absolutePath: string, allowMissing: boolean, lin
       throw error;
     });
     if (!entryInfo) return missingSuffix(current, components.slice(index));
-    await requireExactEntrySpelling(current, component);
+    await requireExactEntrySpelling(current, component, info, entryInfo);
     const symbolicLink = entryInfo.isSymbolicLink();
     if (symbolicLink && index === components.length - 1) finalSymlinkPath = entry;
     const resolved = symbolicLink
@@ -297,12 +297,23 @@ async function canonicalizePath(absolutePath: string, allowMissing: boolean, lin
   return { canonicalPath: current, exists: true, info, finalSymlinkPath };
 }
 
+const PROCFS_SUPER_MAGIC = 0x9fa0;
+
 // A successful lookup can also be a case-folded or otherwise aliased name.
 // Read only this parent's names; never descend to resolve an alias.
-async function requireExactEntrySpelling(parent: string, component: string): Promise<void> {
-  if (!(await readdir(parent)).includes(component)) {
-    throw new Error("Could not verify the exact spelling of a policy path component.");
+async function requireExactEntrySpelling(parent: string, component: string, parentInfo: Stats, entryInfo: Stats): Promise<void> {
+  const entries = await readdir(parent);
+  if (entries.includes(component)) return;
+
+  // Linux procfs looks up numeric thread directories that it does not list.
+  // Trust only a successful directory lookup with a canonical decimal name on
+  // the same procfs device as the verified /proc parent.
+  if (process.platform === "linux" && parent === "/proc" && /^[1-9][0-9]*$/u.test(component)
+    && entryInfo.isDirectory() && entryInfo.dev === parentInfo.dev) {
+    const filesystem = await statfs(parent);
+    if (filesystem.type === PROCFS_SUPER_MAGIC) return;
   }
+  throw new Error("Could not verify the exact spelling of a policy path component.");
 }
 
 async function followLink(entry: string, parent: string, links: { remaining: number }): Promise<{ canonicalPath: string; info: Stats }> {

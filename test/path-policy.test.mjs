@@ -146,6 +146,67 @@ test("path-identity: a lookup alias without exact stored spelling fails closed",
   assert.equal(ordinary.canonicalPath, storedPath);
 });
 
+test("path-identity: synthetic non-enumerable thread status reaches ordinary read policy", async (t) => {
+  const cwd = "/mock/workspace";
+  const procRoot = "/proc";
+  const leader = "987654321";
+  const thread = "987654322";
+  const paths = new Map([["/", ["mock", "proc"]], ["/mock", ["workspace"]], [procRoot, [leader]],
+    [`${procRoot}/${leader}`, ["status", "environ"]], [`${procRoot}/${thread}`, ["status", "environ"]]]);
+  const files = new Set([leader, thread].flatMap((id) => [`${procRoot}/${id}/status`, `${procRoot}/${id}/environ`]));
+  let fsType = 0x9fa0; // Linux procfs magic.
+  let threadDevice = 2;
+  t.mock.method(fs, "lstat", async (path) => {
+    const directory = paths.has(path) || path === cwd;
+    assert.ok(directory || files.has(path), `Unexpected lookup: ${path}`);
+    let dev = path === procRoot || path.startsWith(`${procRoot}/`) ? 2 : 1;
+    if (path === `${procRoot}/${thread}`) dev = threadDevice;
+    return { dev, isDirectory: () => directory, isSymbolicLink: () => false };
+  });
+  t.mock.method(fs, "readdir", async (path) => {
+    assert.ok(paths.has(path), `Unexpected listing: ${path}`);
+    return paths.get(path);
+  });
+  t.mock.method(fs, "statfs", async (path) => {
+    assert.equal(path, procRoot);
+    return { type: fsType };
+  });
+  for (const method of ["open", "readFile", "readlink", "realpath", "stat"]) {
+    t.mock.method(fs, method, () => assert.fail(`Unexpected filesystem operation: ${method}`));
+  }
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const defaults = createBuiltInDefaultPolicy();
+  const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", defaults), sourcePolicyConfig("local", {
+    ...defaults, allowPaths: [{ pattern: `${procRoot}/**`, actions: ["read"] }],
+  })]).config;
+  const decide = async (targetPath) => {
+    const path = await normalizePolicyPath(targetPath, { cwd, homeDir: cwd });
+    const decision = evaluatePolicyRequest({ policy, request: {
+      toolName: "read", action: "read", cwd, targets: [pathTargetFromNormalizedPath(path)],
+    } });
+    assert.equal(path.absolutePath, targetPath);
+    assert.equal(path.canonicalPath, targetPath);
+    assert.equal(path.exists, true);
+    return decision;
+  };
+  for (const id of [leader, thread]) {
+    assert.equal((await decide(`${procRoot}/${id}/status`)).outcome, "allow");
+    const denied = await decide(`${procRoot}/${id}/environ`);
+    assert.deepEqual([denied.outcome, denied.hard, denied.block, Boolean(denied.prompt)], ["deny", true, true, false]);
+  }
+  const threadStatus = `${procRoot}/${thread}/status`;
+  fsType = 0;
+  await assert.rejects(normalizePolicyPath(threadStatus, { cwd, homeDir: cwd }), /verify the exact spelling/);
+  fsType = 0x9fa0;
+  threadDevice = 3;
+  await assert.rejects(normalizePolicyPath(threadStatus, { cwd, homeDir: cwd }), /verify the exact spelling/);
+});
+
 test("path-identity: a quoted read resolves its exact protected alias", async (t) => {
   const { cwd } = await pathIdentityTree(t);
   const ordinary = join(cwd, "sample.txt");
