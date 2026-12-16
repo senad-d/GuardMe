@@ -6,7 +6,8 @@ import { isAbsolute, join } from "node:path";
 import test from "node:test";
 
 import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-policy.ts";
-import { createBuiltInDefaultPolicy } from "../src/config/schema.ts";
+import { createBuiltInDefaultPolicy, createEmptyPolicyConfig } from "../src/config/schema.ts";
+import { mapToolCallToPolicyRequest } from "../src/events/register-guard.ts";
 import { classifyShellCommand } from "../src/policy/commands.ts";
 import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
 import { expandStableShellVariables, matchPolicyPathPattern, normalizePolicyPath, pathTargetFromNormalizedPath } from "../src/policy/paths.ts";
@@ -53,7 +54,7 @@ test("path-identity: missing leaf and suffix use the physical parent and retain 
   const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
 
   const results = await Promise.all(["new.txt", "new/sub/file.txt"].map(async (suffix) => {
-    const path = await normalizePolicyPath("linked/../" + suffix, { cwd });
+    const path = await normalizePolicyPath(`linked/../${suffix}`, { cwd });
     const decision = evaluatePolicyRequest({
       policy,
       request: { toolName: "write", action: "write", cwd, targets: [pathTargetFromNormalizedPath(path)] },
@@ -80,7 +81,7 @@ test("path-identity: linked cwd, base and home preserve physical targets and den
   await symlink(join(shared, "child"), homeDir);
 
   const operands = [
-    [baseDirectory + "/../note.txt", { cwd: linkedCwd }],
+    [`${baseDirectory}/../note.txt`, { cwd: linkedCwd }],
     ["../shared/note.txt", { cwd: linkedCwd }],
     ["@../note.txt", { cwd: linkedCwd, baseDirectory }],
     ["~/../note.txt", { cwd: linkedCwd, homeDir }],
@@ -94,6 +95,94 @@ test("path-identity: linked cwd, base and home preserve physical targets and den
   assert.deepEqual(results, operands.map(([raw]) => [
     actual, cwd, false, undefined, raw, raw.replace(/^@/u, ""), true, true, true,
   ]));
+});
+
+test("path-identity: an anchored physical-base alias is deny-only", async (t) => {
+  const { root, cwd } = await pathIdentityTree(t);
+  const linkedCwd = join(root, "project-link");
+  const shared = join(root, "shared");
+  await mkdir(shared);
+  await writeFile(join(shared, "note.txt"), "ordinary text\n");
+  await symlink(shared, join(cwd, "alias"));
+  await symlink(cwd, linkedCwd);
+  const mapped = await mapToolCallToPolicyRequest({ toolName: "write", input: { path: "alias/note.txt" } }, linkedCwd);
+  assert.ok("request" in mapped);
+  const path = mapped.request.targets[0];
+  assert.equal(path.absolutePath, join(linkedCwd, "alias", "note.txt"));
+  assert.equal(path.canonicalPath, join(shared, "note.txt"));
+
+  const alias = { pattern: join(cwd, "alias", "note.txt"), actions: ["write"] };
+  const canonical = { ...alias, pattern: path.canonicalPath };
+  const decide = (rules) => evaluatePolicyRequest({
+    policy: mergePolicyConfigs([sourcePolicyConfig("local", { ...createEmptyPolicyConfig(), ...rules })]).config,
+    ...mapped,
+  });
+  assert.match(decide({ denyPaths: [alias], allowPaths: [canonical] }).reason, /Path denied/);
+  assert.notEqual(decide({ allowPaths: [alias] }).outcome, "allow");
+  assert.equal(decide({ allowPaths: [canonical] }).outcome, "allow");
+});
+
+test("path-identity: built-in and configured file tools reject a different lexical destination, unlike shell operands", async (t) => {
+  const { cwd, physical } = await pathIdentityTree(t);
+  await writeFile(join(cwd, "note.txt"), "lexical\n");
+  await writeFile(join(physical, "note.txt"), "physical\n");
+
+  const fileTools = [
+    ...["read", "write", "edit"].map((toolName) => ({ toolName, contract: toolName, argument: "path" })),
+    { toolName: "file_put", contract: "write", argument: "filePath" },
+  ];
+  for (const { toolName, contract, argument } of fileTools) {
+    const map = (path) => mapToolCallToPolicyRequest({ toolName, input: { [argument]: path } }, cwd, undefined, contract);
+    const mismatched = await map("linked/../note.txt");
+    assert.match(mismatched.error ?? "", /could not safely resolve/, toolName);
+    const matching = await map("physical/child/../note.txt");
+    assert.equal(matching.request?.targets[0]?.canonicalPath, join(physical, "note.txt"), toolName);
+    const newLeaf = await map("physical/new.txt");
+    assert.equal(newLeaf.request?.targets[0]?.exists, false, toolName);
+    assert.equal(newLeaf.request?.targets[0]?.canonicalPath, join(physical, "new.txt"), toolName);
+  }
+  const shell = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command: "cat linked/../note.txt" } }, cwd);
+  assert.equal(shell.request?.targets[0]?.canonicalPath, join(physical, "note.txt"));
+});
+
+test("path-identity: Pi file tools reject Windows drive-relative destinations before accepting a missing leaf", async (t) => {
+  const scratch = await mkdtemp(join(tmpdir(), "guardme-drive-path-"));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const cwd = await realpath(scratch);
+  const existing = join(cwd, "existing.txt");
+  await writeFile(existing, "ordinary text\n");
+  const mapWrite = (path) => mapToolCallToPolicyRequest({ toolName: "write", input: { path } }, cwd);
+
+  // Exercise the Win32 spelling gate on the CI host without a Windows drive.
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "win32" });
+  try {
+    for (const path of ["C:existing.txt", "C:new.txt", "C:"]) {
+      const mapped = await mapWrite(path);
+      assert.match(mapped.error ?? "", /could not safely resolve/, path);
+    }
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+
+  for (const path of ["existing.txt", existing]) {
+    const mapped = await mapWrite(path);
+    assert.equal(mapped.request?.targets[0]?.canonicalPath, existing, path);
+    assert.equal(mapped.request?.targets[0]?.exists, true, path);
+  }
+  const missing = await mapWrite("new.txt");
+  assert.equal(missing.request?.targets[0]?.canonicalPath, join(cwd, "new.txt"));
+  assert.equal(missing.request?.targets[0]?.exists, false);
+});
+
+test("path-identity: Pi read refuses an ambiguous missing spelling instead of selecting a fallback", async (t) => {
+  const { cwd } = await pathIdentityTree(t);
+  await writeFile(join(cwd, "report’s draft.txt"), "alternate spelling\n");
+  const read = (path) => mapToolCallToPolicyRequest({ toolName: "read", input: { path } }, cwd);
+  const fallback = await read("report's draft.txt");
+  assert.match(fallback.error ?? "", /could not safely resolve/);
+  const exact = await read("report’s draft.txt");
+  assert.equal(exact.request?.targets[0]?.canonicalPath, join(cwd, "report’s draft.txt"));
 });
 
 test("path-identity: ambiguous transitions fail instead of becoming new leaves", async (t) => {

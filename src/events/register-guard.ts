@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 
 import { BUILT_IN_GUARDED_TOOLS, EXTENSION_STATUS_KEY, type GuardedToolContract } from "../constants.ts";
-import type { PathTarget, PolicyAction, PolicyDecision, PolicyDiagnostic, PolicyRequest, PolicyTarget, UserDecision } from "../policy/action.ts";
+import type { PathTarget, PolicyAction, PolicyDecision, PolicyDiagnostic, PolicyRequest, UserDecision } from "../policy/action.ts";
 import {
   classifyShellCommand,
   detectLocalScriptExecutions,
@@ -17,7 +17,7 @@ import {
   type LocalScriptExecution,
   type PackageScriptExecution,
 } from "../policy/commands.ts";
-import { ASK_BY_RETRY, createPolicyFingerprint, evaluatePolicyRequest, inspectPolicyPathIdentities, isAgentAutomaticApprovalEligible, scriptFindingDecision } from "../policy/evaluate.ts";
+import { ASK_BY_RETRY, createPolicyFingerprint, evaluatePolicyRequest, hasPathPattern, inspectPolicyPathIdentities, isAgentAutomaticApprovalEligible, scriptFindingDecision } from "../policy/evaluate.ts";
 import {
   analyzeInterpreterScript,
   detectInterpreterScriptExecutions,
@@ -25,11 +25,11 @@ import {
   type InterpreterScriptAnalysis,
   type InterpreterScriptExecution,
 } from "../policy/interpreter-scripts.ts";
-import { expandStableShellVariables, isPathInside, normalizePolicyPath, pathTargetFromNormalizedPath, resolveScriptDirnameZero } from "../policy/paths.ts";
+import { expandStableShellVariables, isPathInside, mayChangeShellDirectory, normalizePolicyPath, pathTargetFromNormalizedPath, resolveScriptDirnameZero, unchangedScriptPathVariables, type MappedPathTarget, type NormalizePolicyPathOptions, type StableShellVariables } from "../policy/paths.ts";
 import { nativeExecutableTokens, sessionScratchRoots, trackedRemovalTargets } from "../policy/shell-target-facts.ts";
 import { analyzeScriptShellFacts, substituteResolvedVariables, type ScriptShellFacts } from "../policy/script-variables.ts";
 import { expandAssignedPathVariables } from "../policy/temp-variables.ts";
-import { isHiddenBelow, recursiveSearchRoots, type RecursiveSearchRoot } from "../policy/recursive-search.ts";
+import { isHiddenBelow, recursiveSearchRoots, requiresProtectedSearchChecks, type RecursiveSearchRoot } from "../policy/recursive-search.ts";
 import { containsCredentialKeyword, isProtectedEnvFileSegment } from "../policy/sensitive-paths.ts";
 import { redactSensitiveText } from "../policy/redact.ts";
 import {
@@ -39,7 +39,7 @@ import {
   type ScriptContentExtractionResult,
 } from "../policy/script-content.ts";
 import { loadGuardMeConfig, policyFilesSignature } from "../config/load-config.ts";
-import { type ApprovalRule, approvalRule, persistUserDecisionRule } from "../config/write-policy.ts";
+import { type ApprovalRule, SESSION_MEMORY_PATH, approvalRule, persistUserDecisionRule } from "../config/write-policy.ts";
 import { type PersistedDecisionTarget, appendAutomaticDecisionRecord, appendDecisionRecord, appendWarningRecord } from "../state/warnings.ts";
 import {
   APPROVAL_UNAVAILABLE_NEXT_STEP,
@@ -88,6 +88,10 @@ export interface ToolCallBlockResult {
 interface ClassifiedShellRequest {
   readonly request: PolicyRequest;
   readonly commandClassification: ReturnType<typeof classifyShellCommand>;
+}
+
+interface ScriptInvocationRequest extends PolicyRequest {
+  readonly scriptVariables?: StableShellVariables;
 }
 
 type ScriptInspectionSourceKind = "script-content" | "local-script";
@@ -198,7 +202,7 @@ export async function evaluateGuardedToolCall(
   });
 
   if (contract === "bash" && decision.outcome !== "deny") {
-    const scriptBlock = await inspectLocalScriptsBeforeExecution(state, ctx, mapped.request);
+    const scriptBlock = await inspectLocalScriptsBeforeExecution(state, ctx, mapped.request, readStringProperty(event.input, "command"));
     if (scriptBlock) {
       return scriptBlock;
     }
@@ -231,20 +235,22 @@ export async function mapToolCallToPolicyRequest(
   }
 
   const action = toolContractToAction(contract);
-  const pathValues = extractToolPathValues(contract, event.input, !Object.hasOwn(BUILT_IN_GUARDED_TOOLS, event.toolName));
+  const isBuiltIn = Object.hasOwn(BUILT_IN_GUARDED_TOOLS, event.toolName);
+  const pathValues = extractToolPathValues(contract, event.input, !isBuiltIn);
   if (pathValues.length === 0) {
     return { error: `GuardMe could not evaluate ${event.toolName} because no path input was found.` };
   }
 
-  const normalized = await normalizeTargets(pathValues, cwd, homeDir);
+  const piPath = contract === "read" ? "read" : "lexical";
+  const normalized = await normalizeTargets(pathValues, { cwd, homeDir, piPath });
   if ("error" in normalized) {
     return { error: normalized.error };
   }
   const discoveryTargets = protectedDiscoveryTargets(contract, event.input);
-  // The grep tool searches content recursively, including dot-files, so an
-  // outside root gets the same protected-descendant gate as `grep -r`.
+  // The grep tool searches content recursively, including dot-files, and
+  // uses the same protected-descendant gate as `grep -r`.
   const searchRoots = contract === "grep" ? normalized.targets.map((target) => ({ raw: target.raw, includesHidden: true })) : [];
-  const searchTargets = await outsideSearchTargets(normalized.targets, searchRoots);
+  const searchTargets = await recursiveSearchTargets(normalized.targets, searchRoots);
   return {
     request: {
       toolName: event.toolName,
@@ -260,6 +266,7 @@ async function mapShellToolCallToPolicyRequest(
   cwd: string,
   homeDir: string | undefined,
   shellDirectory: string | undefined,
+  scriptVariables?: StableShellVariables,
 ): Promise<ClassifiedShellRequest | { readonly error: string }> {
   const rawCommand = readStringProperty(event.input, "command");
   if (!rawCommand) {
@@ -268,7 +275,13 @@ async function mapShellToolCallToPolicyRequest(
   // The shell expands these from the agent's own environment; the literal
   // path is what gets checked, so scratch under $TMPDIR passes like its path.
   // Names assigned from mktemp resolve to their template path for the same reason.
-  const command = expandAssignedPathVariables(expandStableShellVariables(rawCommand, process.env, cwd), process.env, cwd);
+  const effectiveDirectory = shellDirectory ?? cwd;
+  const variables = scriptVariables ?? process.env;
+  const stableDirectory = scriptVariables ? scriptVariables.PWD : effectiveDirectory;
+  const allowApproximation = scriptVariables === undefined;
+  const stable = expandStableShellVariables(rawCommand, variables, stableDirectory, allowApproximation);
+  // Scratch containment and mktemp templates are not exact names of scripts.
+  const command = expandAssignedPathVariables(stable, variables, effectiveDirectory, allowApproximation);
   const commandClassification = classifyShellCommand(command);
   const targets = await shellCommandTargets(commandClassification, cwd, homeDir, shellDirectory);
   if ("error" in targets) {
@@ -468,14 +481,21 @@ async function inspectLocalScriptsBeforeExecution(
   state: GuardMeSessionState,
   ctx: GuardedToolCallContext,
   request: PolicyRequest,
+  originalCommand: string | undefined,
 ): Promise<ToolCallBlockResult | undefined> {
-  if (!request.command) {
+  if (!request.command || originalCommand === undefined) {
     return undefined;
   }
 
+  const scriptVariables = unchangedScriptPathVariables(originalCommand, {
+    HOME: process.env.HOME,
+    TMPDIR: process.env.TMPDIR,
+    PWD: mayChangeShellDirectory(originalCommand) ? undefined : request.cwd,
+  });
+  const invocation = { ...request, scriptVariables };
   const approvedSegments = new Set<string>();
   for (const script of detectLocalScriptExecutions(request.command)) {
-    const blockResult = await inspectLocalScriptBeforeExecution(state, ctx, request, script, new Set(), approvedSegments);
+    const blockResult = await inspectLocalScriptBeforeExecution(state, ctx, invocation, script, new Set(), approvedSegments);
     if (blockResult) {
       return blockResult;
     }
@@ -501,7 +521,7 @@ async function inspectLocalScriptsBeforeExecution(
 async function inspectLocalScriptBeforeExecution(
   state: GuardMeSessionState,
   ctx: GuardedToolCallContext,
-  request: PolicyRequest,
+  request: ScriptInvocationRequest,
   script: LocalScriptExecution,
   visitedScripts: Set<string> = new Set(),
   approvedSegments: Set<string> = new Set(),
@@ -517,8 +537,9 @@ async function inspectLocalScriptBeforeExecution(
   if ("skip" in read) {
     return undefined;
   }
-  // The shell directory changes how a script's relative paths resolve, so it is part of the visit.
-  const visitKey = `${read.path}\0${request.shellDirectory ?? ""}`;
+  // A revisit is equivalent only if both invocation context and file identity match.
+  const { HOME, TMPDIR, PWD } = request.scriptVariables ?? {};
+  const visitKey = [read.path, read.invocationDirectory, request.shellDirectory, HOME, TMPDIR, PWD].join("\0");
   if (visitedScripts.has(visitKey)) {
     return undefined;
   }
@@ -531,10 +552,18 @@ async function inspectLocalScriptBeforeExecution(
   if (language) {
     return evaluateInterpreterAnalysis(state, ctx, request, script, analyzeInterpreterScript(read.content, language, script.rawPath), visitedScripts);
   }
-  if (read.own && isShellScript(read.path, read.content, script.shellHint)) {
-    return evaluateShellScriptAsCommand(state, ctx, request, script, read, visitedScripts, approvedSegments);
+  if (!read.invocationDirectory && resolveScriptDirnameZero(read.content, dirname(read.path)) !== read.content) {
+    return block("GuardMe could not verify the invocation directory used by the local script. Invoke the script from its verified path.");
   }
-  return evaluateScriptContentInspection(state, ctx, request, extractScriptCommandsFromContent({
+  const scriptDirectory = read.invocationDirectory ?? "";
+  const shellFacts = analyzeScriptShellFacts(read.content, scriptDirectory);
+  const scriptVariables = unchangedScriptPathVariables(read.content, request.scriptVariables ?? {});
+  if (read.own && isShellScript(read.path, read.content, script.shellHint)) {
+    return evaluateShellScriptAsCommand(state, ctx, request, script, read, {
+      scriptDirectory, shellFacts, scriptVariables, visitedScripts, approvedSegments,
+    });
+  }
+  return evaluateScriptContentInspection(state, ctx, { ...request, scriptVariables }, extractScriptCommandsFromContent({
     path: read.path,
     content: read.content,
     forceCommandBearing: true,
@@ -544,8 +573,8 @@ async function inspectLocalScriptBeforeExecution(
     sourcePath: script.rawPath,
     snippetLabel: script.invocation,
     shellHint: script.shellHint,
-    scriptDirectory: dirname(read.path),
-    shellFacts: analyzeScriptShellFacts(read.content, dirname(read.path)),
+    scriptDirectory,
+    shellFacts,
     visitedScripts,
     approvedSegments,
   });
@@ -558,24 +587,31 @@ async function inspectLocalScriptBeforeExecution(
 async function evaluateShellScriptAsCommand(
   state: GuardMeSessionState,
   ctx: GuardedToolCallContext,
-  request: PolicyRequest,
+  request: ScriptInvocationRequest,
   script: LocalScriptExecution,
   read: { readonly path: string; readonly content: string },
-  visitedScripts: Set<string>,
-  approvedSegments: Set<string>,
+  facts: {
+    readonly scriptDirectory: string;
+    readonly shellFacts: ScriptShellFacts;
+    readonly scriptVariables: StableShellVariables;
+    readonly visitedScripts: Set<string>;
+    readonly approvedSegments: Set<string>;
+  },
 ): Promise<ToolCallBlockResult | undefined> {
-  const shellFacts = analyzeScriptShellFacts(read.content, dirname(read.path));
+  const { scriptDirectory, shellFacts, scriptVariables, visitedScripts, approvedSegments } = facts;
   // Names the script assigns once to a literal path read as that path, as in line-by-line inspection.
-  const text = resolveScriptDirnameZero(read.content.replace(/^#![^\n]*/u, ""), dirname(read.path))
+  const text = resolveScriptDirnameZero(read.content, scriptDirectory)
     .split("\n")
     .map((line, index) => substituteResolvedVariables(line, index + 1, shellFacts.variables))
     .join("\n");
   if (text.trim() === "") {
     return undefined;
   }
-  const mapped = await mapToolCallToPolicyRequest({ toolName: request.toolName, input: { command: text } }, request.cwd, state.homeDir, "bash", request.shellDirectory);
+  const mapped = await mapShellToolCallToPolicyRequest(
+    { toolName: request.toolName, input: { command: text } }, request.cwd, state.homeDir, request.shellDirectory, scriptVariables,
+  );
   if ("error" in mapped) {
-    return uninspectableScriptBlock(state, ctx, request, script, script.rawPath, mapped.error);
+    return block(mapped.error);
   }
   const decision = evaluatePolicyRequest({
     policy: state.config.config,
@@ -584,9 +620,11 @@ async function evaluateShellScriptAsCommand(
     warnedFingerprints: currentWarnedFingerprints(state),
   });
   if (decision.outcome !== "deny") {
-    const nestedBlock = await evaluateScriptContentInspection(state, ctx, request, extractScriptCommandsFromContent({
+    const nestedBlock = await evaluateScriptContentInspection(state, ctx, { ...request, scriptVariables }, extractScriptCommandsFromContent({
       path: read.path,
-      content: read.content,
+      // Reuse the expanded whole-file text. The nested pass still remaps
+      // each line relative to the directory reached at that point.
+      content: mapped.request.command ?? text,
       forceCommandBearing: true,
       shellHint: script.shellHint,
     }), {
@@ -594,7 +632,7 @@ async function evaluateShellScriptAsCommand(
       sourcePath: script.rawPath,
       snippetLabel: script.invocation,
       shellHint: script.shellHint,
-      scriptDirectory: dirname(read.path),
+      scriptDirectory,
       shellFacts,
       visitedScripts,
       approvedSegments,
@@ -615,7 +653,7 @@ async function evaluateShellScriptAsCommand(
 const MAX_NESTED_SCRIPTS = 16;
 
 type ScriptReadResult =
-  | { readonly content: string; readonly path: string; readonly own: boolean }
+  | { readonly content: string; readonly path: string; readonly own: boolean; readonly invocationDirectory?: string }
   | { readonly block: ToolCallBlockResult }
   | { readonly skip: true };
 
@@ -627,7 +665,10 @@ async function readScriptForInspection(
   request: PolicyRequest,
   script: LocalScriptExecution,
 ): Promise<ScriptReadResult> {
-  const normalized = await normalizeTargets([script.rawPath], request.cwd, state.homeDir, true, request.shellDirectory);
+  if (script.rawPath.includes("$") || script.rawPath.includes("`")) {
+    return { block: block("GuardMe could not verify the local script’s unresolved shell path. Write the path literally.") };
+  }
+  const normalized = await normalizeTargets([script.rawPath], { cwd: request.cwd, homeDir: state.homeDir, shellExpansion: true, baseDirectory: request.shellDirectory });
   if ("error" in normalized) {
     return { block: await uninspectableScriptBlock(state, ctx, request, script, script.rawPath, normalized.error) };
   }
@@ -660,7 +701,18 @@ async function readScriptForInspection(
   const path = scriptTarget.canonicalPath ?? scriptTarget.absolutePath ?? script.rawPath;
   // The agent's own files: the project and the session scratch folder.
   const own = scriptTarget.isInsideProject === true || (request.scratchRoots ?? []).some((root) => isPathInside(root, path));
-  return { content: content.content, path, own };
+  return { content: content.content, path, own, invocationDirectory: verifiedScriptInvocationDirectory(scriptTarget, path) };
+}
+
+function verifiedScriptInvocationDirectory(target: MappedPathTarget, canonicalPath: string): string | undefined {
+  if (!target.absolutePath) return undefined;
+  const invocationDirectory = resolvePath(dirname(target.absolutePath));
+  const canonicalDirectory = dirname(canonicalPath);
+  // The lexical name and the physical entry must agree with the directory
+  // used for facts about the invocation. Reading the referent proves neither.
+  if (invocationDirectory !== canonicalDirectory) return undefined;
+  if (target.finalSymlinkPath && dirname(target.finalSymlinkPath) !== canonicalDirectory) return undefined;
+  return invocationDirectory;
 }
 
 async function uninspectableScriptBlock(
@@ -815,7 +867,7 @@ async function evaluateInterpreterPathAccess(
   script: LocalScriptExecution,
   access: InterpreterScriptAnalysis["pathAccesses"][number],
 ): Promise<ToolCallBlockResult | undefined> {
-  const normalized = await normalizeTargets([access.path], request.cwd, state.homeDir, true);
+  const normalized = await normalizeTargets([access.path], { cwd: request.cwd, homeDir: state.homeDir, shellExpansion: true });
   if ("error" in normalized) {
     return uninspectableScriptBlock(state, ctx, request, script, access.path, normalized.error);
   }
@@ -860,7 +912,7 @@ function interpreterFindingRequest(parentRequest: PolicyRequest, script: LocalSc
 async function evaluateScriptContentInspection(
   state: GuardMeSessionState,
   ctx: GuardedToolCallContext,
-  parentRequest: PolicyRequest,
+  parentRequest: ScriptInvocationRequest,
   inspection: ScriptContentExtractionResult,
   source: ScriptContentInspectionOptions,
 ): Promise<ToolCallBlockResult | undefined> {
@@ -868,11 +920,16 @@ async function evaluateScriptContentInspection(
     return undefined;
   }
 
-  if (inspection.uninspectable && !source.nestedScriptsOnly) {
-    return handleUninspectableScriptContent(state, ctx, parentRequest, source, inspection.uninspectable.reason);
+  if (inspection.uninspectable) {
+    const { reason } = inspection.uninspectable;
+    if (source.nestedScriptsOnly) {
+      return block(reason);
+    }
+    return handleUninspectableScriptContent(state, ctx, parentRequest, source, reason);
   }
 
   let shellDirectory = parentRequest.shellDirectory;
+  let scriptVariables = parentRequest.scriptVariables;
   for (const command of inspection.commands) {
     const derived = await scriptCommandPolicyRequest(parentRequest, command, source, state.homeDir, shellDirectory);
     if ("error" in derived) {
@@ -886,11 +943,15 @@ async function evaluateScriptContentInspection(
     if (lineBlock) {
       return lineBlock;
     }
-    const nestedBlock = await inspectNestedLocalScripts(state, ctx, parentRequest, derived.request, source);
+    const nestedBlock = await inspectNestedLocalScripts(state, ctx, { ...parentRequest, scriptVariables }, derived.request, source);
     if (nestedBlock) {
       return nestedBlock;
     }
-    shellDirectory = trackedDirectoryChange(command, derived.request, source.shellFacts) ?? shellDirectory;
+    const nextDirectory = trackedDirectoryChange(command, derived.request, source.shellFacts);
+    shellDirectory = nextDirectory ?? shellDirectory;
+    if (scriptVariables?.PWD !== undefined && mayChangeShellDirectory(command.command)) {
+      scriptVariables = { ...scriptVariables, PWD: nextDirectory };
+    }
   }
 
   return undefined;
@@ -997,14 +1058,15 @@ function trackedDirectoryChange(command: ExtractedScriptCommand, request: Policy
   if (!target?.exists) {
     return undefined;
   }
-  // Keep project directories under cwd as given, so they compare with the (possibly symlinked) project root.
-  return target.isInsideProject && target.projectRelativePath !== undefined ? resolvePath(request.cwd, target.projectRelativePath) : target.canonicalPath ?? target.absolutePath;
+  // Keep the verified logical spelling for later cd checks. File operands
+  // still resolve from the canonical working directory.
+  return target.absolutePath ? resolvePath(target.absolutePath) : target.canonicalPath;
 }
 
 async function inspectNestedLocalScripts(
   state: GuardMeSessionState,
   ctx: GuardedToolCallContext,
-  parentRequest: PolicyRequest,
+  parentRequest: ScriptInvocationRequest,
   lineRequest: PolicyRequest,
   source: ScriptContentInspectionOptions,
 ): Promise<ToolCallBlockResult | undefined> {
@@ -1012,7 +1074,12 @@ async function inspectNestedLocalScripts(
   if (!command || !source.visitedScripts) {
     return undefined;
   }
-  const nestedRequest = shellDirectory ? { ...parentRequest, shellDirectory } : parentRequest;
+  const inherited = parentRequest.scriptVariables ?? {};
+  const scriptVariables = unchangedScriptPathVariables(command, {
+    ...inherited,
+    PWD: mayChangeShellDirectory(command) ? undefined : inherited.PWD,
+  });
+  const nestedRequest = { ...parentRequest, shellDirectory, scriptVariables };
   for (const script of detectLocalScriptExecutions(command)) {
     const blockResult = await inspectLocalScriptBeforeExecution(state, ctx, nestedRequest, script, source.visitedScripts, source.approvedSegments);
     if (blockResult) {
@@ -1171,7 +1238,7 @@ async function inspectPackageScriptBeforeExecution(
   request: PolicyRequest,
   script: PackageScriptExecution,
 ): Promise<ToolCallBlockResult | undefined> {
-  const normalized = await normalizeTargets([script.rawPath], request.cwd, state.homeDir, true);
+  const normalized = await normalizeTargets([script.rawPath], { cwd: request.cwd, homeDir: state.homeDir, shellExpansion: true });
   if ("error" in normalized) {
     const synthetic = packageScriptUninspectableRequest(request, script, script.rawPath, normalized.error);
     const decision = evaluatePolicyRequest({
@@ -1455,7 +1522,11 @@ export async function persistApprovalRuleIfRequested(
     };
   }
   const paths = state.config.paths;
-  const policyPath = { global: paths.globalPolicyPath, local: paths.localPolicyPath, session: paths.sessionPolicyPath }[scope];
+  const policyPath = {
+    global: paths.globalPolicyPath,
+    local: paths.localPolicyPath,
+    session: paths.sessionPolicyPath ?? SESSION_MEMORY_PATH,
+  }[scope];
   const persistenceRequest = policyDecision.suggestedCommandRule && request.command
     ? { ...request, command: policyDecision.suggestedCommandRule, targets: [{ kind: "command" as const, raw: policyDecision.suggestedCommandRule, normalized: policyDecision.suggestedCommandRule }] }
     : request;
@@ -1759,55 +1830,70 @@ async function shellCommandTargets(
   homeDir: string | undefined,
   baseDirectory?: string,
 ): Promise<{ readonly targets: readonly PathTarget[] } | { readonly error: string }> {
-  const operands = new Set(commandClassification.targetPaths);
-  for (const access of commandClassification.pathAccesses) operands.add(access.rawPath);
-  const normalized = await normalizeTargets([...operands], cwd, homeDir, true, baseDirectory);
+  const scriptPaths = new Set(detectLocalScriptExecutions(commandClassification.rawCommand)
+    .filter((script) => script.via !== "direct" || script.rawPath.includes("/"))
+    .map((script) => script.rawPath));
+  const operands = new Set([...commandClassification.targetPaths, ...scriptPaths, ...commandClassification.pathAccesses.map((access) => access.rawPath)]);
+  const unmapped = [...operands].filter((raw) => isUnmappedShellOperand(raw, commandClassification));
+  for (const raw of unmapped) operands.delete(raw);
+  const directoryChanges = new Set(commandClassification.pathAccesses.filter((access) => access.directoryChange).map((access) => access.rawPath));
+  const normalized = await normalizeTargets([...operands], { cwd, homeDir, shellExpansion: true, baseDirectory, directoryChanges });
   if ("error" in normalized) {
     return normalized;
   }
   const segments = extractExecutableCommandSegments(commandClassification.rawCommand);
   const targets: PathTarget[] = [];
-  for (const target of normalized.targets) {
+  const unresolvedTargets = unmapped.map((raw): PathTarget => ({ kind: "path", raw }));
+  for (const target of [...normalized.targets, ...unresolvedTargets]) {
     const accesses = commandClassification.pathAccesses.filter((access) => access.rawPath === target.raw);
     const actions = new Set(accesses.map((access) => access.action));
+    const scriptRead = scriptPaths.has(target.raw);
+    if (scriptRead) actions.add("read");
     // Only a path every access merely tests may skip the outside-project gate.
-    const existenceCheck = accesses.length > 0 && accesses.every((access) => access.existenceOnly);
-    const directoryChange = accesses.some((access) => access.directoryChange);
-    const marked = { ...target, ...(existenceCheck ? { existenceCheck: true } : {}), ...(directoryChange ? { directoryChange: true } : {}) };
+    const existenceCheck = !scriptRead && accesses.length > 0 && accesses.every((access) => access.existenceOnly);
+    const marked = { ...target, ...(existenceCheck ? { existenceCheck: true } : {}), ...(directoryChanges.has(target.raw) ? { directoryChange: true } : {}) };
     targets.push(...(actions.size > 0 ? [...actions].map((action) => ({ ...marked, action })) : [marked]));
   }
   const mutationTargets = await protectedMutationDescendantTargets(commandClassification.primaryAction, targets);
-  const searchTargets = await outsideSearchTargets(targets, recursiveSearchRoots(segments));
+  const searchTargets = await recursiveSearchTargets(targets, recursiveSearchRoots(segments));
   return { targets: [...searchTargets.targets, ...protectedShellDiscoveryTargets(segments), ...mutationTargets, ...searchTargets.descendants] };
 }
 
+function isUnmappedShellOperand(raw: string, command: ReturnType<typeof classifyShellCommand>): boolean {
+  // Do not probe a literal filename in place of a dynamic operand. Keep the
+  // spelling for denial and metadata checks, not as evidence of an identity.
+  if (raw.includes("$") || raw.includes("`")) return true;
+  if (hasPathPattern(raw) && command.pathAccesses.some((access) => access.rawPath === raw && access.action === "delete")) return true;
+  if (!raw.startsWith("~")) return false;
+  return command.credentialAccess || command.pathAccesses.some((access) => access.rawPath === raw && access.directoryChange);
+}
+
 /**
- * Marks recursive search roots outside the project and adds the protected
- * files a bounded scan finds beneath them as discovery targets, so the search
- * is approval-gated instead of silently reading them.
+ * Marks recursive content roots for mandatory policy checks and adds protected
+ * discovery targets for roots covered by the bounded descendant scan.
  */
-async function outsideSearchTargets(
+async function recursiveSearchTargets(
   targets: readonly PathTarget[],
   roots: readonly RecursiveSearchRoot[],
 ): Promise<{ readonly targets: readonly PathTarget[]; readonly descendants: readonly PathTarget[] }> {
   if (roots.length === 0) {
     return { targets, descendants: [] };
   }
-  const groups = await Promise.all(targets.map((target) => outsideSearchTarget(target, roots)));
+  const groups = await Promise.all(targets.map((target) => recursiveSearchTarget(target, roots)));
   return { targets: groups.map((group) => group.target), descendants: groups.flatMap((group) => group.descendants) };
 }
 
-async function outsideSearchTarget(
+async function recursiveSearchTarget(
   target: PathTarget,
   roots: readonly RecursiveSearchRoot[],
 ): Promise<{ readonly target: PathTarget; readonly descendants: readonly PathTarget[] }> {
   const root = roots.find((entry) => entry.raw === target.raw);
-  if (!root || target.isInsideProject || (target.action !== undefined && target.action !== "read")) {
+  if (!root || (target.action !== undefined && target.action !== "read")) {
     return { target, descendants: [] };
   }
   return {
     target: { ...target, recursiveSearch: true, searchIncludesHidden: root.includesHidden },
-    descendants: await protectedSearchDescendantTargets(target, root.includesHidden),
+    descendants: requiresProtectedSearchChecks(target) ? await protectedSearchDescendantTargets(target, root.includesHidden) : [],
   };
 }
 
@@ -2034,21 +2120,18 @@ function isProtectedEnvDiscoveryPattern(pattern: string): boolean {
 
 async function normalizeTargets(
   pathValues: readonly string[],
-  cwd: string,
-  homeDir?: string,
-  shellExpansion = false,
-  baseDirectory?: string,
-): Promise<{ readonly targets: readonly PathTarget[] } | { readonly error: string }> {
-  const targets: PolicyTarget[] = [];
+  options: NormalizePolicyPathOptions & { readonly directoryChanges?: ReadonlySet<string> },
+): Promise<{ readonly targets: readonly MappedPathTarget[] } | { readonly error: string }> {
+  const targets: MappedPathTarget[] = [];
   for (const pathValue of pathValues) {
     try {
-      const normalized = await normalizePolicyPath(pathValue, { cwd, shellExpansion, ...(homeDir ? { homeDir } : {}), ...(baseDirectory ? { baseDirectory } : {}) });
+      const normalized = await normalizePolicyPath(pathValue, { ...options, directoryChange: options.directoryChanges?.has(pathValue) });
       targets.push(pathTargetFromNormalizedPath(normalized));
     } catch (error) {
       return { error: `GuardMe could not safely resolve one or more tool paths (${formatPathResolutionError(error)}). Blocking by default.` };
     }
   }
-  return { targets: targets.filter((target): target is PathTarget => target.kind === "path") };
+  return { targets };
 }
 
 function toApprovalContext(
