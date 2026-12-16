@@ -1,6 +1,6 @@
 import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep } from "node:path";
 import type { Stats } from "node:fs";
-import { lstat, readlink, stat } from "node:fs/promises";
+import { lstat, readdir, readlink, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 
 import type { PathTarget, PolicyAction } from "./action.ts";
@@ -75,6 +75,10 @@ export async function normalizePolicyPath(
   rawPath: string,
   options: NormalizePolicyPathOptions,
 ): Promise<NormalizedPolicyPath> {
+  // Tokenization does not say whether a leading tilde was quoted or escaped.
+  if (options.shellExpansion && rawPath.startsWith("~")) {
+    throw new Error("Cannot verify a shell operand with an ambiguous leading tilde.");
+  }
   const projectRoot = await canonicalizeProjectRoot(options.cwd);
   const inputPath = options.shellExpansion ? rawPath : stripPiPathPrefix(rawPath.trim());
   const homeDir = options.homeDir ?? homedir();
@@ -261,9 +265,9 @@ type CanonicalPath =
 async function canonicalizePath(absolutePath: string, allowMissing: boolean, links = { remaining: 40 }): Promise<CanonicalPath> {
   const { root } = parse(absolutePath);
   const components = absolutePath.slice(root.length).split(sep).filter(Boolean);
-  let current = root;
+  let current = sep === "/" ? root : await realpath(root);
   let finalSymlinkPath: string | undefined;
-  let info = await lstat(root);
+  let info = await lstat(current);
   for (const [index, component] of components.entries()) {
     requireDirectory(info);
     if (component === ".") continue;
@@ -280,6 +284,7 @@ async function canonicalizePath(absolutePath: string, allowMissing: boolean, lin
       throw error;
     });
     if (!entryInfo) return missingSuffix(current, components.slice(index));
+    await requireExactEntrySpelling(current, component);
     const symbolicLink = entryInfo.isSymbolicLink();
     if (symbolicLink && index === components.length - 1) finalSymlinkPath = entry;
     const resolved = symbolicLink
@@ -290,6 +295,14 @@ async function canonicalizePath(absolutePath: string, allowMissing: boolean, lin
   }
   if (absolutePath.endsWith(sep)) requireDirectory(info);
   return { canonicalPath: current, exists: true, info, finalSymlinkPath };
+}
+
+// A successful lookup can also be a case-folded or otherwise aliased name.
+// Read only this parent's names; never descend to resolve an alias.
+async function requireExactEntrySpelling(parent: string, component: string): Promise<void> {
+  if (!(await readdir(parent)).includes(component)) {
+    throw new Error("Could not verify the exact spelling of a policy path component.");
+  }
 }
 
 async function followLink(entry: string, parent: string, links: { remaining: number }): Promise<{ canonicalPath: string; info: Stats }> {

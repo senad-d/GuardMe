@@ -573,17 +573,6 @@ function isUnattendedPathMutation(
   return segment.targetPaths.every((raw) => isUnattendedTarget(segment, raw, request, policy));
 }
 
-// `rm -f /tmp/session/tester-*`: a glob expands below its literal directory, so one whose
-// directory is the session's own scratch directory (TMPDIR) removes only that session's files
-// (Mission my-shop: an agent's cleanup of its own scratch files waited 267 minutes for approval).
-function isScratchGlob(canonicalPath: string, scratchRoots: readonly string[]): boolean {
-  const path = toPosixPath(canonicalPath);
-  const firstGlob = path.search(COMMAND_GLOB_CHARACTERS);
-  if (firstGlob < 0) return false;
-  const directory = path.slice(0, path.lastIndexOf("/", firstGlob));
-  return directory !== "" && scratchRoots.some((root) => isPathInside(root, directory));
-}
-
 // Each path is judged by its own access: the read source of `cat /etc/hosts >
 // /tmp/out` is a system read, only the redirect target is a write.
 function isUnattendedTarget(
@@ -602,13 +591,29 @@ function isUnattendedTarget(
   if (raw === "" || raw.startsWith("~") || raw.includes("$")) {
     return false;
   }
-  if (COMMAND_GLOB_CHARACTERS.test(raw)) {
-    return !raw.includes("..") && isScratchGlob(path.canonicalPath, request.scratchRoots ?? []);
-  }
+  if (COMMAND_GLOB_CHARACTERS.test(raw)) return false;
   if (path.isInsideProject) {
-    return path.projectRelativePath !== undefined && path.projectRelativePath !== ".";
+    return path.projectRelativePath !== undefined && path.projectRelativePath !== "."
+      && (!needsTrackingCheck(segment, raw) || matchesTrackedOperand(path, request.cwd));
   }
   return actions.every((action) => action === "read" || action === "list" || firstPathAllow(policy, path, action) !== undefined);
+}
+
+function needsTrackingCheck(segment: ExecutableCommandSegment, raw: string): boolean {
+  const tokens = tokenizeShellCommand(segment.normalizedText).filter((token) => !isEnvAssignment(token));
+  switch (basename(tokens[0] ?? "")) {
+    case "rm": return hasRecursiveFlag(tokens.slice(1));
+    case "rmdir": return true;
+    case "mv": return segment.targetPaths.slice(0, -1).includes(raw);
+    default: return false;
+  }
+}
+
+function matchesTrackedOperand(path: NormalizedPolicyPath, cwd: string): boolean {
+  // Match the exact project-relative identity the existing Git probe checks.
+  const lexical = resolve(cwd, path.rawPath);
+  const entry = path.finalSymlinkPath ?? path.canonicalPath;
+  return isPathInside(cwd, lexical) && relative(cwd, lexical) === relative(path.projectRoot, entry);
 }
 
 function dangerousSegmentFailure(
@@ -1038,6 +1043,10 @@ function pathIdentityDenial(
   if (readsProcessEnvironment(paths, request.action, command, coarse)) {
     return hardIdentityDenial(request, "GuardMe blocks reads of process and thread environment files.");
   }
+  const patternedPaths = paths.filter((path) => path.identityVerified !== undefined && hasPathPattern(path.rawPath));
+  if (coarse && hasPossibleContentRead(patternedPaths, request.action, command, true, hasPathPattern)) {
+    return hardIdentityDenial(request, "GuardMe could not verify the objects matched by a shell path pattern.");
+  }
   if (hasUnverifiedPathIdentity(paths, accesses)) {
     return hardIdentityDenial(request, "GuardMe could not verify an unambiguous identity for one or more paths.");
   }
@@ -1072,8 +1081,18 @@ function readsProcessEnvironment(
 ): boolean {
   const protectedPaths = paths.filter((path) => [path.rawPath, path.inputPath, path.absolutePath, path.canonicalPath, path.finalSymlinkPath]
     .some((candidate) => candidate !== undefined && isProcessEnvironmentPath(candidate)));
-  const protectedOperands = new Set(protectedPaths.map((path) => path.rawPath));
-  const accesses = command?.pathAccesses.filter((access) => protectedOperands.has(access.rawPath) || isProcessEnvironmentPath(access.rawPath)) ?? [];
+  return hasPossibleContentRead(protectedPaths, requestAction, command, coarsePathActions, isProcessEnvironmentPath);
+}
+
+function hasPossibleContentRead(
+  paths: readonly NormalizedPolicyPath[],
+  requestAction: PolicyAction,
+  command: CommandClassification | undefined,
+  coarsePathActions: boolean,
+  matchesOperand: (raw: string) => boolean,
+): boolean {
+  const selectedOperands = new Set(paths.map((path) => path.rawPath));
+  const accesses = command?.pathAccesses.filter((access) => selectedOperands.has(access.rawPath) || matchesOperand(access.rawPath)) ?? [];
   // A coarse tag is not proof: a transfer may tag both operands as writes,
   // and a command that normally lists may read a file in some modes.
   if (accesses.some((access) => access.action !== "list")) return true;
@@ -1084,7 +1103,7 @@ function readsProcessEnvironment(
   }
 
   const checkedOperands = new Set(accesses.map((access) => access.rawPath));
-  return protectedPaths.some((path) => {
+  return paths.some((path) => {
     const hasNonContentAccess = checkedOperands.has(path.rawPath);
     if (path.action === undefined && path.existenceCheck && hasNonContentAccess) return false;
     const action = path.action ?? requestAction;
@@ -1111,6 +1130,10 @@ function isNonContentListing(segment: ExecutableCommandSegment, operand: string)
     && words.slice(executable + 1).every((word) => !word.startsWith("-") && segment.targetPaths.includes(word));
 }
 
+function hasPathPattern(raw: string): boolean {
+  return COMMAND_GLOB_CHARACTERS.test(raw);
+}
+
 function hasUnverifiedPathIdentity(paths: readonly NormalizedPolicyPath[], accesses: readonly CommandPathAccess[]): boolean {
   const mapped = new Map<string, NormalizedPolicyPath>();
   for (const path of paths) {
@@ -1120,7 +1143,7 @@ function hasUnverifiedPathIdentity(paths: readonly NormalizedPolicyPath[], acces
     if (previous && !samePathIdentity(previous, path)) return true;
     mapped.set(path.rawPath, path);
   }
-  return accesses.some((access) => !mapped.has(access.rawPath) || hasUnresolvedShellReference(access.rawPath));
+  return accesses.some((access) => !mapped.has(access.rawPath) || access.rawPath.startsWith("~") || hasUnresolvedShellReference(access.rawPath));
 }
 
 function samePathIdentity(left: NormalizedPolicyPath, right: NormalizedPolicyPath): boolean {

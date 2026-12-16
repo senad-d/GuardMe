@@ -129,6 +129,23 @@ test("path-identity: parent steps inside symlink destinations keep filesystem or
   assert.equal(normalized.nearestExistingParent, physical);
 });
 
+test("path-identity: a lookup alias without exact stored spelling fails closed", async (t) => {
+  const { cwd } = await pathIdentityTree(t);
+  const storedPath = join(cwd, "Report.txt");
+  await writeFile(storedPath, "ordinary data");
+  const { lstat } = fs;
+  t.mock.method(fs, "lstat", (path, ...args) => lstat(path === join(cwd, "report.txt") ? storedPath : path, ...args));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  await assert.rejects(normalizePolicyPath("report.txt", { cwd }), /verify the exact spelling/);
+  const ordinary = await normalizePolicyPath("Report.txt", { cwd });
+  assert.equal(ordinary.canonicalPath, storedPath);
+});
+
 test("path-identity: a quoted read resolves its exact protected alias", async (t) => {
   const { cwd } = await pathIdentityTree(t);
   const ordinary = join(cwd, "sample.txt");
@@ -137,8 +154,15 @@ test("path-identity: a quoted read resolves its exact protected alias", async (t
   await writeFile(ordinary, "ordinary data");
   const file = await fs.stat(ordinary);
   const directory = await fs.stat(cwd);
-  const { lstat, readlink, stat } = fs;
+  const { lstat, readdir, readlink, stat } = fs;
   const isVirtual = (path) => typeof path === "string" && (path === "/proc" || path.startsWith("/proc/"));
+  const virtualEntries = new Map([["/proc", ["987654321"]], ["/proc/987654321", ["environ"]]]);
+  t.mock.method(fs, "readdir", async (path) => {
+    if (isVirtual(path)) return virtualEntries.get(path) ?? [];
+    const entries = await readdir(path);
+    if (path === cwd) entries.push("sample.txt ");
+    return entries;
+  });
   t.mock.method(fs, "lstat", (path, ...args) => {
     if (path === alias) return Promise.resolve({ isSymbolicLink: () => true });
     if (isVirtual(path)) return Promise.resolve(path === virtualIdentity ? file : directory);

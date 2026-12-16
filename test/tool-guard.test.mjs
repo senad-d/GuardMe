@@ -369,6 +369,24 @@ test("path-identity: a derived package error never becomes an approval on retry"
   assert.deepEqual(retry, first, "retry stays a final resolution block");
 });
 
+test("path-identity: shell home-like operands block if their spelling is ambiguous", async () => {
+  const { cwd, ctx, home } = await createGuardContext();
+  try {
+    await mkdir(join(cwd, "~"));
+    await mkdir(home, { recursive: true });
+    await writeFile(join(cwd, "~", "note.txt"), "ordinary project data");
+    await writeFile(join(home, "note.txt"), "ordinary home data");
+    for (const command of ['cat "~/note.txt"', "cat ~/note.txt"]) {
+      const result = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd, home);
+      assert.match(result.error ?? "", /could not safely resolve/);
+    }
+    const direct = await mapToolCallToPolicyRequest({ toolName: "read", input: { path: "@~/note.txt" } }, cwd, home);
+    assert.equal(direct.request?.targets[0]?.canonicalPath, join(home, "note.txt"));
+  } finally {
+    stopGuardMeSession(ctx);
+  }
+});
+
 test("path-identity: nested-only derived path errors block rather than skip", async (t) => {
   const { cwd, ctx } = await createGuardContext({
     localPolicy: 'version: 1\nallowCommands:\n  - pattern: "bash check-path.sh"\n  - pattern: "cat *"\n',
@@ -406,8 +424,15 @@ test("path-identity: nested-only inspection still checks a mapped process read",
 
   const directory = await fs.stat(scope);
   const file = await fs.stat(localFile);
-  const { lstat, stat } = fs;
+  const { lstat, readdir, stat } = fs;
   const isVirtual = (path) => typeof path === "string" && (path === "/proc" || path.startsWith("/proc/"));
+  const virtualEntries = new Map([["/proc", ["987654321"]], ["/proc/987654321", ["environ"]]]);
+  t.mock.method(fs, "readdir", async (path) => {
+    if (isVirtual(path)) return virtualEntries.get(path) ?? [];
+    const entries = await readdir(path);
+    if (path === scope) entries.push("note.txt");
+    return entries;
+  });
   t.mock.method(fs, "lstat", (path, ...args) => {
     if (path === alias) return Promise.resolve({ isSymbolicLink: () => true });
     if (!isVirtual(path)) return lstat(path, ...args);
@@ -1105,7 +1130,7 @@ test("agent mode audit-write failure blocks same-turn retries and defers approva
 });
 
 test("agent mode ignores persisted warnings until the first attempt in the new process is blocked", async () => {
-  const { home, ctx } = await createGuardContext();
+  const { home, cwd, ctx } = await createGuardContext();
   const call = { toolName: "bash", input: { command: "find build -delete" } };
 
   assert.equal((await evaluateGuardedToolCall(call, ctx))?.block, true);

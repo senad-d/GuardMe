@@ -33,6 +33,7 @@ test("path-identity: native header probes never open protected or ambiguous iden
   const fsRealpath = fs.realpath;
   const fsStat = fs.stat;
   const fsLstat = fs.lstat;
+  const fsReaddir = fs.readdir;
   const fsReadlink = fs.readlink;
   const fsOpen = fs.open;
   t.mock.method(fs, "realpath", (path, ...args) => {
@@ -48,6 +49,13 @@ test("path-identity: native header probes never open protected or ambiguous iden
     if (links.has(path)) return Promise.resolve({ isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false });
     if (virtualProc(path)) return Promise.resolve(regular(path) ? executable : directory);
     return fsLstat(path, ...args);
+  });
+  const virtualEntries = new Map([["/proc", ["987654320", "987654321"]], [virtualRoot, ["environ"]]]);
+  t.mock.method(fs, "readdir", async (path) => {
+    if (virtualProc(path)) return virtualEntries.get(path) ?? [];
+    const entries = await fsReaddir(path);
+    if (path === cwd) entries.push("virtual");
+    return entries;
   });
   t.mock.method(fs, "readlink", (path, ...args) => {
     if (links.has(path)) return Promise.resolve(links.get(path));
@@ -92,7 +100,14 @@ test("path-identity: a verified native alias cannot probe a protected identity i
   const metadataFile = virtualRoot + "/status";
   const links = new Map([[scratch, virtualRoot], [join(cwd, "protected"), protectedFile], [join(cwd, "ordinary"), metadataFile]]);
   const isVirtual = (path) => typeof path === "string" && (path === "/proc" || path.startsWith("/proc/"));
-  const { lstat, readlink, stat } = fs;
+  const { lstat, readdir, readlink, stat } = fs;
+  const virtualEntries = new Map([["/proc", ["987654321"]], [virtualRoot, ["environ", "status"]]]);
+  t.mock.method(fs, "readdir", async (path) => {
+    if (isVirtual(path)) return virtualEntries.get(path) ?? [];
+    const entries = await readdir(path);
+    if (path === cwd) entries.push("scratch", "protected", "ordinary");
+    return entries;
+  });
   const virtualStat = (path) => [protectedFile, metadataFile].includes(links.get(path) ?? path) ? executable : directory;
   t.mock.method(fs, "lstat", (path, ...args) => {
     if (links.has(path)) return Promise.resolve({ isSymbolicLink: () => true });

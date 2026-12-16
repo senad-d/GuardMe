@@ -253,6 +253,48 @@ test("path-identity: unverified traversal and conflicting maps cannot grant on t
   assert.deepEqual(outcomes, { unverified: false, conflicting: false, reversed: false, consistent: true });
 });
 
+test("path-identity: unresolved content-read patterns hard-deny before grants and retry", () => {
+  const policy = policyFrom({ ...createEmptyPolicyConfig(),
+    allowCommands: [{ pattern: "cat *" }, { pattern: "dd *" }, { pattern: "test *" }],
+    allowPaths: [{ pattern: `${identityCwd}/**` }],
+  });
+  const raw = "notes/sample*";
+  for (const [command, action] of [[`cat ${raw}`, "read"], [`dd if=${raw}`, "write"]]) {
+    const request = { ...identityRequest("bash", action, mappedIdentity(raw, `${identityCwd}/${raw}`, { action, exists: false })), command };
+    for (const warnedFingerprints of [undefined, new Set([createPolicyFingerprint(request)])]) {
+      const decision = evaluatePolicyRequest({ policy, request, warnedFingerprints });
+      assert.deepEqual([decision.outcome, decision.risk, decision.hard, decision.block, Boolean(decision.prompt)],
+        ["deny", "hard-denied", true, true, false], command);
+    }
+  }
+  const metadata = { ...identityRequest("bash", "list", mappedIdentity(raw, `${identityCwd}/${raw}`, { action: "list", exists: false })), command: `test -e ${raw}` };
+  assert.equal(evaluatePolicyRequest({ policy, request: metadata }).outcome, "allow");
+  const ordinary = { ...identityRequest("bash", "read", mappedIdentity("sample.txt", `${identityCwd}/sample.txt`)), command: "cat sample.txt" };
+  assert.equal(evaluatePolicyRequest({ policy, request: ordinary }).outcome, "allow");
+});
+
+test("path-identity: an unexpanded mutation pattern cannot inherit a scratch grant", () => {
+  const scratch = "/mock/scratch";
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [{ pattern: "rm *" }], allowPaths: [{ pattern: `${scratch}/**` }] });
+  const decide = (raw, canonicalPath) => evaluatePolicyRequest({ policy, request: {
+    ...identityRequest("bash", "delete", mappedIdentity(raw, canonicalPath, { action: "delete" })),
+    command: `rm -f ${raw}`, scratchRoots: [scratch],
+  } });
+  assert.notEqual(decide("groups*/note*", `${scratch}/note*`).outcome, "allow");
+  const concrete = `${scratch}/note.txt`;
+  assert.equal(decide(concrete, concrete).outcome, "allow");
+});
+
+test("path-identity: recursive removal cannot waive approval when the tracking name differs", () => {
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [{ pattern: "rm *" }] });
+  const decide = (raw, target) => evaluatePolicyRequest({ policy, request: {
+    ...identityRequest("bash", "delete", mappedIdentity(raw, `${identityCwd}/${target}`, { action: "delete" })),
+    command: `rm -rf ${raw}`,
+  } });
+  assert.equal(decide("/mock/elsewhere/output", "tracked").outcome, "coach");
+  assert.equal(decide("output", "output").outcome, "allow");
+});
+
 test("path-identity: an in-project referent cannot authorize mutating an outside link entry", async () => {
   const root = outsideRoot("guardme-path-identity-entry-");
   const cwd = join(root, "project");
