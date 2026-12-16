@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.3 - Unreleased
+
+- Configured tool aliases recognize `filePath` and `newFilePath`. Aliases with no path are checked against the project root.
+
 ## 0.7.2 - Unreleased
 
 - Discarding stdout or stderr via a literal output redirect to `/dev/null` no longer requires a rule for an otherwise harmless built-in or project script. Input redirections and script inspection remain guarded.

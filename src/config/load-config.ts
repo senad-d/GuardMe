@@ -167,7 +167,7 @@ export async function loadGuardMeConfig(options: LoadGuardMeConfigOptions): Prom
 
 export async function policyFilesSignature(paths: GuardMeConfigPaths): Promise<string> {
   const stats = await Promise.all(
-    [paths.globalPolicyPath, paths.localPolicyPath, paths.sessionPolicyPath].map(async (path) => (
+    [paths.globalPolicyPath, paths.localPolicyPath, paths.sessionPolicyPath].map((path) => (
       path ? stat(path).catch(() => undefined) : undefined
     )),
   );

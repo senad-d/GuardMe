@@ -83,6 +83,23 @@ function createBeforeAgentStartEvent(cwd, messageType) {
   };
 }
 
+test("mapped tools read filePath and newFilePath, and without a path act on the project root", async () => {
+  const { cwd } = await createGuardContext({});
+  const navigate = await mapToolCallToPolicyRequest(
+    { toolName: "lsp_navigation", input: { operation: "rename_file", filePath: "src/a.ts", newFilePath: "src/b.ts" } },
+    cwd,
+    undefined,
+    "edit",
+  );
+  const search = await mapToolCallToPolicyRequest({ toolName: "symbol_search", input: { query: "x" } }, cwd, undefined, "read");
+  const builtIn = await mapToolCallToPolicyRequest({ toolName: "read", input: {} }, cwd);
+
+  assert.ok("request" in navigate && "request" in search);
+  assert.deepEqual(navigate.request.targets.map((target) => target.raw), ["src/a.ts", "src/b.ts"]);
+  assert.deepEqual(search.request.targets.map((target) => target.raw), ["."]);
+  assert.match(builtIn.error ?? "", /no path input/);
+});
+
 test("configured shell and path aliases use their canonical enforcement contracts", async () => {
   const { cwd, ctx } = await createGuardContext({
     insecureEdits: false,

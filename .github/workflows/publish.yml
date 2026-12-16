@@ -65,11 +65,9 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22.19.0
+          # Use the same bundled npm version for packing and publishing.
+          node-version: 24.24.0
           package-manager-cache: false
-
-      - name: Set up pinned npm
-        run: npm install --global npm@11.18.0 --ignore-scripts --registry https://registry.npmjs.org
 
       - name: Read package metadata
         id: package
@@ -280,11 +278,9 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22.19.0
+          # Bundles npm 11.21.3 with trusted publishing support.
+          node-version: 24.24.0
           package-manager-cache: false
-
-      - name: Set up npm with trusted publishing support
-        run: npm install --global npm@11.18.0 --ignore-scripts --registry https://registry.npmjs.org
 
       - name: Publish the verified tarball with provenance
         env:

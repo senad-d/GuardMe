@@ -231,7 +231,7 @@ export async function mapToolCallToPolicyRequest(
   }
 
   const action = toolContractToAction(contract);
-  const pathValues = extractToolPathValues(contract, event.input);
+  const pathValues = extractToolPathValues(contract, event.input, !Object.hasOwn(BUILT_IN_GUARDED_TOOLS, event.toolName));
   if (pathValues.length === 0) {
     return { error: `GuardMe could not evaluate ${event.toolName} because no path input was found.` };
   }
@@ -1721,11 +1721,13 @@ function toolContractToAction(contract: GuardedToolContract): PolicyAction {
   return "read";
 }
 
-function extractToolPathValues(contract: GuardedToolContract, input: unknown): readonly string[] {
+// A custom tool mapped onto a contract (guardedTools) that names no path works on the
+// project, as find, ls and grep do: checked against its root rather than refused.
+function extractToolPathValues(contract: GuardedToolContract, input: unknown, mapped = false): readonly string[] {
   const record = isRecord(input) ? input : {};
   const candidates: string[] = [];
 
-  for (const key of ["path", "file", "target", "directory", "dir", "cwd"] as const) {
+  for (const key of ["path", "file", "filePath", "newFilePath", "target", "directory", "dir", "cwd"] as const) {
     const value = record[key];
     if (typeof value === "string" && value.trim() !== "") {
       candidates.push(value);
@@ -1739,7 +1741,7 @@ function extractToolPathValues(contract: GuardedToolContract, input: unknown): r
     }
   }
 
-  if (candidates.length === 0 && (contract === "find" || contract === "ls" || contract === "grep")) {
+  if (candidates.length === 0 && (mapped || contract === "find" || contract === "ls" || contract === "grep")) {
     candidates.push(".");
   }
 
