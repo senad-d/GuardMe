@@ -1,0 +1,66 @@
+version: 1
+purpose: GuardMe enforces deny-first policy for shell and local file access in Pi coding sessions.
+stack:
+  - 'TypeScript 7.0.2 and JavaScript ESM (Node.js)'
+  - 'Node.js >=22.19.0 (CI: 22.19.0)'
+  - 'Pi coding agent 1.9.1 (locked development version; runtime peer: *)'
+commands:
+  install: npm ci --ignore-scripts
+  start: npm run dev -- --offline --no-tools --no-session --mode rpc
+  test: npm test
+  test_one: node --test test/policy-evaluate.test.mjs
+  lint: npm run lint
+ports: {}
+areas:
+  - id: policy
+    paths: [src/policy/, src/config/, src/state/]
+    agent: backend
+  - id: integration
+    paths: [src/extension.ts, src/constants.ts, src/events/]
+    agent: backend
+  - id: terminal-ui
+    paths: [src/ui/, src/commands/, dev-shims/]
+    agent: frontend
+  - id: validation-and-release
+    paths: [test/, scripts/, .github/workflows/, .github/dependabot.yml, .githooks/, package.json, package-lock.json, tsconfig.json, sonar-project.properties, trivy_scan.sh, .changeset/]
+    agent: devops
+  - id: documentation
+    paths: [docs/, specs/, img/, AGENTS.md, README.md, CONTRIBUTING.md, CHANGELOG.md, SECURITY.md, CODE_OF_CONDUCT.md, .github/ISSUE_TEMPLATE/, .github/PULL_REQUEST_TEMPLATE.md]
+    agent: writer
+checks:
+  - name: Unit and integration tests
+    command: npm test
+    covers: [src/, test/, scripts/]
+  - name: Focused tool guard and guidance tests
+    command: node --test --test-reporter=dot test/tool-guard.test.mjs
+    covers: [test/tool-guard.test.mjs, src/events/register-guidance.ts, src/events/register-guard.ts, src/events/register-lifecycle.ts, src/events/session-store.ts]
+  - name: Type checking
+    command: npm run typecheck
+    covers: [src/, tsconfig.json, package.json, package-lock.json]
+  - name: Type and script syntax checks
+    command: npm run lint
+    covers: [src/, tsconfig.json, scripts/check-package-contents.mjs]
+  - name: Pre-commit lint and focused policy tests
+    command: ./.githooks/pre-commit
+    covers: [.githooks/pre-commit, src/, tsconfig.json, scripts/check-package-contents.mjs, test/policy-evaluate.test.mjs]
+  - name: CI validation (type checks, tests, and package contents)
+    command: npm run validate
+    covers: [src/, test/, scripts/, docs/, package.json, tsconfig.json]
+  - name: Package contents
+    command: npm run check:pack
+    covers: [scripts/check-package-contents.mjs, package.json, .gitignore, src/, docs/, README.md, LICENSE, SECURITY.md, CHANGELOG.md, tsconfig.json]
+  - name: Repository formatting
+    command: npm run format:check
+    covers: [.github/, dev-shims/, docs/, scripts/, specs/, src/, test/, .gitignore, CHANGELOG.md, CONTRIBUTING.md, README.md, SECURITY.md, package-lock.json, package.json, tsconfig.json]
+  - name: Local RPC end-to-end tests
+    command: npm run test:e2e:rpc
+    covers: [test/e2e/guardme-rpc.e2e.mjs, test/e2e/helpers/project-fixture.mjs, test/e2e/helpers/rpc-client.mjs, src/extension.ts, src/commands/, src/config/, src/events/, src/policy/, src/state/, src/ui/]
+  - name: CI terminal UI capture
+    command: npm run test:e2e:tui
+    covers: [src/ui/, src/commands/, src/config/, test/e2e/]
+  - name: Combined RPC and TUI end-to-end tests
+    command: npm run test:e2e
+    covers: [test/e2e/guardme-rpc.e2e.mjs, test/e2e/guardme-tui-capture.e2e.mjs, test/e2e/helpers/, src/extension.ts, src/commands/, src/config/, src/events/, src/policy/, src/state/, src/ui/]
+  - name: CI unit and integration coverage
+    command: npm run coverage
+    covers: [src/, test/]

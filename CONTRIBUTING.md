@@ -11,6 +11,14 @@ npm install
 npm run validate
 ```
 
+In a fresh clone, review the checked-out scripts and tests, then run the pre-commit checks manually:
+
+```bash
+npm run lint && node --test test/policy-evaluate.test.mjs
+```
+
+Keep automatic hooks off in any clone used to review untrusted changes. The setting `git config core.hooksPath .githooks` persists across branch switches and lets Git run hooks from the current checkout with your permissions.
+
 Useful commands:
 
 ```bash
