@@ -272,7 +272,20 @@ async function mapShellToolCallToPolicyRequest(
   const commandClassification = classifyShellCommand(command);
   const targets = await shellCommandTargets(commandClassification, cwd, homeDir, shellDirectory);
   if ("error" in targets) {
-    return targets;
+    // Keep an unproven shell operand denied without inventing a checked target.
+    return {
+      request: { toolName: event.toolName, action: commandClassification.primaryAction, cwd, command, targets: [], riskHint: "hard-denied" },
+      commandClassification: {
+        ...commandClassification,
+        kind: "hard-denied",
+        risk: "hard-denied",
+        hardDenied: true,
+        dangerous: true,
+        requiresUserDecision: false,
+        reason: targets.error,
+        matchedPatterns: ["unresolved-shell-path"],
+      },
+    };
   }
   const trackedPaths = await trackedRemovalTargets(commandClassification, cwd);
   // Use the same stable-path resolver for the executable and its scratch root.

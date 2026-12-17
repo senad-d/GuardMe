@@ -7,6 +7,7 @@ import { outsideRoot } from "./support/outside-root.mjs";
 
 import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-policy.ts";
 import { createBuiltInDefaultPolicy, createEmptyPolicyConfig } from "../src/config/schema.ts";
+import { mapToolCallToPolicyRequest } from "../src/events/register-guard.ts";
 import { classifyShellCommand } from "../src/policy/commands.ts";
 import { USER_DECISIONS } from "../src/policy/action.ts";
 import { commandGlobToRegExp, createPolicyFingerprint, evaluatePolicyRequest, isAgentAutomaticApprovalEligible } from "../src/policy/evaluate.ts";
@@ -505,6 +506,22 @@ test("path identity: a deny applies when the link's stored destination itself co
   const policy = policyFrom({ ...createEmptyPolicyConfig(), denyPaths: [{ pattern: checked, actions: ["read"] }] });
   const decision = evaluatePolicyRequest({ policy, request });
   assert.deepEqual([decision.outcome, decision.matchedRules[0]?.category], ["deny", "denyPaths"]);
+});
+
+test("path identity: shell path uncertainty is a hard denial even with grants", async () => {
+  const cwd = outsideRoot("guardme-identity-shell-uncertain-");
+  const command = "printf note > absent/../notes.txt";
+  const policy = policyFrom({
+    ...createEmptyPolicyConfig(),
+    allowCommands: [{ pattern: command }],
+    allowPaths: [{ pattern: "**", actions: ["write"] }],
+  });
+
+  const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
+  assert.ok("request" in mapped, JSON.stringify(mapped));
+  const decision = evaluatePolicyRequest({ policy, ...mapped });
+  assert.deepEqual([decision.outcome, decision.hard, decision.block], ["deny", true, true]);
+  assert.match(decision.reason, /could not safely resolve/);
 });
 
 test("denyPaths beat allowPaths", async () => {
