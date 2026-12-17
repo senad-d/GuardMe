@@ -24,6 +24,85 @@ async function evaluate(toolName, input, cwd, policy = policyWith()) {
 
 const shell = (command, cwd, policy) => evaluate("bash", { command }, cwd, policy);
 
+// This string never reaches the mapper or the filesystem. Only the evaluator sees it.
+const protectedIdentity = "/proc/thread-self/environ";
+
+function substituteIdentity(request, raw, canonicalPath) {
+  assert.ok(request.targets.some((target) => target.kind === "path" && target.raw === raw), raw);
+  return {
+    ...request,
+    targets: request.targets.map((target) => target.kind === "path" && target.raw === raw
+      ? { ...target, canonicalPath, projectRelativePath: undefined, isInsideProject: false }
+      : target),
+  };
+}
+
+async function identityMap(cwd, toolName, input, contract) {
+  const mapped = await mapToolCallToPolicyRequest({ toolName, input }, cwd, undefined, contract);
+  assert.ok("request" in mapped, JSON.stringify(mapped));
+  return mapped;
+}
+
+test("path identity: mapped reads and input redirects hard-block the whole request under defaults", async () => {
+  const cwd = outsideRoot("guardme-identity-map-");
+  await writeFile(join(cwd, "notes.txt"), "sample\n");
+  const policy = policyWith({ guardedTools: { sample_peek: "read" } });
+  assert.equal(policy.guardedTools.sample_peek, "read");
+  const cases = [
+    { tool: "read", input: { path: "notes.txt" } },
+    { tool: "sample_peek", input: { filePath: "notes.txt" } },
+    { tool: "grep", input: { path: "notes.txt", pattern: "sample" } },
+    { tool: "bash", input: { command: "cat notes.txt > generated.txt" } },
+    { tool: "bash", input: { command: "cat < notes.txt > generated.txt" } },
+  ];
+  const results = await Promise.all(cases.map(async ({ tool, input }) => {
+    const mapped = await identityMap(cwd, tool, input, policy.guardedTools[tool]);
+    const read = mapped.request.targets.find((target) => target.raw === "notes.txt");
+    assert.equal(read?.action ?? mapped.request.action, "read", tool);
+    if (tool === "bash") {
+      assert.ok(mapped.request.targets.some((target) => target.raw === "generated.txt" && target.action === "write"), input.command);
+    }
+    const clean = evaluatePolicyRequest({ policy, ...mapped }).outcome;
+    const request = substituteIdentity(mapped.request, "notes.txt", protectedIdentity);
+    const { outcome, hard, block, risk } = evaluatePolicyRequest({ policy, ...mapped, request });
+    return { label: input.command ?? tool, clean, outcome, hard, block, risk };
+  }));
+  assert.deepEqual(results, cases.map(({ tool, input }) => ({
+    label: input.command ?? tool, clean: "allow", outcome: "deny", hard: true, block: true, risk: "hard-denied",
+  })));
+});
+
+test("path identity: ordinary names and metadata remain allowed without opening process files", async () => {
+  const cwd = outsideRoot("guardme-identity-controls-");
+  await writeFile(join(cwd, "notes.txt"), "sample\n");
+  const policy = policyWith();
+  const read = await identityMap(cwd, "read", { path: "notes.txt" });
+  const list = await identityMap(cwd, "ls", { path: "." });
+  const exists = await identityMap(cwd, "bash", { command: "test -e notes.txt" });
+  assert.equal(list.request.action, "list");
+  assert.equal(exists.request.targets.find((target) => target.raw === "notes.txt")?.existenceCheck, true);
+
+  const checks = [
+    [read, "notes.txt", "/proc/314159/status"],
+    [read, "notes.txt", "/mock-other/environ"],
+    [list, ".", protectedIdentity],
+    [exists, "notes.txt", protectedIdentity],
+  ];
+  for (const [mapped, raw, identity] of checks) {
+    const request = substituteIdentity(mapped.request, raw, identity);
+    assert.equal(evaluatePolicyRequest({ policy, ...mapped, request }).outcome, "allow", mapped.request.toolName + ": " + identity);
+  }
+  assert.equal(evaluatePolicyRequest({ policy, ...read }).outcome, "allow");
+  const write = await identityMap(cwd, "write", { path: "new.txt", content: "sample" });
+  assert.equal(evaluatePolicyRequest({ policy, ...write }).outcome, "allow");
+  const restricted = policyWith({ zeroAccessPaths: [{ pattern: join(cwd, "notes.txt") }] });
+  assert.equal(evaluatePolicyRequest({ policy: restricted, ...read }).hard, true);
+
+  const request = substituteIdentity(read.request, "notes.txt", protectedIdentity);
+  const { outcome, hard, block, risk } = evaluatePolicyRequest({ policy, ...read, request });
+  assert.deepEqual({ outcome, hard, block, risk }, { outcome: "deny", hard: true, block: true, risk: "hard-denied" });
+});
+
 test("reads and listings work across the system while writes stay in the project and temp", async () => {
   const root = outsideRoot("guardme-system-read-");
   const cwd = join(root, "project");

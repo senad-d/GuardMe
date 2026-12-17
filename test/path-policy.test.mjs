@@ -1,10 +1,127 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { expandStableShellVariables, matchPolicyPathPattern, normalizePolicyPath } from "../src/policy/paths.ts";
+import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-policy.ts";
+import { createBuiltInDefaultPolicy } from "../src/config/schema.ts";
+import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
+import { expandStableShellVariables, matchPolicyPathPattern, normalizePolicyPath, pathTargetFromNormalizedPath } from "../src/policy/paths.ts";
+
+async function pathIdentityTree(t) {
+  const scratch = await mkdtemp(join(tmpdir(), "guardme-path-identity-"));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const root = await realpath(scratch);
+  const cwd = join(root, "project");
+  const outside = join(root, "outside");
+  const child = join(outside, "child");
+  await mkdir(cwd);
+  await mkdir(child, { recursive: true });
+  await writeFile(join(outside, "notes.txt"), "sample\n");
+  await symlink(child, join(cwd, "linked"));
+  return { root, cwd, outside, child };
+}
+
+function pathFacts(path) {
+  const { canonicalPath, exists, nearestExistingParent, isInsideProject, projectRelativePath } = path;
+  return { canonicalPath, exists, nearestExistingParent, isInsideProject, projectRelativePath };
+}
+
+test("path identity: a link is followed before its parent component", async (t) => {
+  const { cwd, outside } = await pathIdentityTree(t);
+  const raw = "linked/../notes.txt";
+  const checked = await normalizePolicyPath(raw, { cwd });
+
+  assert.equal(checked.rawPath, raw);
+  assert.equal(checked.projectRoot, cwd);
+  assert.equal(checked.hadTraversal, true);
+  assert.deepEqual(pathFacts(checked), {
+    canonicalPath: join(outside, "notes.txt"),
+    exists: true,
+    nearestExistingParent: undefined,
+    isInsideProject: false,
+    projectRelativePath: undefined,
+  });
+});
+
+test("path identity: linked bases and home expansion retain component order and project root", async (t) => {
+  const { root, cwd, outside, child } = await pathIdentityTree(t);
+  const linkedBase = join(root, "base");
+  await symlink(child, linkedBase);
+  await writeFile(join(child, "notes.txt"), "child sample\n");
+
+  const cases = [
+    { raw: "notes.txt", options: { cwd, baseDirectory: linkedBase }, parent: child, project: cwd, inside: false },
+    { raw: "notes.txt", options: { cwd, baseDirectory: linkedBase + "/.." }, parent: outside, project: cwd, inside: false },
+    { raw: "~/base/../notes.txt", options: { cwd, homeDir: root, baseDirectory: linkedBase }, parent: outside, project: cwd, inside: false },
+    { raw: "notes.txt", options: { cwd: linkedBase + "/.." }, parent: outside, project: outside, inside: true },
+  ];
+  const actual = await Promise.all(cases.map(async ({ raw, options }) => {
+    const path = await normalizePolicyPath(raw, options);
+    return [path.rawPath, path.canonicalPath, path.projectRoot, path.isInsideProject, path.exists];
+  }));
+  assert.deepEqual(actual, cases.map(({ raw, parent, project, inside }) => [raw, join(parent, "notes.txt"), project, inside, true]));
+});
+
+test("path identity: unprovable path components are rejected", async (t) => {
+  const { cwd } = await pathIdentityTree(t);
+  await symlink("missing-destination", join(cwd, "dangling"));
+  await symlink("loop", join(cwd, "loop"));
+  await writeFile(join(cwd, "plain.txt"), "sample\n");
+
+  const paths = ["dangling", "loop/../notes.txt", "plain.txt/../notes.txt", "missing/../notes.txt"];
+  const results = await Promise.allSettled(paths.map((raw) => normalizePolicyPath(raw, { cwd })));
+  assert.deepEqual(
+    results.map(({ status }, index) => [paths[index], status]),
+    paths.map((raw) => [raw, "rejected"]),
+  );
+});
+
+test("path identity: new destinations keep their nearest real parent and creation policy", async (t) => {
+  const { cwd } = await pathIdentityTree(t);
+  const physical = join(cwd, "physical");
+  const child = join(physical, "child");
+  await mkdir(child, { recursive: true });
+  await symlink(child, join(cwd, "inside-link"));
+  const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
+
+  const cases = [
+    ["inside-link/../new.txt", "physical/new.txt"],
+    ["physical/new/note.txt", "physical/new/note.txt"],
+  ];
+  const results = await Promise.all(cases.map(async ([raw]) => {
+    const path = await normalizePolicyPath(raw, { cwd });
+    const request = { toolName: "write", action: "write", cwd, targets: [pathTargetFromNormalizedPath(path)] };
+    return { ...pathFacts(path), outcome: evaluatePolicyRequest({ policy, request }).outcome };
+  }));
+  assert.deepEqual(results, cases.map(([, relative]) => ({
+    canonicalPath: join(cwd, relative),
+    exists: false,
+    nearestExistingParent: physical,
+    isInsideProject: true,
+    projectRelativePath: relative,
+    outcome: "allow",
+  })));
+});
+
+test("path identity: Pi projection preserves names and process identity checks are pure", async (t) => {
+  const { cwd, child } = await pathIdentityTree(t);
+  await writeFile(join(child, "notes.txt"), "sample\n");
+  const raw = "@linked/notes.txt";
+  const checked = await normalizePolicyPath(raw, { cwd });
+  const target = pathTargetFromNormalizedPath(checked);
+  assert.deepEqual([checked.rawPath, checked.inputPath, target.raw, target.absolutePath, target.canonicalPath], [
+    raw, "linked/notes.txt", raw, join(cwd, "linked", "notes.txt"), join(child, "notes.txt"),
+  ]);
+
+  const { isProcessEnvironmentPath } = await import("../src/policy/paths.ts");
+  assert.equal(typeof isProcessEnvironmentPath, "function", "the shared string-only process identity predicate is missing");
+  assert.deepEqual([
+    "/proc/314159/environ", "/proc/self/environ", "/proc/thread-self/environ", "/proc/314159/task/271828/environ",
+    "/proc/self/status", "/sample/environ", "/proc/self/environ.txt",
+  ].map(isProcessEnvironmentPath), [true, true, true, true, false, false, false]);
+});
 
 test("path normalization strips Pi @ prefix and resolves relative paths against cwd", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "guardme-path-relative-"));

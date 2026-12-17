@@ -343,6 +343,170 @@ test("discovery-synthesized protections are approval-gated while zero-access sta
   assert.equal(direct.outcome, "deny");
 });
 
+const identityCwd = "/mock-project";
+const processIdentity = "/proc/self/environ";
+
+function identityRequest(target, overrides = {}) {
+  return {
+    toolName: "read",
+    cwd: identityCwd,
+    action: "read",
+    targets: [{
+      kind: "path",
+      raw: "notes.txt",
+      absolutePath: identityCwd + "/notes.txt",
+      canonicalPath: identityCwd + "/notes.txt",
+      ...target,
+    }],
+    ...overrides,
+  };
+}
+
+function decisionFlags({ outcome, hard, block, risk }) {
+  return { outcome, hard, block, risk };
+}
+
+const hardBlock = { outcome: "deny", hard: true, block: true, risk: "hard-denied" };
+
+test("path identity: requested and checked names can deny, but only the checked name grants", () => {
+  const requested = identityCwd + "/requested.txt";
+  const checked = "/mock-peer/checked.txt";
+  const request = identityRequest({ raw: "requested.txt", absolutePath: requested, canonicalPath: checked }, {
+    toolName: "write", action: "write",
+  });
+  const allow = (pattern) => [{ pattern, actions: ["write"] }];
+  const decide = (rules) => evaluatePolicyRequest({ policy: policyFrom({ ...createEmptyPolicyConfig(), ...rules }), request });
+
+  for (const pattern of ["requested.txt", requested, checked]) {
+    const denied = decide({ allowPaths: allow(checked), denyPaths: allow(pattern) });
+    assert.deepEqual([denied.outcome, denied.matchedRules[0]?.category], ["deny", "denyPaths"], pattern);
+  }
+  assert.equal(decide({ allowPaths: allow(checked) }).outcome, "allow");
+  assert.equal(decide({ allowPaths: allow(requested) }).outcome, "deny", "a request name is not proof of the object's location");
+});
+
+test("path identity: every synthetic process name and identity field hard-blocks reads", () => {
+  const policy = policyFrom(createEmptyPolicyConfig());
+  const identities = [
+    "/proc/314159/environ", processIdentity, "/proc/thread-self/environ", "/proc/314159/task/271828/environ", "/proc/self/task/271828/environ",
+  ];
+  const cases = identities.flatMap((identity) => ["raw", "absolutePath", "canonicalPath"].map((field) => ({ identity, field })));
+  const decisions = cases.map(({ identity, field }) => {
+    const request = identityRequest({ [field]: identity });
+    return { field, identity, ...decisionFlags(evaluatePolicyRequest({ policy, request })) };
+  });
+  assert.deepEqual(decisions, cases.map(({ identity, field }) => ({ field, identity, ...hardBlock })));
+});
+
+test("path identity: path and command grants and a warned retry cannot override a process denial", () => {
+  const exact = "cat notes.txt";
+  const direct = identityRequest({ canonicalPath: processIdentity });
+  const shell = identityRequest({ canonicalPath: processIdentity, action: "read" }, { toolName: "bash", action: "shell", command: exact });
+  const cases = [
+    { request: direct, rules: { allowPaths: [{ pattern: processIdentity, actions: ["read"] }] } },
+    { request: direct, rules: { readOnlyPaths: [{ pattern: processIdentity }] } },
+    { request: shell, rules: { allowCommands: [{ pattern: exact }] } },
+    { request: shell, rules: { allowCommands: [{ pattern: "cat *" }] } },
+    { request: shell, rules: { denyCommands: [{ pattern: exact }] } },
+  ];
+  const results = cases.map(({ request, rules }) => {
+    const policy = policyFrom({ ...createEmptyPolicyConfig(), ...rules });
+    const first = evaluatePolicyRequest({ policy, request });
+    const retry = evaluatePolicyRequest({ policy, request, warnedFingerprints: new Set([createPolicyFingerprint(request)]) });
+    return [first, retry].map((decision) => ({
+      ...decisionFlags(decision),
+      prompt: decision.prompt,
+      choices: decision.choices,
+      auto: isAgentAutomaticApprovalEligible(decision),
+    }));
+  });
+  const expected = { ...hardBlock, prompt: undefined, choices: undefined, auto: false };
+  assert.deepEqual(results, cases.map(() => [expected, expected]));
+});
+
+test("path identity: inspection and edit read effects hard-block even with an explicit grant", () => {
+  // Model only the policy records consumed before inspection; no script or pseudo-file is opened.
+  const cases = [
+    { label: "local script", raw: "run.sh", target: {}, request: { toolName: "bash", fingerprintSeed: "local-script-read:run.sh" } },
+    { label: "package manifest", raw: "package.json", target: { directoryChange: true }, request: { toolName: "bash", fingerprintSeed: "package-script-read:demo" } },
+    { label: "interpreter operand", raw: "input.txt", target: { action: "read" }, request: { toolName: "bash", reasonCode: "script-content-denied" } },
+    { label: "edit reconstruction", raw: "notes.txt", target: { exists: true }, request: { toolName: "edit", action: "edit" } },
+    { label: "discovered content read", raw: "input.txt", target: { action: "read", discovery: true }, request: { toolName: "grep" } },
+  ];
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowPaths: [{ pattern: "/**", actions: ["read", "edit"] }] });
+  const results = cases.map(({ label, raw, target, request }) => {
+    const absolutePath = identityCwd + "/" + raw;
+    const clean = identityRequest({ raw, absolutePath, canonicalPath: absolutePath, ...target }, request);
+    const protectedRead = { ...clean, targets: [{ ...clean.targets[0], canonicalPath: processIdentity }] };
+    return {
+      label,
+      clean: evaluatePolicyRequest({ policy, request: clean }).outcome,
+      ...decisionFlags(evaluatePolicyRequest({ policy, request: protectedRead })),
+    };
+  });
+
+  assert.deepEqual(results, cases.map(({ label }) => ({ label, clean: "allow", ...hardBlock })));
+});
+
+test("path identity: unattended shell mutations use the checked destination", () => {
+  const command = "rm -rf notes.txt";
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [{ pattern: "rm *" }] });
+  const outcomes = [`${identityCwd}/child`, identityCwd].map((canonicalPath) => {
+    const request = identityRequest({ canonicalPath, action: "delete" }, { toolName: "bash", action: "delete", command });
+    return evaluatePolicyRequest({ policy, request }).outcome;
+  });
+  assert.deepEqual(outcomes, ["allow", "coach"], "the project root is not an unattended removal target");
+});
+
+test("path identity: classified input reads survive a legacy target without an action", () => {
+  const command = "cat < notes.txt > generated.txt";
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [{ pattern: command }] });
+  const request = identityRequest({ canonicalPath: processIdentity }, { toolName: "bash", command, action: "write" });
+  assert.deepEqual(decisionFlags(evaluatePolicyRequest({ policy, request })), hardBlock);
+});
+
+test("path identity: shell content edits block reads without treating mode changes as reads", () => {
+  const commands = ["sed -i s/old/new/ notes.txt", "chmod 600 notes.txt"];
+  const policy = policyFrom({
+    ...createEmptyPolicyConfig(),
+    allowPaths: [{ pattern: processIdentity, actions: ["edit"] }],
+    allowCommands: commands.map((pattern) => ({ pattern })),
+  });
+  const results = commands.map((command) => {
+    const request = identityRequest({ canonicalPath: processIdentity, action: "edit" }, { toolName: "bash", command, action: "edit" });
+    return evaluatePolicyRequest({ policy, request });
+  });
+  assert.deepEqual(decisionFlags(results[0]), hardBlock);
+  assert.equal(results[1].outcome, "allow");
+});
+
+test("path identity: lexical project flags cannot override a checked outside destination", () => {
+  const policy = policyFrom(createEmptyPolicyConfig());
+  const request = identityRequest({ canonicalPath: "/mock-peer/notes.txt", isInsideProject: true, projectRelativePath: "notes.txt" }, {
+    toolName: "write", action: "write",
+  });
+  assert.equal(evaluatePolicyRequest({ policy, request }).outcome, "deny");
+});
+
+test("path identity: a deny applies when the link's stored destination itself contains a parent step", async () => {
+  const root = outsideRoot("guardme-identity-link-destination-");
+  const cwd = join(root, "project");
+  const parent = join(root, "physical");
+  const child = join(parent, "child");
+  const checked = join(parent, "notes.txt");
+  await mkdir(cwd);
+  await mkdir(child, { recursive: true });
+  await writeFile(checked, "ordinary project fixture\n");
+  await symlink(child, join(cwd, "linked"));
+  await symlink("linked/../notes.txt", join(cwd, "alias.txt"));
+  const request = await pathRequest(cwd, "read", "alias.txt");
+  assert.equal(request.targets[0]?.canonicalPath, checked);
+
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), denyPaths: [{ pattern: checked, actions: ["read"] }] });
+  const decision = evaluatePolicyRequest({ policy, request });
+  assert.deepEqual([decision.outcome, decision.matchedRules[0]?.category], ["deny", "denyPaths"]);
+});
+
 test("denyPaths beat allowPaths", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "guardme-eval-deny-allow-"));
   await writeFile(join(cwd, "blocked.txt"), "blocked", "utf8");

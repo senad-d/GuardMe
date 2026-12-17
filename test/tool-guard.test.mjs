@@ -1255,6 +1255,23 @@ test("path resolution errors fail closed with an actionable block", async () => 
   stopGuardMeSession(ctx);
 });
 
+test("path identity: normalization uncertainty reaches the guard before a path grant", async (t) => {
+  const { ctx, cwd, home } = await createGuardContext({
+    localPolicy: 'version: 1\nallowPaths:\n  - pattern: "**"\n    actions: [read]\n',
+  });
+  t.after(() => stopGuardMeSession(ctx));
+  await writeFile(join(cwd, "notes.txt"), "sample\n");
+  const read = (path) => ({ toolName: "read", input: { path } });
+  assert.equal(await evaluateGuardedToolCall(read("notes.txt"), ctx), undefined);
+
+  const ambiguous = read("missing/../notes.txt");
+  const mapped = await mapToolCallToPolicyRequest(ambiguous, cwd, home);
+  const blocked = await evaluateGuardedToolCall(ambiguous, ctx);
+  assert.deepEqual({ mapperError: "error" in mapped, guardBlocked: blocked?.block }, { mapperError: true, guardBlocked: true });
+  assert.match(mapped.error, /could not safely resolve/i);
+  assert.match(blocked?.reason ?? "", /could not safely resolve/i);
+});
+
 test("mapper resolves home-relative paths with the session home override", async () => {
   const root = await mkdtemp(join(tmpdir(), "guardme-tool-home-map-"));
   const home = join(root, "home");
