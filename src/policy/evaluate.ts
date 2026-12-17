@@ -293,9 +293,9 @@ function evaluateCommandSegment(
   failureIndex: number,
 ): CommandSegmentEvaluation {
   const exactAllow = firstMatchingExactSegmentCommandRule(policy.allowCommands, segment);
-  const { lookupWildcardCandidate } = segment;
+  const { wildcardOnlyCandidate } = segment;
   const wildcardOrExactAllow = firstMatchingCommandRuleForCandidates(policy.allowCommands, segment.allowCandidates)
-    ?? (lookupWildcardCandidate ? policy.allowCommands.find((rule) => hasCommandGlob(rule.pattern) && commandRuleMatchesCandidates(rule, [lookupWildcardCandidate])) : undefined);
+    ?? (wildcardOnlyCandidate ? policy.allowCommands.find((rule) => hasCommandGlob(rule.pattern) && commandRuleMatchesCandidates(rule, [wildcardOnlyCandidate])) : undefined);
   const trackedRemoval = trackedRemovalTarget(segment, request.trackedPaths);
   const runnerVariable = runnerVariableAssignment(segment);
   const builtinReason = builtinApprovalReason(trackedRemoval, runnerVariable) ?? rewrittenScriptReason(segment, command, request);
@@ -350,7 +350,9 @@ function isHarmlessReadOnlySegment(segment: ExecutableCommandSegment, command: C
   if (!accesses.every((access) => access.action === "read" || access.action === "list" || isNullOutputAccess(access) || isAllowedRootWrite(request, access.rawPath))) {
     return false;
   }
-  return isHarmlessShellSegment(segment, resolveAllowedPath, true);
+  // Only the redirect risk heuristic is superseded by checked output paths.
+  const checked = segment.redirectOnlyDanger ? { ...segment, dangerous: false, requiresUserDecision: false } : segment;
+  return isHarmlessShellSegment(checked, resolveAllowedPath, true);
 }
 
 function isAllowedRootWrite(request: PolicyRequest, rawPath: string): boolean {

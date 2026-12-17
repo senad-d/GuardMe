@@ -96,7 +96,8 @@ export interface ExecutableCommandSegment {
   readonly classification: CommandClassification;
   readonly matchCandidates: readonly string[];
   readonly allowCandidates: readonly string[];
-  readonly lookupWildcardCandidate?: string;
+  readonly wildcardOnlyCandidate?: string;
+  readonly redirectOnlyDanger?: true;
   readonly invocation: InvocationWords;
   readonly effectiveWords: readonly ShellWord[];
   readonly argv: readonly string[];
@@ -117,7 +118,7 @@ interface ShellSubcommand {
 }
 
 type ProgramWord = ShellWord & { readonly singleWord?: true };
-type ShellLexeme = ProgramWord & { readonly syntax?: true };
+type ShellLexeme = ProgramWord & { readonly syntax?: true; readonly arithmeticCarrier?: true };
 
 interface ShellTokenizerState {
   tokens: ShellLexeme[];
@@ -461,10 +462,11 @@ function analyzeInvocation(command: string, unit: ProjectedSegment, parsed: Pars
     : selectedSource;
   const wrapped = inspectExistingWrapper(unit, depth);
   const nested = inspectNestedProgram(unit, source, parsed.definitions.names, depth, onInspect);
-  const carrier = classifyInvocation(unit, source, wrapped?.classification);
+  const invocation = classifyInvocation(unit, source, wrapped?.classification);
+  const carrier = invocation.classification;
   const carrierKind = unit.piped && sourceKind === "top-level" ? "pipeline" : sourceKind;
   const inspected = "text" in source ? !source.shell || nested !== undefined : nested !== undefined;
-  const segments = unit.argv.length ? [executableSegmentFromClassification(carrier, unit, command, carrierKind, inspected)] : [];
+  const segments = unit.argv.length ? [executableSegmentFromClassification(invocation, unit, command, carrierKind, inspected)] : [];
   if (nested) segments.push(...nested.segments);
   if (wrapped) segments.push(...wrapped.segments);
   const result = nested ? aggregateClassifications(original, [carrier, withPriority(nested.classification)]) : carrier;
@@ -659,7 +661,7 @@ function trapCommandBody(tokens: readonly string[], definedFunctions: ReadonlySe
 }
 
 function executableSegmentFromClassification(
-  classified: SegmentClassification,
+  { classification: classified, redirectOnlyDanger }: InvocationClassification,
   unit: ProjectedSegment,
   command: string,
   sourceKind: CommandSegmentSourceKind,
@@ -670,14 +672,16 @@ function executableSegmentFromClassification(
   const commandName = classified.commandName && classified.commandName !== "redirection" ? classified.commandName : basename(argv[0] ?? "").toLowerCase();
   const allowCandidates = segmentGrantCandidates(command, unit);
   const matchCandidates = uniqueStrings([originalText, ...allowCandidates, ...effectiveCandidates(unit)]);
+  const normalizedText = renderedInvocation(unit);
   return {
-    originalText, normalizedText: renderedInvocation(unit), commandName, sourceKind,
+    originalText, normalizedText, commandName, sourceKind,
     action: classified.primaryAction, actions: classified.actions, risk: classified.risk,
     matchedPatterns: classified.matchedPatterns, targetPaths: classified.targetPaths,
     hardDenied: classified.hardDenied, dangerous: classified.dangerous, requiresUserDecision: classified.requiresUserDecision,
     reason: classified.reason, credentialAccess: classified.credentialAccess,
     classification: classificationWithoutPriority, matchCandidates, allowCandidates,
-    lookupWildcardCandidate: lookupWildcardCandidate(command, unit),
+    wildcardOnlyCandidate: wildcardOnlyCandidate(command, unit, normalizedText),
+    ...(redirectOnlyDanger ? { redirectOnlyDanger } : {}),
     invocation, effectiveWords, argv, directExecutable, programSource, programInspected,
   };
 }
@@ -885,7 +889,7 @@ function consumeArithmeticCommand(command: string, state: ShellTokenizerState, c
   if (previous?.value === "for") state.tokens.pop();
   const start = previous?.value === "for" ? previous.start : state.index;
   const end = parsed.endIndex + 2;
-  state.tokens.push({ value: ":", role: "word", start, end: state.index, dynamic: false });
+  state.tokens.push({ value: ":", role: "word", start, end: state.index, dynamic: false, arithmeticCarrier: true });
   state.tokens.push({ value: command.slice(state.index, end), role: "word", start: state.index, end, dynamic: true });
   state.index = end;
   return true;
@@ -1034,7 +1038,12 @@ function codePointEscapeValue(
   }
 }
 
-function classifyInvocation(unit: ProjectedSegment, source: SelectedInspection, wrapped: CommandClassification | undefined): SegmentClassification {
+interface InvocationClassification {
+  readonly classification: SegmentClassification;
+  readonly redirectOnlyDanger?: true;
+}
+
+function classifyInvocation(unit: ProjectedSegment, source: SelectedInspection, wrapped: CommandClassification | undefined): InvocationClassification {
   const rawCommand = unit.originalText;
   const [executable, ...args] = unit.argv;
   const context = createSegmentClassificationContext(rawCommand, executable, args, source);
@@ -1043,9 +1052,15 @@ function classifyInvocation(unit: ProjectedSegment, source: SelectedInspection, 
     : noExecutableClassification(rawCommand);
   const redirects = redirectClassification(unit, hasExecutableSegmentContext(context));
   const classified = redirects ? aggregateClassifications(rawCommand, [withPriority(carrier), withPriority(redirects)]) : carrier;
-  if (source.kind === "error") return withPriority({ ...classified, ...inspectionError(rawCommand, "source", source.reason), actions: classified.actions, pathAccesses: classified.pathAccesses, targetPaths: classified.targetPaths });
-  if (source.kind !== "review" || classified.hardDenied) return withPriority(classified);
-  return withPriority({ ...classified, review: { mode: "once", reason: source.reason } });
+  if (source.kind === "error") {
+    return { classification: withPriority({ ...classified, ...inspectionError(rawCommand, "source", source.reason), actions: classified.actions, pathAccesses: classified.pathAccesses, targetPaths: classified.targetPaths }) };
+  }
+  const review = source.kind === "review" && !classified.hardDenied ? { mode: "once" as const, reason: source.reason } : undefined;
+  const redirectOnlyDanger = redirects?.dangerous && !classified.hardDenied && !carrier.dangerous && !carrier.requiresUserDecision;
+  return {
+    classification: withPriority(review ? { ...classified, review } : classified),
+    ...(redirectOnlyDanger ? { redirectOnlyDanger: true } : {}),
+  };
 }
 
 function classifyInvocationCarrier(context: ExecutableSegmentClassificationContext, wrapped: CommandClassification | undefined, splitEnvironment: boolean): CommandClassification {
@@ -1657,8 +1672,11 @@ function segmentGrantCandidates(command: string, unit: ProjectedSegment): readon
   return uniqueStrings(candidates);
 }
 
-function lookupWildcardCandidate(command: string, unit: ProjectedSegment): string | undefined {
-  if (unit.expandedFunction || unit.hasDocument || unit.invocation.redirects.length) return undefined;
+function wildcardOnlyCandidate(command: string, unit: ProjectedSegment, normalizedText: string): string | undefined {
+  if (unit.hasDocument) return undefined;
+  // Existing rules can match these derived statements, but not as submitted exact commands.
+  if (unit.expandedFunction || unit.tokens.some((token) => token.arithmeticCarrier)) return normalizedText;
+  if (unit.invocation.redirects.length) return undefined;
   const [effective] = unit.effectiveWords;
   if (!effective?.dynamic) return undefined;
   const { words } = unit.invocation;

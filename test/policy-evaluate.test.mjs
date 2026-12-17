@@ -1729,6 +1729,21 @@ test(boundaryDecisionName("R14.merge", "combined output remains harmless only af
   assert.deepEqual([blocked.outcome, blocked.reason], ["deny", "Synthetic output restriction"]);
 });
 
+test(boundaryDecisionName("R14.merge-scratch", "a checked absolute scratch output does not disqualify an otherwise harmless invocation"), () => {
+  const scratch = "/mock-scratch";
+  const output = `${scratch}/report.txt`;
+  const command = `bash ${scratch}/demo.sh > ${output} 2>&1`;
+  const allowPaths = [{ pattern: `${scratch}/**`, actions: ["write"] }];
+  const request = { scratchRoots: [scratch] };
+  assert.equal(boundaryDecision(command, { allowPaths }, request).outcome, "allow");
+  assert.notEqual(boundaryDecision(command, { allowPaths }).outcome, "allow", "a path grant alone is not a harmless command grant");
+  const denied = boundaryDecision(command, {
+    allowPaths,
+    denyPaths: [{ pattern: output, actions: ["write"], reason: "Synthetic scratch output restriction" }],
+  }, request);
+  assert.deepEqual([denied.outcome, denied.reason], ["deny", "Synthetic scratch output restriction"]);
+});
+
 test(boundaryDecisionName("R23.merge", "recognized quoted command lookup retains ordinary wildcard eligibility without new exact grants"), () => {
   const command = 'LABEL=sample "$(command -v label-tool)" "two  words"';
   const lookup = exactCommand("command -v *");
@@ -1739,6 +1754,31 @@ test(boundaryDecisionName("R23.merge", "recognized quoted command lookup retains
   assert.notEqual(boundaryDecision(command, { allowCommands }, { requiresExactCommandAllow: true }).outcome, "allow");
   const blocked = boundaryDecision(command, { allowCommands, denyCommands: [{ pattern: effective, reason: "Synthetic lookup restriction" }] });
   assert.deepEqual([blocked.outcome, blocked.reason], ["deny", "Synthetic lookup restriction"]);
+});
+
+test(boundaryDecisionName("R23.merge-arithmetic", "the arithmetic carrier honors ordinary wildcard rules without an exact grant"), () => {
+  const command = "for ((i=0; i<2; i++)); do echo sample; done";
+  const allowCommands = [exactCommand(": *")];
+  assert.equal(boundaryDecision(command, { allowCommands }).outcome, "allow");
+  assert.notEqual(boundaryDecision(command, { allowCommands }, { requiresExactCommandAllow: true }).outcome, "allow");
+  assert.notEqual(boundaryDecision(command, { allowCommands: [exactCommand(': "((i=0; i<2; i++))"')] }).outcome, "allow");
+});
+
+test(boundaryDecisionName("R23.merge-function", "expanded function statements honor ordinary wildcard rules without changing exact or path policy"), () => {
+  const command = 'label_call() { label-tool "$@"; }; label_call "two  words" end > report.txt';
+  const effective = 'label-tool "two  words" end';
+  const allowCommands = [exactCommand('label-tool "two  words" *')];
+  assert.equal(boundaryDecision(command, { allowCommands }).outcome, "allow");
+  assert.notEqual(boundaryDecision(command, { allowCommands }, { requiresExactCommandAllow: true }).outcome, "allow");
+  assert.notEqual(boundaryDecision(command, { allowCommands: [exactCommand(effective)] }).outcome, "allow");
+  const commandDenied = boundaryDecision(command, {
+    allowCommands, denyCommands: [{ pattern: effective, reason: "Synthetic function restriction" }],
+  });
+  assert.deepEqual([commandDenied.outcome, commandDenied.reason], ["deny", "Synthetic function restriction"]);
+  const pathDenied = boundaryDecision(command, {
+    allowCommands, denyPaths: [{ pattern: "report.txt", actions: ["write"], reason: "Synthetic redirect restriction" }],
+  });
+  assert.deepEqual([pathDenied.outcome, pathDenied.reason], ["deny", "Synthetic redirect restriction"]);
 });
 
 test(boundaryDecisionName("R25.merge", "an unknown executable keeps the hard-deny diagnostic"), () => {
