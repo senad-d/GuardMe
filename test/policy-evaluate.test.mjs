@@ -608,6 +608,15 @@ test("path identity: an unmodeled cut input is refused before command grants", a
   }
 });
 
+test("path identity: an exactly allowed cut version query follows ordinary policy", () => {
+  const command = "cut --version";
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [{ pattern: command }] });
+  const request = { toolName: "bash", cwd: identityCwd, action: "shell", command, targets: [] };
+  const protectedRead = { ...request, targets: [{ kind: "path", raw: "notes.txt", canonicalPath: processIdentity, action: "read" }] };
+  assert.deepEqual(decisionFlags(evaluatePolicyRequest({ policy, request: protectedRead })), hardBlock);
+  assert.equal(evaluatePolicyRequest({ policy, request }).outcome, "allow");
+});
+
 test("path identity: unresolved shell read patterns are terminal even on an allowed retry", () => {
   const command = "cat notes-*.txt";
   const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [{ pattern: command }, { pattern: "cat *" }, { pattern: "ls *" }] });
@@ -618,6 +627,15 @@ test("path identity: unresolved shell read patterns are terminal even on an allo
   assert.deepEqual(decisionFlags(evaluatePolicyRequest({ policy, request: pattern, warnedFingerprints })), hardBlock);
   assert.equal(evaluatePolicyRequest({ policy, request: concrete }).outcome, "allow");
   assert.equal(evaluatePolicyRequest({ policy, request: metadata }).outcome, "allow");
+});
+
+test("path identity: a literal closing bracket in a checked read name follows ordinary policy", () => {
+  const raw = "report].txt";
+  const path = `${identityCwd}/${raw}`;
+  const command = `cat ${raw}`;
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [{ pattern: "cat *" }] });
+  const request = identityRequest({ raw, absolutePath: path, canonicalPath: path }, { toolName: "bash", command });
+  assert.equal(evaluatePolicyRequest({ policy, request }).outcome, "allow");
 });
 
 test("path identity: recursive content roots that can include protected process files are terminal", () => {

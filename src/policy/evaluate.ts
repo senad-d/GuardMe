@@ -1009,6 +1009,9 @@ function isUnprovenDirectoryChange(path: NormalizedPolicyPath): boolean {
     (!path.exists || resolve(path.absolutePath) !== path.canonicalPath);
 }
 
+// A closing bracket or brace alone cannot start a pathname expansion.
+const SHELL_READ_PATTERN_START = /[*?[{]/u;
+
 function processEnvironmentReadDenial(
   request: PolicyRequest,
   paths: readonly NormalizedPolicyPath[],
@@ -1019,15 +1022,20 @@ function processEnvironmentReadDenial(
   if (paths.some((path) => canReadProcessEnvironment(path) && readsContent(path))) {
     return hardPathIdentityDenial(request, "process environment path", "Reading Linux process or thread environment files is not permitted.");
   }
-  if (command && paths.some((path) => COMMAND_GLOB_CHARACTERS.test(path.rawPath) && readsContent(path))) {
+  if (command && paths.some((path) => SHELL_READ_PATTERN_START.test(path.rawPath) && readsContent(path))) {
     return hardPathIdentityDenial(request, "unresolved read pattern", "A shell read pattern has unverified file targets. Use concrete paths instead.");
   }
-  // The current classifier does not inventory cut file operands. A redirect
-  // or another segment with known inputs cannot prove that cut has none.
-  if (commandCandidates.some((candidate) => basename(tokenizeShellCommand(candidate)[0] ?? "") === "cut")) {
+  if (commandCandidates.some(hasUnverifiedCutInput)) {
     return hardPathIdentityDenial(request, "unverified reader", "GuardMe cannot verify the file inputs of cut. Use a guarded file reader instead.");
   }
   return undefined;
+}
+
+function hasUnverifiedCutInput(candidate: string): boolean {
+  const words = tokenizeShellCommand(candidate);
+  // The classifier does not inventory cut operands. Only the standalone
+  // version query proves this candidate has no file input.
+  return basename(words[0] ?? "") === "cut" && !(words.length === 2 && words[1] === "--version");
 }
 
 function canReadProcessEnvironment(path: NormalizedPolicyPath): boolean {
