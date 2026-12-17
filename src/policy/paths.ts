@@ -1,6 +1,6 @@
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { realpath } from "node:fs";
-import { lstat, stat } from "node:fs/promises";
+import { access, lstat, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
 
@@ -74,7 +74,7 @@ export async function normalizePolicyPath(
   const projectRoot = await canonicalizeProjectRoot(requestedRoot);
   const requestedBase = options.baseDirectory === undefined ? requestedRoot : absolutePolicyPath(options.baseDirectory);
   const baseDirectory = requestedBase === requestedRoot ? projectRoot : await canonicalizeProjectRoot(requestedBase);
-  const inputPath = stripPiPathPrefix(rawPath);
+  const inputPath = options.shellExpansion === true ? rawPath : stripPiPathPrefix(rawPath);
   const expandedPath = expandHome(inputPath, options.homeDir);
   const hadTraversal = hasTraversalSegment(expandedPath);
   const unresolvedShellReference = options.shellExpansion === true && containsUnresolvedShellReference(expandedPath);
@@ -95,6 +95,35 @@ export async function normalizePolicyPath(
     hadTraversal,
     ...(canonical.nearestExistingParent ? { nearestExistingParent: canonical.nearestExistingParent } : {}),
   };
+}
+
+// Pi resolves built-in file operands lexically before passing them to the OS.
+// Refuse spellings Pi rewrites rather than treating an unchecked rewrite as a grant.
+const PI_UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/u;
+const PI_WINDOWS_SHELL_PATH = /^\/(?:mnt\/|cygdrive\/)?[a-z](?:\/|$)/iu;
+
+export async function agreesWithPiPath(path: NormalizedPolicyPath, readFallback: boolean): Promise<boolean> {
+  if (PI_UNICODE_SPACES.test(path.inputPath) || path.inputPath.startsWith("file://") ||
+    (process.platform === "win32" && PI_WINDOWS_SHELL_PATH.test(path.inputPath))) {
+    return false;
+  }
+  const lexical = resolve(path.absolutePath);
+  if (lexical !== path.absolutePath) {
+    const checked = await canonicalizePath(lexical);
+    if (checked.canonicalPath !== path.canonicalPath || checked.exists !== path.exists) {
+      return false;
+    }
+  }
+  // Pi read may try alternate screenshot spellings if its first candidate is
+  // inaccessible. Do not authorize those unverified alternatives.
+  if (readFallback && (lexical.normalize("NFD") !== lexical || lexical.includes("'") || / (?:AM|PM)\./iu.test(lexical))) {
+    try {
+      await access(lexical);
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function pathTargetFromNormalizedPath(normalizedPath: NormalizedPolicyPath): PathTarget {
@@ -122,20 +151,47 @@ export function expandHome(pathValue: string, homeDir = homedir()): string {
   return pathValue;
 }
 
+const PROC_PROCESS = /^(?:\d+|self|thread-self)$/u;
+const PROC_THREAD = /^\d+$/u;
+
+function procPathComponents(absolute: string): readonly string[] {
+  return absolute.split("/").filter((part) => part !== "" && part !== ".");
+}
+
 /** Recognize procfs environment identities without consulting the filesystem. */
 export function isProcessEnvironmentPath(pathValue: string): boolean {
   const input = stripPiPathPrefix(pathValue);
   if (!input.startsWith("/")) {
     return false;
   }
-  const parts = input.split("/").filter((part) => part !== "" && part !== ".");
-  if (parts[0] !== "proc" || !/^(?:\d+|self|thread-self)$/u.test(parts[1] ?? "")) {
+  const parts = procPathComponents(input);
+  if (parts[0] !== "proc" || !PROC_PROCESS.test(parts[1] ?? "")) {
     return false;
   }
   if (parts.length === 3) {
     return parts[2] === "environ";
   }
-  return parts.length === 5 && parts[2] === "task" && /^\d+$/u.test(parts[3] ?? "") && parts[4] === "environ";
+  return parts.length === 5 && parts[2] === "task" && PROC_THREAD.test(parts[3] ?? "") && parts[4] === "environ";
+}
+
+/** Match roots known to encompass procfs environments. No descendant lookup. */
+export function isProcessEnvironmentSearchRoot(pathValue: string): boolean {
+  const input = stripPiPathPrefix(pathValue);
+  if (!input.startsWith("/")) {
+    return false;
+  }
+  const parts = procPathComponents(posix.normalize(input));
+  if (parts.length === 0) {
+    return true;
+  }
+  if (parts[0] !== "proc") {
+    return false;
+  }
+  if (parts.length === 1) {
+    return true;
+  }
+  return PROC_PROCESS.test(parts[1] ?? "") && (parts.length === 2 ||
+    (parts[2] === "task" && (parts.length === 3 || (parts.length === 4 && PROC_THREAD.test(parts[3] ?? "")))));
 }
 
 /**

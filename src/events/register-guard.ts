@@ -25,7 +25,7 @@ import {
   type InterpreterScriptAnalysis,
   type InterpreterScriptExecution,
 } from "../policy/interpreter-scripts.ts";
-import { expandStableShellVariables, isPathInside, normalizePolicyPath, pathTargetFromNormalizedPath, resolveScriptDirnameZero } from "../policy/paths.ts";
+import { agreesWithPiPath, expandStableShellVariables, isPathInside, isProcessEnvironmentSearchRoot, normalizePolicyPath, pathTargetFromNormalizedPath, resolveScriptDirnameZero } from "../policy/paths.ts";
 import { nativeExecutableTokens, sessionScratchRoots, trackedRemovalTargets } from "../policy/shell-target-facts.ts";
 import { analyzeScriptShellFacts, substituteResolvedVariables, type ScriptShellFacts } from "../policy/script-variables.ts";
 import { expandAssignedPathVariables } from "../policy/temp-variables.ts";
@@ -231,12 +231,13 @@ export async function mapToolCallToPolicyRequest(
   }
 
   const action = toolContractToAction(contract);
-  const pathValues = extractToolPathValues(contract, event.input, !Object.hasOwn(BUILT_IN_GUARDED_TOOLS, event.toolName));
+  const isBuiltin = Object.hasOwn(BUILT_IN_GUARDED_TOOLS, event.toolName);
+  const pathValues = extractToolPathValues(contract, event.input, !isBuiltin);
   if (pathValues.length === 0) {
     return { error: `GuardMe could not evaluate ${event.toolName} because no path input was found.` };
   }
 
-  const normalized = await normalizeTargets(pathValues, cwd, homeDir);
+  const normalized = await normalizeTargets(pathValues, cwd, homeDir, false, undefined, isBuiltin ? event.toolName : undefined);
   if ("error" in normalized) {
     return { error: normalized.error };
   }
@@ -1787,9 +1788,8 @@ async function shellCommandTargets(
 }
 
 /**
- * Marks recursive search roots outside the project and adds the protected
- * files a bounded scan finds beneath them as discovery targets, so the search
- * is approval-gated instead of silently reading them.
+ * Marks recursive content roots. For ordinary outside-project roots, keep
+ * the existing bounded discovery scan and its separate approval gate.
  */
 async function outsideSearchTargets(
   targets: readonly PathTarget[],
@@ -1807,13 +1807,14 @@ async function outsideSearchTarget(
   roots: readonly RecursiveSearchRoot[],
 ): Promise<{ readonly target: PathTarget; readonly descendants: readonly PathTarget[] }> {
   const root = roots.find((entry) => entry.raw === target.raw);
-  if (!root || target.isInsideProject || (target.action !== undefined && target.action !== "read")) {
+  if (!root || (target.action !== undefined && target.action !== "read")) {
     return { target, descendants: [] };
   }
-  return {
-    target: { ...target, recursiveSearch: true, searchIncludesHidden: root.includesHidden },
-    descendants: await protectedSearchDescendantTargets(target, root.includesHidden),
-  };
+  const marked = { ...target, recursiveSearch: true, searchIncludesHidden: root.includesHidden };
+  const protectedRoot = [target.raw, target.absolutePath, target.canonicalPath].some((path) => path !== undefined && isProcessEnvironmentSearchRoot(path));
+  // The evaluator denies protected roots outright. Do not start discovery there.
+  const descendants = target.isInsideProject || protectedRoot ? [] : await protectedSearchDescendantTargets(target, root.includesHidden);
+  return { target: marked, descendants };
 }
 
 async function protectedSearchDescendantTargets(target: PathTarget, includesHidden: boolean): Promise<readonly PathTarget[]> {
@@ -2043,11 +2044,15 @@ async function normalizeTargets(
   homeDir?: string,
   shellExpansion = false,
   baseDirectory?: string,
+  piTool?: string,
 ): Promise<{ readonly targets: readonly PathTarget[] } | { readonly error: string }> {
   const targets: PolicyTarget[] = [];
   for (const pathValue of pathValues) {
     try {
       const normalized = await normalizePolicyPath(pathValue, { cwd, shellExpansion, ...(homeDir ? { homeDir } : {}), ...(baseDirectory ? { baseDirectory } : {}) });
+      if (piTool && !(await agreesWithPiPath(normalized, piTool === "read"))) {
+        return { error: "GuardMe could not verify the Pi tool destination agrees with the checked path. Blocking by default." };
+      }
       targets.push(pathTargetFromNormalizedPath(normalized));
     } catch (error) {
       return { error: `GuardMe could not safely resolve one or more tool paths (${formatPathResolutionError(error)}). Blocking by default.` };

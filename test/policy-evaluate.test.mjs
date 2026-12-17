@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { outsideRoot } from "./support/outside-root.mjs";
 
@@ -522,6 +522,126 @@ test("path identity: shell path uncertainty is a hard denial even with grants", 
   const decision = evaluatePolicyRequest({ policy, ...mapped });
   assert.deepEqual([decision.outcome, decision.hard, decision.block], ["deny", true, true]);
   assert.match(decision.reason, /could not safely resolve/);
+});
+
+test("path identity: Pi writes refuse a different lexical destination but allow a matching new file", async () => {
+  const root = outsideRoot("guardme-identity-pi-");
+  const cwd = join(root, "project");
+  const child = join(cwd, "child");
+  await mkdir(child, { recursive: true });
+  await symlink(child, join(root, "linked"));
+  const policy = policyFrom(createEmptyPolicyConfig());
+  const mapWrite = (path) => mapToolCallToPolicyRequest({ toolName: "write", input: { path, content: "note" } }, cwd);
+
+  const raw = "@../linked/../notes.txt";
+  const physical = await normalizePolicyPath(raw, { cwd });
+  assert.equal(physical.canonicalPath, join(cwd, "notes.txt"));
+  assert.equal(physical.isInsideProject, true);
+  assert.equal(resolve(cwd, raw.slice(1)), join(root, "notes.txt"));
+  const different = await mapWrite(raw);
+  assert.match(different.error ?? "", /Pi.*destination/);
+
+  const matching = await mapWrite("@child/../notes.txt");
+  assert.ok("request" in matching);
+  assert.equal(matching.request.targets[0]?.raw, "@child/../notes.txt");
+  assert.equal(matching.request.targets[0]?.exists, false);
+  assert.equal(evaluatePolicyRequest({ policy, ...matching }).outcome, "allow");
+});
+
+test("path identity: directory changes require the checked and logical destinations to agree", () => {
+  const raw = "../linked/../child";
+  const plain = "sub/../child";
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [{ pattern: "cd *" }] });
+  const decide = (operand) => {
+    const request = identityRequest({
+      raw: operand, absolutePath: `${identityCwd}/${operand}`, canonicalPath: `${identityCwd}/child`, exists: true, directoryChange: true,
+    }, { toolName: "bash", action: "list", command: `cd ${operand}` });
+    return evaluatePolicyRequest({ policy, request });
+  };
+  assert.deepEqual(decisionFlags(decide(raw)), hardBlock);
+  assert.equal(decide(plain).outcome, "allow");
+});
+
+test("path identity: scratch removal review cannot be waived by a different pattern identity", () => {
+  const scratch = "/mock-scratch";
+  const policy = policyFrom({
+    ...createEmptyPolicyConfig(),
+    allowPaths: [{ pattern: `${scratch}/**`, actions: ["delete"] }],
+    allowCommands: [{ pattern: "rm *" }],
+  });
+  const decide = (raw, canonicalPath) => {
+    const request = identityRequest({ raw, absolutePath: raw, canonicalPath, action: "delete" }, {
+      toolName: "bash", command: `rm -f ${raw}`, action: "delete", scratchRoots: [scratch],
+    });
+    return evaluatePolicyRequest({ policy, request }).outcome;
+  };
+  const scratchPattern = `${scratch}/notes-*.txt`;
+  const scratchFile = `${scratch}/notes.txt`;
+  assert.equal(decide("/mock-peer/notes-*.txt", scratchPattern), "coach");
+  assert.equal(decide(scratchPattern, scratchPattern), "allow");
+  assert.equal(decide(scratchFile, scratchFile), "allow");
+});
+
+test("path identity: an unmodeled cut input is refused before command grants", async () => {
+  const cwd = outsideRoot("guardme-identity-reader-");
+  await writeFile(join(cwd, "notes.txt"), "note");
+  const command = "cut -c 1 notes.txt";
+  const compound = "printf note | command cut -c 1 notes.txt > generated.txt";
+  const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy()),
+    sourcePolicyConfig("local", { ...createEmptyPolicyConfig(), allowCommands: [{ pattern: command }, { pattern: compound }] })]).config;
+  for (const text of [command, compound, "cat notes.txt"]) {
+    const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command: text } }, cwd);
+    assert.ok("request" in mapped);
+    const decision = evaluatePolicyRequest({ policy, ...mapped });
+    if (text.startsWith("cat")) {
+      assert.equal(decision.outcome, "allow");
+    } else {
+      assert.deepEqual(decisionFlags(decision), hardBlock);
+      assert.match(decision.reason, /file inputs/);
+      const mockRead = { ...mapped.request, targets: [{ kind: "path", raw: "notes.txt", canonicalPath: processIdentity, action: "read" }] };
+      const retry = evaluatePolicyRequest({
+        policy, request: mockRead, commandClassification: mapped.commandClassification,
+        warnedFingerprints: new Set([createPolicyFingerprint(mockRead)]),
+      });
+      assert.deepEqual(decisionFlags(retry), hardBlock);
+    }
+  }
+});
+
+test("path identity: unresolved shell read patterns are terminal even on an allowed retry", () => {
+  const command = "cat notes-*.txt";
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [{ pattern: command }, { pattern: "cat *" }, { pattern: "ls *" }] });
+  const pattern = identityRequest({ raw: "notes-*.txt" }, { toolName: "bash", command });
+  const warnedFingerprints = new Set([createPolicyFingerprint(pattern)]);
+  const concrete = identityRequest({}, { toolName: "bash", command: "cat notes.txt" });
+  const metadata = identityRequest({ raw: "notes-*.txt", action: "list" }, { toolName: "bash", command: "ls notes-*.txt", action: "list" });
+  assert.deepEqual(decisionFlags(evaluatePolicyRequest({ policy, request: pattern, warnedFingerprints })), hardBlock);
+  assert.equal(evaluatePolicyRequest({ policy, request: concrete }).outcome, "allow");
+  assert.equal(evaluatePolicyRequest({ policy, request: metadata }).outcome, "allow");
+});
+
+test("path identity: recursive content roots that can include protected process files are terminal", () => {
+  const command = "grep -r note scope";
+  const defaults = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
+  const explicit = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [{ pattern: command }] });
+  const processRoot = processIdentity.slice(0, processIdentity.lastIndexOf("/"));
+  const fsRoot = "/";
+  const search = (path) => identityRequest({ raw: "scope", recursiveSearch: true, ...path }, { toolName: "bash", command });
+  const ordinary = search({ canonicalPath: `${identityCwd}/scope` });
+  const status = search({ canonicalPath: `${processRoot}/status` });
+  const metadata = identityRequest({ canonicalPath: processRoot, action: "list" }, { toolName: "ls", action: "list" });
+  const scopes = [
+    { raw: processRoot }, { absolutePath: fsRoot }, { canonicalPath: processRoot },
+    { canonicalPath: "/proc/314159/task" }, { canonicalPath: "/proc/314159/task/271828" },
+  ];
+  for (const policy of [defaults, explicit]) {
+    for (const path of scopes) {
+      assert.deepEqual(decisionFlags(evaluatePolicyRequest({ policy, request: search(path) })), hardBlock);
+    }
+    for (const request of [ordinary, status, metadata]) {
+      assert.equal(evaluatePolicyRequest({ policy, request }).outcome, "allow");
+    }
+  }
 });
 
 test("denyPaths beat allowPaths", async () => {
