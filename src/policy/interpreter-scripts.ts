@@ -5,7 +5,7 @@ import {
   containsProtectedEnvReference,
   extractExecutableCommandSegments,
   quoteCommandToken,
-  tokenizeShellCommand,
+  type ProgramSource,
 } from "./commands.ts";
 import type { ExtractedScriptCommand } from "./script-content.ts";
 import { collapseByCharacter } from "./text-utils.ts";
@@ -85,9 +85,6 @@ const VALUE_OPTIONS = new Set([
 const INLINE_OPTIONS = new Set(["-e", "-E", "-p", "--eval", "--print", "-m", "-r", "-c"]);
 const RUN_SUBCOMMANDS = new Set(["run", "exec", "x"]);
 const MULTI_FILE_FLAGS = new Set(["--test"]);
-const SCRIPT_RUNNER_PREFIXES: readonly (readonly string[])[] = [["uv", "run"], ["poetry", "run"], ["pipenv", "run"], ["pnpm", "exec"], ["npx"], ["pdm", "run"], ["hatch", "run"]];
-
-const RUNNER_VALUE_OPTIONS = new Set(["--with", "--python", "--project", "--directory", "--package", "-p", "--env-file", "--group", "--extra"]);
 // For bun a bare word after `bun`/`bun run` is a package.json script name.
 const EXTENSION_REQUIRED_INTERPRETERS = new Set(["bun"]);
 const MAX_CALL_ARGUMENT_CHARS = 4000;
@@ -97,7 +94,9 @@ export function detectInterpreterScriptExecutions(command: string): readonly Int
   const executions: InterpreterScriptExecution[] = [];
   const seen = new Set<string>();
   for (const segment of extractExecutableCommandSegments(command)) {
-    for (const execution of interpreterExecutionsFromTokens(stripRunnerPrefix(tokenizeShellCommand(segment.originalText)))) {
+    const argv = segment.runnerInterpreter?.words.map(({ value }) => value) ?? segment.argv;
+    const source = segment.runnerInterpreter?.source ?? segment.programSource;
+    for (const execution of interpreterExecutionsFromTokens(argv, source)) {
       const key = `${execution.rawPath}\u0000${execution.language}`;
       if (!seen.has(key)) {
         seen.add(key);
@@ -108,37 +107,25 @@ export function detectInterpreterScriptExecutions(command: string): readonly Int
   return executions;
 }
 
-function stripRunnerPrefix(tokens: readonly string[]): readonly string[] {
-  const prefix = SCRIPT_RUNNER_PREFIXES.find((candidate) => candidate.every((word, index) => tokens[index] === word));
-  if (!prefix) {
-    return tokens;
-  }
-  const rest = tokens.slice(prefix.length);
-  let index = 0;
-  while (index < rest.length && (rest[index] ?? "").startsWith("-")) {
-    index += RUNNER_VALUE_OPTIONS.has(rest[index] ?? "") ? 2 : 1;
-  }
-  return rest.slice(index);
-}
-
-function interpreterExecutionsFromTokens(tokens: readonly string[]): readonly InterpreterScriptExecution[] {
+function interpreterExecutionsFromTokens(tokens: readonly string[], source: ProgramSource): readonly InterpreterScriptExecution[] {
   const interpreter = basename(tokens[0] ?? "").toLowerCase();
   const language = INTERPRETER_LANGUAGES[interpreter] ?? INTERPRETER_LANGUAGES[interpreter.replace(/(?<=[a-z])[\d.]+$/u, "")];
   if (!language) {
     return [];
   }
   const args = tokens.slice(1);
-  if (args.some((arg) => INLINE_OPTIONS.has(arg) && isInlineOption(arg, language))) {
-    return [];
-  }
-  const positionals = scriptPositionals(args, interpreter);
-  const multiFile = args.some((arg) => MULTI_FILE_FLAGS.has(arg));
+  const multiFile = source.kind === "other" && MULTI_FILE_FLAGS.has(source.option);
+  if (source.kind === "inline" || source.kind === "stdin" || source.kind === "shell" || source.kind === "error" || source.kind === "review") return [];
+  if (source.kind === "none" || source.kind === "package-script") return [];
+  if (source.kind === "other" && !multiFile) return [];
+  if (source.kind === "unrecognized" && args.some((arg) => INLINE_OPTIONS.has(arg) && isInlineOption(arg, language))) return [];
+  const positionals = source.kind === "file" ? [source.word.value] : scriptPositionals(args, interpreter);
   const requireExtension = multiFile || EXTENSION_REQUIRED_INTERPRETERS.has(interpreter);
   const eligible = requireExtension ? positionals.filter(hasScriptExtension) : positionals;
   const files = multiFile ? eligible : eligible.slice(0, 1);
   const invocation = tokens.map(quoteCommandToken).join(" ");
   return files
-    .filter((file) => file !== "-" && !file.startsWith("<"))
+    .filter((file) => source.kind === "file" || file !== "-")
     .map((rawPath) => ({ rawPath, invocation, language: EXTENSION_LANGUAGES[extname(rawPath).toLowerCase()] ?? language }));
 }
 

@@ -1,5 +1,7 @@
 import { basename } from "node:path";
 
+import { readRedirectOperator } from "./shell-words.ts";
+
 export interface PreparedHeredocs {
   readonly command: string;
   readonly error?: string;
@@ -8,11 +10,16 @@ export interface PreparedHeredocs {
   readonly bodies?: readonly { readonly start: number; readonly end: number }[];
 }
 
-interface Heredoc {
-  readonly marker: string;
-  readonly stripTabs: boolean;
+export interface HeredocInput {
   readonly start: number;
+  readonly markerStart: number;
   readonly end: number;
+  readonly marker: string;
+  readonly text: string;
+}
+
+interface Heredoc extends Omit<HeredocInput, "text"> {
+  readonly stripTabs: boolean;
   readonly consumer: string;
 }
 
@@ -39,6 +46,7 @@ interface HeredocScan {
   unsafeRouting: boolean;
   pending: Heredoc[];
   replacements: Replacement[];
+  documents: HeredocInput[];
   error?: string;
 }
 
@@ -63,11 +71,11 @@ const DATA_CONSUMERS = new Set(["cat", "wc"]);
  * shell/interpreter bodies keep their existing command/content checks.
  * Unsupported routing fails closed rather than silently discarding a body.
  */
-export function prepareShellHeredocs(command: string): PreparedHeredocs {
+export function prepareShellHeredocs(command: string, onDocument?: (doc: HeredocInput) => void): PreparedHeredocs {
   if (!command.includes("<<")) {
     return { command };
   }
-  const state: HeredocScan = { index: 0, commandStart: 0, lineStart: 0, ranges: [], bodies: [], escaped: false, complexLine: false, unsafeRouting: false, pending: [], replacements: [] };
+  const state: HeredocScan = { index: 0, commandStart: 0, lineStart: 0, ranges: [], bodies: [], escaped: false, complexLine: false, unsafeRouting: false, pending: [], replacements: [], documents: [] };
   while (state.index < command.length && !state.error) {
     advanceHeredocScan(command, state);
   }
@@ -81,6 +89,7 @@ export function prepareShellHeredocs(command: string): PreparedHeredocs {
   for (const replacement of [...state.replacements].sort((a, b) => b.start - a.start)) {
     prepared = prepared.slice(0, replacement.start) + replacement.text + prepared.slice(replacement.end);
   }
+  for (const document of state.documents) onDocument?.(document);
   return { command: prepared, ranges: state.ranges, bodies: state.bodies };
 }
 
@@ -154,18 +163,16 @@ function consumeHeredocHeader(command: string, state: HeredocScan): void {
   // `python3 - <<'PY' | tee log`: the body is inspected as inline code and
   // what follows the header is ordinary shell, classified like any other.
   state.unsafeRouting ||= state.complexLine;
-  const stripTabs = command[operator + 2] === "-";
-  let start = operator;
-  while (start > state.commandStart && /\d/u.test(command[start - 1] ?? "")) {
-    start -= 1;
-  }
-  if (start > state.commandStart && !/\s/u.test(command[start - 1] ?? "")) start = operator;
-  const descriptor = command.slice(start, operator);
-  if (descriptor && descriptor !== "0") {
-    state.error = "Only stdin (fd 0) heredocs can be inspected safely.";
+  const before = command.slice(state.commandStart, operator);
+  const descriptor = /(?:^|\s)([0-9]+|\{[a-zA-Z_]\w*\})$/u.exec(before)?.[1];
+  const start = operator - (descriptor?.length ?? 0);
+  const parsedOperator = readRedirectOperator(command, start);
+  if (!parsedOperator || "error" in parsedOperator) {
+    state.error = "Unsupported heredoc operator or descriptor; only stdin (fd 0) is supported.";
     return;
   }
-  let markerStart = operator + (stripTabs ? 3 : 2);
+  const stripTabs = parsedOperator.token.endsWith("-");
+  let markerStart = parsedOperator.nextIndex;
   while (/[\t ]/u.test(command[markerStart] ?? "")) markerStart += 1;
   const delimiter = readQuotedDelimiter(command, markerStart);
   if (!delimiter) {
@@ -178,7 +185,7 @@ function consumeHeredocHeader(command: string, state: HeredocScan): void {
     state.error = "Heredoc stdin consumer or argument routing cannot be inspected safely.";
     return;
   }
-  state.pending.push({ marker: delimiter.marker, stripTabs, start, end: delimiter.end, consumer });
+  state.pending.push({ marker: delimiter.marker, stripTabs, start, markerStart, end: delimiter.end, consumer });
   state.index = delimiter.end;
 }
 
@@ -190,10 +197,11 @@ const LEADING_ASSIGNMENT = /^[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+/u;
 function stripLeadingAssignments(prefix: string): string {
   let remaining = prefix.replace(/^env\s+/u, "");
   let consumed = false;
-  let match: RegExpExecArray | null;
-  while ((match = LEADING_ASSIGNMENT.exec(remaining)) !== null) {
+  let match = LEADING_ASSIGNMENT.exec(remaining);
+  while (match) {
     consumed = true;
     remaining = remaining.slice(match[0].length);
+    match = LEADING_ASSIGNMENT.exec(remaining);
   }
   return consumed ? remaining : prefix;
 }
@@ -228,10 +236,11 @@ function advanceQuotedDelimiter(command: string, state: QuotedDelimiterScan): vo
     consumeDelimiterEscape(command, state);
     return;
   }
-  if (!state.quote && /[\s;|&<>()[\]{}$`]/u.test(char)) {
+  if (!state.quote && /[\s;|&<>()]/u.test(char)) {
     state.done = true;
     return;
   }
+  if (!state.quote && "[]{}$`".includes(char)) state.invalid = true;
   state.marker += char;
   state.index += 1;
 }
@@ -239,7 +248,7 @@ function advanceQuotedDelimiter(command: string, state: QuotedDelimiterScan): vo
 function consumeDelimiterEscape(command: string, state: QuotedDelimiterScan): void {
   // Keep supported delimiters simple: shell-special quoting is not guessed.
   const next = command[state.index + 1];
-  if (!next || /\s/u.test(next) || (state.quote === '"' && !/[\\$`"']/u.test(next))) {
+  if (!next || /\s/u.test(next) || (state.quote === '"' && !'\\$`"'.includes(next))) {
     state.invalid = true;
     return;
   }
@@ -263,7 +272,10 @@ function consumeHeredocBodies(command: string, state: HeredocScan): void {
       return;
     }
     const option = Object.hasOwn(STDIN_CODE_OPTIONS, heredoc.consumer) ? STDIN_CODE_OPTIONS[heredoc.consumer] : undefined;
-    state.replacements.push({ start: heredoc.start, end: heredoc.end, text: option ? ` ${option} ${quoteLiteralShellWord(body.text)} ` : " " });
+    const { start: headerStart, markerStart, end, marker } = heredoc;
+    state.documents.push({ start: headerStart, markerStart, end, marker, text: body.text });
+    // Keep the legacy analysis string for structural callers; classifiers use the exact document instead.
+    state.replacements.push({ start: headerStart, end, text: option ? ` ${option} ${quoteLiteralShellWord(body.text.slice(0, -1))} ` : " " });
     state.index = body.end;
   }
   state.replacements.push({ start, end: state.index, text: "" });
@@ -281,9 +293,9 @@ function readHeredocBody(command: string, start: number, heredoc: Heredoc): { re
     const rawLine = command.slice(index, end);
     const line = heredoc.stripTabs ? rawLine.replace(/^\t+/u, "") : rawLine;
     if (line === heredoc.marker) {
-      return { text: lines.join("\n"), end: newline < 0 ? end : end + 1 };
+      return { text: lines.join(""), end: newline < 0 ? end : end + 1 };
     }
-    lines.push(line);
+    lines.push(line + (newline < 0 ? "" : "\n"));
     index = end + 1;
   }
   return undefined;

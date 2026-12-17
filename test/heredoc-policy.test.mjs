@@ -118,13 +118,16 @@ test("quoted shell strings and comments are not mistaken for heredoc openers", (
 
 test("prefix assignments before a heredoc consumer keep the body inspectable", () => {
   for (const command of [
-    "PATH=\"$PWD/node_modules/.bin:$PATH\" node --input-type=module <<'JS'\nconsole.log(1)\nJS",
     "FOO=1 BAR=\"a b\" python3 - <<'PY'\nprint(1)\nPY",
     "env FOO=1 node <<'JS'\nconsole.log(1)\nJS",
     "env A= B=two C=\"three four\" D='five six' node <<'JS'\nconsole.log(1)\nJS",
   ]) {
     assert.equal(evaluate(command).outcome, "allow", command);
   }
+  const searchPath = "PATH=\"$PWD/node_modules/.bin:$PATH\" node --input-type=module <<'JS'\nconsole.log(1)\nJS";
+  const decision = evaluate(searchPath);
+  assert.equal(decision.outcome, "allow", decision.reason);
+  assert.equal(extractExecutableCommandSegments(searchPath)[0].programInspected, true);
   assert.equal(evaluate("FOO=1 node <<'JS'\nconsole.log(process.env.HOME)\nJS").outcome, "deny");
   assert.equal(evaluate("FOO=1 bash <<'SH'\naws s3 ls\nSH").outcome, "deny");
   assert.match(prepareShellHeredocs("FOO=1 evil <<'X'\ndata\nX").error ?? "", /consumer/);
@@ -136,5 +139,108 @@ test("prefix assignments inside command substitutions and before deny-ruled comm
   assert.equal(evaluate("out=$(PATH=\"$PWD/node_modules/.bin:$PATH\" npm test 2>&1)").outcome, "allow");
   for (const command of ["FOO=1 sudo ls", "( FOO=1 sudo ls )", "A=1 B=2 git credential fill", "out=$(FOO=1 aws s3 ls)"]) {
     assert.equal(evaluate(command).outcome, "deny", command);
+  }
+});
+
+
+function inspectDocument(command) {
+  const headers = [];
+  const prepared = prepareShellHeredocs(command, (header) => headers.push(header));
+  return { headers, prepared };
+}
+
+function decideDocument(command, rules) {
+  const configured = mergePolicyConfigs([
+    sourcePolicyConfig("builtin", { ...createBuiltInDefaultPolicy(), ...rules }),
+  ]).config;
+  return evaluatePolicyRequest({
+    policy: configured,
+    request: { toolName: "bash", action: "shell", cwd: process.cwd(), command, targets: [] },
+  });
+}
+
+test("shell boundaries rework: R30.1 invalid delimiter escaping yields no inspection boundary", () => {
+  const input = 'cat <<"NOT\\\'SUPPORTED"\nplain text\n';
+  const { headers, prepared } = inspectDocument(input);
+  assert.match(prepared.error ?? "", /unsupported heredoc delimiters/iu);
+  assert.deepEqual(headers, []);
+  const classified = classifyShellCommand(input);
+  assert.deepEqual([classified.hardDenied, classified.inspectionError], [true, "syntax"]);
+  assert.match(classified.reason, /heredoc/iu);
+});
+
+test("shell boundaries rework: R30.2 the literal span ends before the next independently checked label", () => {
+  const delimiter = "L'AB'\\EL";
+  const before = `cat << ${delimiter}\n`;
+  const text = "line with CRLF\r\nline with LF\n";
+  const unit = `${before}${text}LABEL\n`;
+  const next = "echo 'next label'";
+  const input = unit + next;
+  const { headers, prepared } = inspectDocument(input);
+  assert.equal(prepared.error, undefined);
+  assert.deepEqual(headers, [{ start: 4, markerStart: 7, end: before.length - 1, marker: "LABEL", text }]);
+  assert.deepEqual(prepared.ranges, [{ start: 0, end: unit.length }]);
+  assert.deepEqual(prepared.bodies, [{ start: before.length, end: unit.length }]);
+  assert.deepEqual(extractExecutableCommandSegments(input).map(({ argv }) => argv), [["cat"], ["echo", "next label"]]);
+  const denied = decideDocument(input, {
+    allowCommands: [{ pattern: input }],
+    denyCommands: [{ pattern: next, reason: "Synthetic trailing label policy" }],
+  });
+  assert.deepEqual([denied.outcome, denied.reason], ["deny", "Synthetic trailing label policy"]);
+});
+
+test("shell boundaries rework: R30.3 headers keep order and tab stripping keeps each original operator", () => {
+  const header = "cat <<'LEFT' 0<<- 'RIGHT'\n";
+  const input = `${header}left value\nLEFT\n\t right value\n\tRIGHT\n`;
+  const { headers, prepared } = inspectDocument(input);
+  assert.equal(prepared.error, undefined);
+  assert.deepEqual(headers.map(({ start, markerStart, end, marker, text }) => [
+    start, input.slice(start, markerStart), input.slice(markerStart, end), marker, text,
+  ]), [
+    [4, "<<", "'LEFT'", "LEFT", "left value\n"],
+    [13, "0<<- ", "'RIGHT'", "RIGHT", " right value\n"],
+  ]);
+  assert.deepEqual(prepared.bodies, [{ start: header.length, end: input.length }]);
+  const [segment] = extractExecutableCommandSegments(input);
+  assert.deepEqual(segment?.invocation.redirects.map(({ operator }) => operator), ["<<", "0<<-"]);
+});
+
+test("shell boundaries rework: R30.4 a later unfinished document prevents all callbacks and exact approval", () => {
+  const input = "cat <<'FIRST'\nfirst value\nFIRST\ncat <<'SECOND'\nsecond value\n";
+  const { headers, prepared } = inspectDocument(input);
+  assert.deepEqual(headers, []);
+  assert.match(prepared.error ?? "", /heredoc/iu);
+  assert.deepEqual(extractExecutableCommandSegments(input), []);
+  const denied = decideDocument(input, { allowCommands: [{ pattern: input }] });
+  assert.equal(denied.outcome, "deny");
+  assert.match(denied.reason, /heredoc/iu);
+});
+
+test("shell boundaries rework: R30.5 unsupported header routing is rejected, not confused with plain text", () => {
+  for (const header of ["cat <<MARK", "label-tool <<'MARK'", "cat 3<<'MARK'", "cat <<'MARK' | wc"]) {
+    const { headers, prepared } = inspectDocument(`${header}\ntext\nMARK\n`);
+    assert.match(prepared.error ?? "", /heredoc/iu, header);
+    assert.deepEqual(headers, [], header);
+  }
+  const plain = "printf '%s' '<<MARK' # <<'COMMENT'\n";
+  assert.deepEqual(inspectDocument(plain), { headers: [], prepared: { command: plain, ranges: [], bodies: [] } });
+});
+
+test("shell boundaries rework: R30.6 only executable consumers inspect the exact document bytes", () => {
+  for (const [argv, text, executable] of [
+    [["wc", "-l"], "plain data\n", false],
+    [["sh", "-s"], ": 'shell label'\n", true],
+    [["python3", "-"], "# interpreter label\n", true],
+  ]) {
+    const unit = `${argv.join(" ")} <<'PAYLOAD'\n${text}PAYLOAD\n`;
+    const input = `${unit}echo tail`;
+    const observations = [];
+    const classified = classifyShellCommand(input, (...source) => observations.push(source));
+    assert.equal(classified.inspectionError, undefined);
+    assert.deepEqual(observations, executable ? [["stdin", text]] : []);
+    const segments = extractExecutableCommandSegments(input);
+    assert.deepEqual(segments[0]?.argv, argv);
+    const tail = segments.find(({ commandName }) => commandName === "echo");
+    assert.equal(tail?.effectiveWords[0]?.start, unit.length);
   }
 });

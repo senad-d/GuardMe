@@ -92,6 +92,9 @@ test("G3: rust toolchain binaries run by basename or toolchain path", async () =
       "clippy-driver --version",
       "rustfmt --check src/main.rs",
       "~/.rustup/toolchains/stable/bin/rustfmt --check src/main.rs",
+      "~/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustfmt --check src/main.rs 2>&1",
+      "~/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustfmt --check src/main.rs | tail -5",
+      "cd src && ~/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustfmt --check main.rs",
     ]) {
       assert.equal((await shell(command, cwd)).outcome, "allow", command);
     }

@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 
 import type { PathTarget, PolicyAction } from "./action.ts";
 import { prepareShellHeredocs } from "./heredocs.ts";
+import { PROJECT_BIN_PATH_ASSIGNMENT } from "./shell-words.ts";
 
 export interface NormalizePolicyPathOptions {
   readonly cwd: string;
@@ -480,6 +481,13 @@ function replaceShellVariables(command: string, values: ReadonlyMap<string, stri
     if (character === "\\" && !singleQuoted) {
       output += command.slice(index, index + 2);
       index += 1;
+      continue;
+    }
+    // The PATH prefix is a shell startup spelling, not a path operand. Keep its project-relative form for policy.
+    if (!singleQuoted && !doubleQuoted && character === "P" && command.startsWith(PROJECT_BIN_PATH_ASSIGNMENT, index) &&
+      (index === 0 || /[\s;&|()]/u.test(command[index - 1] ?? ""))) {
+      output += PROJECT_BIN_PATH_ASSIGNMENT;
+      index += PROJECT_BIN_PATH_ASSIGNMENT.length - 1;
       continue;
     }
     if (character === "'" && !doubleQuoted) singleQuoted = !singleQuoted;

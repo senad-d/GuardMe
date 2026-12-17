@@ -3,7 +3,7 @@ import { open, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 
 import type { PolicyAction, TrackedPath } from "./action.ts";
-import { type CommandClassification, extractExecutableCommandSegments, isEnvAssignment, tokenizeShellCommand } from "./commands.ts";
+import { type CommandClassification, extractExecutableCommandSegments, nativeExecutableCandidate } from "./commands.ts";
 import { isPathInside, toPosixPath } from "./paths.ts";
 
 // Filesystem and git facts the synchronous policy evaluation cannot gather
@@ -60,16 +60,11 @@ export async function gitLsFiles(cwd: string, relativePath: string): Promise<rea
  */
 export async function nativeExecutableTokens(command: string, cwd: string, tmpDir: string | undefined): Promise<readonly string[]> {
   const roots = await executableRoots(cwd, tmpDir);
-  const tokens = [...new Set(extractExecutableCommandSegments(command)
-    .map((segment) => segmentExecutableToken(segment.normalizedText))
-    .filter((token): token is string => Boolean(token)))];
+  const segments = extractExecutableCommandSegments(command);
+  const eligible = new Set(segments.map(nativeExecutableCandidate));
+  const tokens = [...new Set(segments.map((segment) => segment.argv[0]).filter((token): token is string => token !== undefined && eligible.has(token)))];
   const native = await Promise.all(tokens.map((token) => isNativeExecutableIn(token, cwd, roots)));
   return tokens.filter((_token, index) => native[index]);
-}
-
-/** The executable word of a segment after leading `NAME=value` assignments. */
-function segmentExecutableToken(segmentText: string): string | undefined {
-  return tokenizeShellCommand(segmentText).find((token) => !isEnvAssignment(token));
 }
 
 async function executableRoots(cwd: string, tmpDir: string | undefined): Promise<readonly string[]> {

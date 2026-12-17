@@ -93,7 +93,9 @@ test("script argv paths, empty words and shell command strings keep their bounda
   const [braces] = summary('subprocess.run(["xvfb-run", "echo", "{}", "{two words}"])', "python").commands;
   assert.deepEqual(tokenizeShellCommand(extractExecutableCommandSegments(braces)[1].originalText), ["echo", "{}", "{two words}"]);
   const [shell] = summary(String.raw`child_process.spawn("sh", ["-c", "echo ok\npwd"])`, "javascript").commands;
-  assert.deepEqual(extractExecutableCommandSegments(shell).map((part) => part.commandName), ["echo", "pwd"]);
+  const [carrier, ...body] = extractExecutableCommandSegments(shell);
+  assert.deepEqual([carrier.commandName, carrier.programSource.kind, carrier.programInspected], ["sh", "shell", true]);
+  assert.deepEqual(body.map((part) => part.commandName), ["echo", "pwd"]);
 });
 
 test("subprocess shell options distinguish literal argv from shell text and opaque options", () => {

@@ -9,6 +9,8 @@ export interface GrepArgsSplit {
   readonly optionFiles: readonly string[];
   /** Argument indexes that hold search text or exclusion globs, never files the tool opens. */
   readonly nonPathIndexes: ReadonlySet<number>;
+  /** Actual option spellings, excluding separate values and attached short-option values. */
+  readonly options: readonly string[];
   /** True when the pattern came from -e/--regexp/-f/--file or rg runs without a pattern (--files). */
   readonly explicitPattern: boolean;
 }
@@ -55,7 +57,8 @@ export function splitGrepArgs(args: readonly string[], isRg: boolean): GrepArgsS
   const positionals: { readonly value: string; readonly index: number }[] = [];
   const optionFiles: string[] = [];
   const nonPathIndexes = new Set<number>();
-  let explicitPattern = isRg && args.some((arg) => RG_PATTERNLESS_FLAGS.has(arg));
+  const options: string[] = [];
+  let explicitPattern = false;
   let afterDoubleDash = false;
 
   for (let index = 0; index < args.length; index += 1) {
@@ -69,6 +72,8 @@ export function splitGrepArgs(args: readonly string[], isRg: boolean): GrepArgsS
       continue;
     }
     const option = readOptionValue(args, index, isRg);
+    options.push(shortOptionSpelling(arg, index, option));
+    explicitPattern ||= isRg && RG_PATTERNLESS_FLAGS.has(arg);
     if (!option) {
       continue;
     }
@@ -85,8 +90,21 @@ export function splitGrepArgs(args: readonly string[], isRg: boolean): GrepArgsS
     operands: (explicitPattern ? positionals : positionals.slice(1)).map((entry) => entry.value),
     optionFiles,
     nonPathIndexes,
+    options,
     explicitPattern,
   };
+}
+
+function shortOptionSpelling(arg: string, index: number, option: OptionValue | undefined): string {
+  const attached = !arg.startsWith("--") && option?.valueIndex === index ? option.value : undefined;
+  return attached ? arg.slice(0, -attached.length) : arg;
+}
+
+export function isGrepRecursiveFlag(arg: string): boolean {
+  if (arg === "--recursive" || arg === "--dereference-recursive" || arg === "-d" || arg.startsWith("--directories=recurse")) {
+    return true;
+  }
+  return /^-[A-Za-z]+$/u.test(arg) && /[rR]/u.test(arg);
 }
 
 /** Returns true when the option supplied the search pattern. */

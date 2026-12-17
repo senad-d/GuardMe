@@ -16,9 +16,12 @@ import {
   USER_DECISIONS,
 } from "./action.ts";
 import {
+  UNRESOLVED_REDIRECT_REASON,
+  commandSeparatorSpelling,
+  commandHasMultipleShellSegments,
   commandRuleMatchCandidates,
   commandSegmentRuleMatchCandidates,
-  detectLocalScriptExecutions,
+  localScriptExecutionFromSegment,
   extractExecutableCommandSegments,
   type CommandClassification,
   type CommandPathAccess,
@@ -26,7 +29,8 @@ import {
   classifyShellCommand,
   isEnvAssignment,
   isNullOutputSink,
-  segmentRunsCodeFromInput,
+  isRunnerVariable,
+  nativeExecutableCandidate,
   tokenizeShellCommand,
   withoutOutputRedirections,
 } from "./commands.ts";
@@ -41,6 +45,8 @@ export interface EvaluatePolicyRequestOptions {
   readonly request: PolicyRequest;
   readonly commandClassification?: CommandClassification;
   readonly warnedFingerprints?: ReadonlySet<string>;
+  /** Reapply package-script defaults only after fresh consent for uninspected input. */
+  readonly packageDefaultsAfterInputReview?: boolean;
 }
 
 const PATH_MUTATION_ACTIONS = new Set<PolicyAction>(["write", "edit", "delete", "move", "rename"]);
@@ -57,6 +63,7 @@ const AGENT_AUTO_APPROVAL_DENIED_RULE_CATEGORIES: ReadonlySet<MatchedRule["categ
   "hardDeny",
 ]);
 const AGENT_AUTO_APPROVAL_DENIED_REASON_CODES: ReadonlySet<string> = new Set([
+  "inspection-review",
   "hard-denied-command",
   "path-protected",
   "outside-project-path",
@@ -68,18 +75,34 @@ export const ASK_BY_RETRY =
   "To ask the user, retry this exact call unchanged: GuardMe then opens its approval prompt where one can be shown. Only when the retry is refused, ask the user for a narrow allowCommands rule.";
 
 export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): PolicyDecision {
-  const { policy, request } = options;
+  const { request } = options;
   const command = options.commandClassification ?? (request.command ? classifyShellCommand(request.command) : undefined);
+  const ordinary = evaluateOrdinaryPolicyRequest(options, command);
+  if (ordinary.outcome === "deny" || (!command?.review && request.reviewMode !== "once")) return ordinary;
+  if (command?.review?.checksVisibleCode && ordinary.outcome !== "allow" && ordinary.matchedRules.some(({ category }) => category === "dangerousCommands")) {
+    // One-call consent for unknown bytes must not replace a danger decision on visible program text.
+    return denyDecision(request, ordinary.risk, `${ordinary.reason} Provide literal, inspectable program input for this command.`, ordinary.matchedRules, true);
+  }
+  return inspectionReviewDecision(request, command?.review?.reason, options.warnedFingerprints);
+}
+
+function evaluateOrdinaryPolicyRequest(options: EvaluatePolicyRequestOptions, command: CommandClassification | undefined): PolicyDecision {
+  const { policy, request } = options;
   const pathTargets = request.targets.filter((target): target is PathTarget => target.kind === "path");
   const normalizedPaths = pathTargets.map((target) => withCommandAccessFlags(normalizedPathFromTarget(target, request.cwd), command));
-  const directPaths = normalizedPaths.filter((path) => !path.discovery);
-  const discoveryPaths = normalizedPaths.filter((path) => path.discovery);
 
-  if (command?.hardDenied) {
+  if (command?.hardDenied || command?.inspectionError) {
     return denyDecision(request, "hard-denied", command.reason, [hardDenyMatchedRule(command)], true, request.reasonCode ?? "hard-denied-command");
   }
 
-  const commandCandidates = request.command ? commandRuleMatchCandidates(request.command) : [];
+  if (command?.pathAccesses.some(({ unresolvedRedirect }) => unresolvedRedirect)) {
+    return denyDecision(request, "hard-denied", UNRESOLVED_REDIRECT_REASON, [], true, "path-protected");
+  }
+
+  const commandCandidates = uniqueStrings([
+    ...(request.command ? commandRuleMatchCandidates(request.command) : []),
+    ...(request.originalCommand && request.originalCommand !== request.command ? commandRuleMatchCandidates(request.originalCommand) : []),
+  ]);
   const identityDenial = processEnvironmentReadDenial(request, normalizedPaths, command, commandCandidates)
     ?? directoryChangeDenial(request, normalizedPaths, command);
   if (identityDenial) {
@@ -91,6 +114,13 @@ export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): Po
     return denyDecision(request, "medium", commandDeny.reason ?? `Command denied by ${commandDeny.source.kind} policy.`, [matchedRule(commandDeny)], false);
   }
 
+  return evaluatePathsAndSegments(options, command, normalizedPaths);
+}
+
+function evaluatePathsAndSegments(options: EvaluatePolicyRequestOptions, command: CommandClassification | undefined, normalizedPaths: readonly NormalizedPolicyPath[]): PolicyDecision {
+  const { policy, request } = options;
+  const directPaths = normalizedPaths.filter((path) => !path.discovery);
+  const discoveryPaths = normalizedPaths.filter((path) => path.discovery);
   const credentialPathDenial = firstCredentialLikePathDenial(policy, directPaths, request.action);
   if (credentialPathDenial) {
     return denyDecision(request, "hard-denied", credentialPathDenial.reason, [credentialPathDenial.matchedRule], true);
@@ -122,7 +152,7 @@ export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): Po
   }
 
   if (request.command) {
-    return evaluateCommandSegments(policy, request, command, options.warnedFingerprints);
+    return evaluateCommandSegments(options, command);
   }
 
   if (normalizedPaths.length > 0) {
@@ -179,6 +209,7 @@ export function createPolicyFingerprint(request: PolicyRequest): string {
   const payload = {
     action: request.action,
     command: request.command ?? "",
+    originalCommand: request.originalCommand,
     fingerprintSeed: request.fingerprintSeed,
     reasonCode: request.reasonCode,
     targets: request.targets.map((target) => {
@@ -200,12 +231,9 @@ interface CommandSegmentFailure {
   readonly risk: RiskLevel;
 }
 
-function evaluateCommandSegments(
-  policy: MergedGuardMePolicyConfig,
-  request: PolicyRequest,
-  command: CommandClassification | undefined,
-  warnedFingerprints: ReadonlySet<string> | undefined,
-): PolicyDecision {
+function evaluateCommandSegments(options: EvaluatePolicyRequestOptions, command: CommandClassification | undefined): PolicyDecision {
+  const { policy, warnedFingerprints, packageDefaultsAfterInputReview } = options;
+  const request = packageDefaultsAfterInputReview ? { ...options.request, requiresExactCommandAllow: false } : options.request;
   const commandText = request.command ?? "";
   const wholeCommandAllow = firstMatchingExactWholeCommandAllowRule(policy.allowCommands, commandText);
   if (wholeCommandAllow) {
@@ -217,12 +245,13 @@ function evaluateCommandSegments(
     return allowDecision(request, "No executable shell segment was found.", []);
   }
 
-  const result = collectCommandSegmentEvaluations(policy, request, command, segments);
-  if (result.failures.length === 0) {
+  const result = collectCommandSegmentEvaluations(options, request, command, segments);
+  const failures = packageDefaultsAfterInputReview ? result.failures.filter(({ kind }) => kind !== "policy-missing") : result.failures;
+  if (failures.length === 0) {
     return allowDecision(request, commandSegmentsAllowedReason(segments, commandText), dedupeMatchedRules(result.matchedAllows));
   }
 
-  return commandSegmentFailureDecision(request, result.failures, warnedFingerprints);
+  return commandSegmentFailureDecision(request, failures, warnedFingerprints);
 }
 
 interface CommandSegmentEvaluationResult {
@@ -237,7 +266,7 @@ interface CommandSegmentEvaluation {
 }
 
 function collectCommandSegmentEvaluations(
-  policy: MergedGuardMePolicyConfig,
+  options: EvaluatePolicyRequestOptions,
   request: PolicyRequest,
   command: CommandClassification | undefined,
   segments: readonly ExecutableCommandSegment[],
@@ -246,7 +275,7 @@ function collectCommandSegmentEvaluations(
   const matchedAllows: MatchedRule[] = [];
   const allowedSegments: string[] = [];
   for (const segment of segments) {
-    const evaluation = evaluateCommandSegment(policy, request, command, segment, allowedSegments, failures.length);
+    const evaluation = evaluateCommandSegment(options, request, command, segment, allowedSegments, failures.length);
     if (evaluation.failure) {
       failures.push(evaluation.failure);
       continue;
@@ -262,27 +291,31 @@ function collectCommandSegmentEvaluations(
 }
 
 function evaluateCommandSegment(
-  policy: MergedGuardMePolicyConfig,
+  options: EvaluatePolicyRequestOptions,
   request: PolicyRequest,
   command: CommandClassification | undefined,
   segment: ExecutableCommandSegment,
   allowedSegments: readonly string[],
   failureIndex: number,
 ): CommandSegmentEvaluation {
+  const { policy, packageDefaultsAfterInputReview } = options;
   const exactAllow = firstMatchingExactSegmentCommandRule(policy.allowCommands, segment);
-  const wildcardOrExactAllow = firstMatchingSegmentCommandRule(policy.allowCommands, segment);
+  const { wildcardOnlyCandidate } = segment;
+  const wildcardOrExactAllow = firstMatchingCommandRuleForCandidates(policy.allowCommands, segment.allowCandidates)
+    ?? (wildcardOnlyCandidate ? firstMatchingCommandRuleForCandidates(policy.allowCommands, [wildcardOnlyCandidate], hasCommandGlob) : undefined);
   const trackedRemoval = trackedRemovalTarget(segment, request.trackedPaths);
   const runnerVariable = runnerVariableAssignment(segment);
-  const codeFromInput = segmentRunsCodeFromInput(segment.normalizedText, request.command ?? "");
-  const builtinReason = builtinApprovalReason(trackedRemoval, runnerVariable, codeFromInput) ?? rewrittenScriptReason(segment, command, request);
+  // Checked output can waive mutation-only risk, not indirect file access from a config or derived filename.
+  const indirectFileReview = packageDefaultsAfterInputReview ? segment.classification.indirectFileReview : undefined;
+  const builtinReason = indirectFileReview ?? builtinApprovalReason(trackedRemoval, runnerVariable) ?? rewrittenScriptReason(segment, command, request);
   if (!exactAllow && builtinReason) {
     return { failure: builtinApprovalFailure(request, segment, builtinReason, failureIndex) };
   }
   const projectScopedDelete = isUnattendedPathMutation(segment, request, policy);
-  const dangerousRule = firstMatchingSegmentCommandRule(policy.dangerousCommands, segment);
+  const dangerousRule = firstMatchingCommandRuleForCandidates(policy.dangerousCommands, segment.matchCandidates);
   const segmentRequiresExact = commandSegmentRequiresExactAllow(segment, Boolean(request.requiresExactCommandAllow), projectScopedDelete);
 
-  if (!exactAllow && !dangerousRule && isHarmlessReadOnlySegment(segment, command, request)) {
+  if (!exactAllow && !dangerousRule && (isHarmlessReadOnlySegment(segment, command, request) || isInspectedShellCarrier(segment, request))) {
     const wildcardAllow = request.requiresExactCommandAllow ? undefined : wildcardOrExactAllow;
     return { matchedAllow: wildcardAllow ? matchedRule(wildcardAllow) : HARMLESS_SHELL_SEGMENT_RULE, allowedSegment: segment.normalizedText };
   }
@@ -307,6 +340,14 @@ function evaluateCommandSegment(
   return { failure: policyMissingSegmentFailure(request, segment, allowedSegments) };
 }
 
+// An inspected shell string is still subject to the carrier's deny and
+// danger rules. Only its separately checked body supplies ordinary eligibility.
+function isInspectedShellCarrier(segment: ExecutableCommandSegment, request: PolicyRequest): boolean {
+  const source = segment.programSource;
+  return !request.requiresExactCommandAllow && segment.programInspected && !segment.dangerous &&
+    (source.kind === "shell" || (source.kind === "stdin" && source.shell) || source.kind === "unrecognized");
+}
+
 function isHarmlessReadOnlySegment(segment: ExecutableCommandSegment, command: CommandClassification | undefined, request: PolicyRequest): boolean {
   const resolveAllowedPath = (rawPath: string): string | undefined => allowedRootRelativePath(request, rawPath);
   if (!commandWritesPaths(command)) {
@@ -318,8 +359,9 @@ function isHarmlessReadOnlySegment(segment: ExecutableCommandSegment, command: C
   if (!accesses.every((access) => access.action === "read" || access.action === "list" || isNullOutputAccess(access) || isAllowedRootWrite(request, access.rawPath))) {
     return false;
   }
-  const withoutRedirects = extractExecutableCommandSegments(withoutOutputRedirections(segment.normalizedText));
-  return withoutRedirects.length > 0 && withoutRedirects.every((part) => isHarmlessShellSegment(part, resolveAllowedPath));
+  // Only the redirect risk heuristic is superseded by checked output paths.
+  const checked = segment.redirectOnlyDanger ? { ...segment, dangerous: false, requiresUserDecision: false } : segment;
+  return isHarmlessShellSegment(checked, resolveAllowedPath, true);
 }
 
 function isAllowedRootWrite(request: PolicyRequest, rawPath: string): boolean {
@@ -330,15 +372,14 @@ function isAllowedRootWrite(request: PolicyRequest, rawPath: string): boolean {
   return relativePath !== undefined && relativePath !== "." && relativePath !== ".git" && !relativePath.startsWith(".git/");
 }
 
-function builtinApprovalReason(trackedRemoval: string | undefined, runnerVariable: string | undefined, codeFromInput: boolean): string | undefined {
+function builtinApprovalReason(trackedRemoval: string | undefined, runnerVariable: string | undefined): string | undefined {
   if (trackedRemoval) {
     return `Removing '${redactSensitiveText(trackedRemoval)}' would delete files git tracks in this project.`;
   }
   if (runnerVariable) {
     return `Setting ${runnerVariable} can redirect which programs later segments run, or how they load.`;
   }
-  // `curl x | python3 -`: the program text arrives at run time, so neither policy nor script inspection sees it.
-  return codeFromInput ? "It runs code read from a pipe or redirect, which GuardMe cannot inspect before it runs." : undefined;
+  return undefined;
 }
 
 // `printf ... > run.sh; ./run.sh`: script inspection reads run.sh before this command rewrites it.
@@ -351,8 +392,8 @@ function rewrittenScriptReason(segment: ExecutableCommandSegment, command: Comma
   if (written.size === 0) {
     return undefined;
   }
-  const script = detectLocalScriptExecutions(segment.normalizedText).find((execution) => written.has(resolve(base, execution.rawPath)));
-  return script ? `This command also writes '${redactSensitiveText(script.rawPath)}', so GuardMe cannot inspect what the script will run.` : undefined;
+  const script = localScriptExecutionFromSegment(segment);
+  return script && written.has(resolve(base, script.rawPath)) ? `This command also writes '${redactSensitiveText(script.rawPath)}', so GuardMe cannot inspect what the script will run.` : undefined;
 }
 
 const HARMLESS_SHELL_SEGMENT_RULE: MatchedRule = {
@@ -362,8 +403,8 @@ const HARMLESS_SHELL_SEGMENT_RULE: MatchedRule = {
   reason: "set with arguments, echo/printf without a file redirect, test on project paths, cd into the project, and in-project script runs need no allow rule.",
 };
 
-// `printf x &> out` keeps its redirect only in the whole-command
-// classification, so any real file write keeps every segment on the normal path.
+// Every real file write in the whole command keeps its path checks, even
+// when the executable is an otherwise harmless built-in.
 function commandWritesPaths(command: CommandClassification | undefined): boolean {
   return command?.pathAccesses.some((access) => access.action !== "read" && access.action !== "list" && !isNullOutputAccess(access)) ?? false;
 }
@@ -407,7 +448,7 @@ function isUnresolvedMetadataTest(segment: ExecutableCommandSegment): boolean {
   if (segment.hardDenied || segment.dangerous || segment.credentialAccess) {
     return false;
   }
-  const [name = "", ...args] = tokenizeShellCommand(segment.normalizedText);
+  const [name = "", ...args] = segment.argv;
   if (!TEST_COMMAND_CLOSERS.has(name)) {
     return false;
   }
@@ -450,7 +491,7 @@ function isNativeExecutableSegment(segment: ExecutableCommandSegment, nativeExec
   if (!nativeExecutables || nativeExecutables.length === 0 || segment.dangerous || segment.hardDenied) {
     return false;
   }
-  const token = tokenizeShellCommand(segment.normalizedText).find((word) => !isEnvAssignment(word));
+  const token = nativeExecutableCandidate(segment);
   return token !== undefined && nativeExecutables.includes(token);
 }
 
@@ -459,22 +500,11 @@ function isNativeExecutableSegment(segment: ExecutableCommandSegment, nativeExec
 // names only as the first export argument; this catches any position and the
 // rest of the list. Prefix assignments (`PATH=$PWD/node_modules/.bin:$PATH npm
 // test`) stay allowed: they reach one command whose own rule still applies.
-const RUNNER_VARIABLES: ReadonlySet<string> = new Set([
-  "PATH", "BASH_ENV", "ENV", "SHELLOPTS", "PROMPT_COMMAND",
-  "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
-  "NODE_OPTIONS", "PERL5OPT", "RUBYOPT", "PYTHONSTARTUP", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
-  "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_ASKPASS", "SSH_ASKPASS",
-  "RUSTC_WRAPPER",
-]);
-
 function runnerVariableAssignment(segment: ExecutableCommandSegment): string | undefined {
-  const words = tokenizeShellCommand(segment.normalizedText);
-  const commandIndex = words.findIndex((token) => !isEnvAssignment(token));
-  if (commandIndex < 0 || words[commandIndex] !== "export") {
-    return undefined;
-  }
-  const names = words.slice(commandIndex + 1).filter(isEnvAssignment).map((token) => token.slice(0, token.indexOf("=")));
-  return names.find((name) => RUNNER_VARIABLES.has(name) || name.startsWith("DYLD_"));
+  const [name, ...args] = segment.argv;
+  if (name !== "export") return undefined;
+  const names = args.filter(isEnvAssignment).map((token) => token.slice(0, token.indexOf("=")));
+  return names.find(isRunnerVariable);
 }
 
 const RECURSIVE_LONG_FLAG = "--recursive";
@@ -489,7 +519,7 @@ function trackedRemovalTarget(segment: ExecutableCommandSegment, trackedPaths: r
   if (!trackedPaths || trackedPaths.length === 0 || !UNATTENDED_REMOVAL_ACTIONS.has(segment.action)) {
     return undefined;
   }
-  const tokens = tokenizeShellCommand(segment.normalizedText).filter((token) => !isEnvAssignment(token));
+  const tokens = segment.argv;
   const executable = basename(tokens[0] ?? "");
   const tracked = trackedPaths.filter((path) => segment.targetPaths.includes(path.raw));
   if (executable === "rm") {
@@ -1194,18 +1224,11 @@ function isPathRuleAction(action: PolicyAction): action is PathPolicyAction {
 }
 
 
-function firstMatchingSegmentCommandRule(
-  rules: readonly SourcedGuardMeRule[],
-  segment: ExecutableCommandSegment,
-): SourcedGuardMeRule | undefined {
-  return firstMatchingCommandRuleForCandidates(rules, segment.matchCandidates);
-}
-
 function firstMatchingExactSegmentCommandRule(
   rules: readonly SourcedGuardMeRule[],
   segment: ExecutableCommandSegment,
 ): SourcedGuardMeRule | undefined {
-  return firstMatchingExactCommandRuleForCandidates(rules, segment.matchCandidates);
+  return firstMatchingExactCommandRuleForCandidates(rules, segment.allowCandidates);
 }
 
 function firstMatchingExactWholeCommandAllowRule(
@@ -1221,20 +1244,21 @@ function firstMatchingExactWholeCommandAllowRule(
 function firstMatchingCommandRuleForCandidates(
   rules: readonly SourcedGuardMeRule[],
   candidates: readonly string[],
+  acceptsPattern: (pattern: string) => boolean = () => true,
 ): SourcedGuardMeRule | undefined {
-  return rules.find((rule) => commandRuleMatchesCandidates(rule, candidates));
+  const spellings = candidates.map(commandSeparatorSpelling);
+  return rules.find(({ pattern }) => {
+    if (!acceptsPattern(pattern)) return false;
+    const regex = commandGlobToRegExp(commandSeparatorSpelling(pattern));
+    return spellings.some((candidate) => regex.test(candidate));
+  });
 }
 
 function firstMatchingExactCommandRuleForCandidates(
   rules: readonly SourcedGuardMeRule[],
   candidates: readonly string[],
 ): SourcedGuardMeRule | undefined {
-  return rules.find((rule) => !hasCommandGlob(rule.pattern) && commandRuleMatchesCandidates(rule, candidates));
-}
-
-function commandRuleMatchesCandidates(rule: SourcedGuardMeRule, candidates: readonly string[]): boolean {
-  const regex = commandGlobToRegExp(rule.pattern);
-  return candidates.some((candidate) => regex.test(normalizeCommandText(candidate)));
+  return firstMatchingCommandRuleForCandidates(rules, candidates, (pattern) => !hasCommandGlob(pattern));
 }
 
 function commandSegmentRequiresExactAllow(
@@ -1260,7 +1284,7 @@ function commandSegmentPolicyRequest(parent: PolicyRequest, segment: ExecutableC
   return {
     ...parent,
     action: segment.action,
-    command: segment.normalizedText,
+    command: segment.originalText,
     targets: segment.targetPaths.map((targetPath) => ({ kind: "path" as const, raw: targetPath })),
     riskHint: segment.risk,
     ...(fingerprintSeed ? { fingerprintSeed } : {}),
@@ -1355,16 +1379,12 @@ function uniqueStrings(values: readonly string[]): readonly string[] {
   return [...new Set(values)];
 }
 
-function commandHasMultipleShellSegments(command: string): boolean {
-  return /(?:\n|\r|;|&&|\|\||\|&|(?<![<>])\|(?![|&])|(?<![&<>|])&(?![&>|]))/u.test(command);
-}
-
 export function hasCommandGlob(pattern: string): boolean {
   return /[*?]/u.test(pattern);
 }
 
 function normalizeCommandText(command: string): string {
-  return command.trim().replaceAll(/\s+/g, " ");
+  return command.trim();
 }
 
 export function commandGlobToRegExp(pattern: string): RegExp {
@@ -1386,7 +1406,7 @@ export function commandGlobToRegExp(pattern: string): RegExp {
   if (optionalTrailingArguments) {
     source += String.raw`(?:\s+.*)?`;
   }
-  return new RegExp(`^${source}$`);
+  return new RegExp(`^${source}$`, "s");
 }
 
 function escapeRegExp(character: string): string {
@@ -1467,6 +1487,21 @@ function policyMissingCommandDecision(
     guidance: request.policyMissingGuidance ?? `Use a guarded built-in file tool when possible. ${ASK_BY_RETRY}`,
     recommendation: request.policyMissingRecommendation ?? "Request user approval or add a narrow command policy rule before retrying.",
   });
+}
+
+function inspectionReviewDecision(request: PolicyRequest, reason: string | undefined, warnedFingerprints: ReadonlySet<string> | undefined): PolicyDecision {
+  const review = { ...request, reasonCode: "inspection-review" };
+  const fingerprint = createPolicyFingerprint(review);
+  const base = {
+    action: request.action,
+    risk: "dangerous" as const,
+    reason: reason ?? "GuardMe requires review of program input it could not inspect.",
+    matchedRules: [], fingerprint, reasonCode: "inspection-review" as const,
+    recommendation: "Confirm the uninspected program for this call only, or provide an inspectable source.",
+  };
+  return warnedFingerprints?.has(fingerprint)
+    ? { ...base, outcome: "needs-user-decision", prompt: true, choices: ["allow-once", "deny-once"] }
+    : { ...base, outcome: "coach", block: true, guidance: "Retry unchanged to request fresh, one-call human consent." };
 }
 
 function coachableDecision(options: {
