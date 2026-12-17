@@ -159,7 +159,7 @@ function decideDocument(command, rules) {
 test("shell boundaries rework: R30.1 invalid delimiter escaping yields no inspection boundary", () => {
   const input = 'cat <<"NOT\\\'SUPPORTED"\nplain text\n';
   const { headers, prepared } = inspectDocument(input);
-  assert.match(prepared.error ?? "", /heredoc/iu);
+  assert.match(prepared.error ?? "", /unsupported heredoc delimiters/iu);
   assert.deepEqual(headers, []);
   const classified = classifyShellCommand(input);
   assert.deepEqual([classified.hardDenied, classified.inspectionError], [true, "syntax"]);
