@@ -26,7 +26,7 @@ import {
   type InterpreterScriptExecution,
 } from "../policy/interpreter-scripts.ts";
 import { agreesWithPiPath, expandStableShellVariables, isPathInside, isProcessEnvironmentSearchRoot, normalizePolicyPath, pathTargetFromNormalizedPath, resolveScriptDirnameZero } from "../policy/paths.ts";
-import { nativeExecutableTokens, sessionScratchRoots, trackedRemovalTargets } from "../policy/shell-target-facts.ts";
+import { nativeExecutableTokens, sessionScratchRoots, trackedRemovalTargets, verifyHomeFormatter } from "../policy/shell-target-facts.ts";
 import { analyzeScriptShellFacts, substituteResolvedVariables, type ScriptShellFacts } from "../policy/script-variables.ts";
 import { expandAssignedPathVariables } from "../policy/temp-variables.ts";
 import { isHiddenBelow, recursiveSearchRoots, type RecursiveSearchRoot } from "../policy/recursive-search.ts";
@@ -272,7 +272,9 @@ async function mapShellToolCallToPolicyRequest(
   // Names assigned from mktemp resolve to their template path for the same reason.
   const command = expandAssignedPathVariables(expandStableShellVariables(rawCommand, process.env, cwd), process.env, cwd);
   const original = originalCommand ?? rawCommand;
-  const commandClassification = classifyShellWithProvenance(command, original);
+  const verifiedFormatter = event.toolName === "bash" && originalCommand === undefined && shellDirectory === undefined &&
+    command === rawCommand && await verifyHomeFormatter(command);
+  const commandClassification = classifyShellWithProvenance(command, original, verifiedFormatter);
   const provenance = shellProvenance(commandClassification, command, original);
   const targets = await shellCommandTargets(commandClassification, cwd, homeDir, shellDirectory);
   if ("error" in targets) {
@@ -308,8 +310,8 @@ function unresolvedShellPath(classified: ReturnType<typeof classifyShellCommand>
   return { ...classified, kind: "hard-denied", risk: "hard-denied", hardDenied: true, dangerous: true, requiresUserDecision: false, reason, matchedPatterns: ["unresolved-shell-path"] };
 }
 
-function classifyShellWithProvenance(command: string, original: string): ReturnType<typeof classifyShellCommand> {
-  const classified = classifyShellCommand(command);
+function classifyShellWithProvenance(command: string, original: string, verifiedHomeFormatter = false): ReturnType<typeof classifyShellCommand> {
+  const classified = classifyShellCommand(command, undefined, verifiedHomeFormatter);
   if (command === original || classified.hardDenied) return classified;
   const submitted = classifyShellCommand(original);
   if (submitted.inspectionError === "syntax") return { ...submitted, rawCommand: command };
@@ -325,10 +327,16 @@ function shellProvenance(classified: ReturnType<typeof classifyShellCommand>, co
 
 type EvaluatedCall = { readonly request: PolicyRequest; readonly commandClassification?: ReturnType<typeof classifyShellCommand> };
 
-function ordinaryDecisionAfterReview(state: GuardMeSessionState, mapped: EvaluatedCall): PolicyDecision {
+function ordinaryDecisionAfterReview(state: GuardMeSessionState, mapped: EvaluatedCall, packageDefaultsAfterInputReview = false): PolicyDecision {
   const { reviewMode: _mode, ...request } = mapped.request;
   const { review: _review, ...classification } = mapped.commandClassification ?? classifyShellCommand(request.command ?? "");
-  return evaluatePolicyRequest({ policy: state.config.config, request, commandClassification: classification, warnedFingerprints: currentWarnedFingerprints(state) });
+  return evaluatePolicyRequest({
+    policy: state.config.config,
+    request,
+    commandClassification: classification,
+    warnedFingerprints: currentWarnedFingerprints(state),
+    packageDefaultsAfterInputReview,
+  });
 }
 
 async function handleEvaluatedDecision(state: GuardMeSessionState, ctx: GuardedToolCallContext, mapped: EvaluatedCall, decision: PolicyDecision): Promise<ToolCallBlockResult | undefined> {
@@ -988,8 +996,8 @@ async function scriptLineBlock(
   const asked = askNowAfterAnApproval(state, derived, decision, source.approvedSegments);
   let handled = await handleScriptCommandDecision(state, ctx, derived.request, asked, source.approvedSegments);
   if (!handled && isInspectionReview(asked)) {
-    const ordinary = ordinaryDecisionAfterReview(state, derived);
-    if (source.allowCommandDefaultDeny && isCommandDefaultDenyDecision(ordinary) && !runsCodeFromInput(derived.request.command ?? "")) return "skip";
+    // Fresh consent satisfies the input check, not any separate danger or path check.
+    const ordinary = ordinaryDecisionAfterReview(state, derived, source.allowCommandDefaultDeny);
     handled = await handleScriptCommandDecision(state, ctx, derived.request, ordinary, source.approvedSegments);
   }
   return handled ? block(formatScriptContentBlockReason(source.sourceKind, source.sourcePath, command, handled.reason)) : undefined;

@@ -118,13 +118,16 @@ test("quoted shell strings and comments are not mistaken for heredoc openers", (
 
 test("prefix assignments before a heredoc consumer keep the body inspectable", () => {
   for (const command of [
-    "PATH=\"$PWD/node_modules/.bin:$PATH\" node --input-type=module <<'JS'\nconsole.log(1)\nJS",
     "FOO=1 BAR=\"a b\" python3 - <<'PY'\nprint(1)\nPY",
     "env FOO=1 node <<'JS'\nconsole.log(1)\nJS",
     "env A= B=two C=\"three four\" D='five six' node <<'JS'\nconsole.log(1)\nJS",
   ]) {
     assert.equal(evaluate(command).outcome, "allow", command);
   }
+  const searchPath = "PATH=\"$PWD/node_modules/.bin:$PATH\" node --input-type=module <<'JS'\nconsole.log(1)\nJS";
+  const decision = evaluate(searchPath);
+  assert.deepEqual([decision.outcome, decision.reasonCode], ["coach", "inspection-review"]);
+  assert.equal(extractExecutableCommandSegments(searchPath)[0].programInspected, true);
   assert.equal(evaluate("FOO=1 node <<'JS'\nconsole.log(process.env.HOME)\nJS").outcome, "deny");
   assert.equal(evaluate("FOO=1 bash <<'SH'\naws s3 ls\nSH").outcome, "deny");
   assert.match(prepareShellHeredocs("FOO=1 evil <<'X'\ndata\nX").error ?? "", /consumer/);

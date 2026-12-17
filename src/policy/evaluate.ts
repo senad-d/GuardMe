@@ -29,6 +29,7 @@ import {
   classifyShellCommand,
   isEnvAssignment,
   isNullOutputSink,
+  isRunnerVariable,
   nativeExecutableCandidate,
   tokenizeShellCommand,
   withoutOutputRedirections,
@@ -44,6 +45,8 @@ export interface EvaluatePolicyRequestOptions {
   readonly request: PolicyRequest;
   readonly commandClassification?: CommandClassification;
   readonly warnedFingerprints?: ReadonlySet<string>;
+  /** Reapply package-script defaults only after fresh consent for uninspected input. */
+  readonly packageDefaultsAfterInputReview?: boolean;
 }
 
 const PATH_MUTATION_ACTIONS = new Set<PolicyAction>(["write", "edit", "delete", "move", "rename"]);
@@ -145,7 +148,7 @@ function evaluatePathsAndSegments(options: EvaluatePolicyRequestOptions, command
   }
 
   if (request.command) {
-    return evaluateCommandSegments(policy, request, command, options.warnedFingerprints);
+    return evaluateCommandSegments(options, command);
   }
 
   if (normalizedPaths.length > 0) {
@@ -224,29 +227,28 @@ interface CommandSegmentFailure {
   readonly risk: RiskLevel;
 }
 
-function evaluateCommandSegments(
-  policy: MergedGuardMePolicyConfig,
-  request: PolicyRequest,
-  command: CommandClassification | undefined,
-  warnedFingerprints: ReadonlySet<string> | undefined,
-): PolicyDecision {
+function evaluateCommandSegments(options: EvaluatePolicyRequestOptions, command: CommandClassification | undefined): PolicyDecision {
+  const { policy, warnedFingerprints, packageDefaultsAfterInputReview } = options;
+  const request = packageDefaultsAfterInputReview ? { ...options.request, requiresExactCommandAllow: false } : options.request;
   const commandText = request.command ?? "";
   const wholeCommandAllow = firstMatchingExactWholeCommandAllowRule(policy.allowCommands, commandText);
   if (wholeCommandAllow) {
     return allowDecision(request, wholeCommandAllow.reason ?? `Command allowed exactly by ${wholeCommandAllow.source.kind} policy.`, [matchedRule(wholeCommandAllow)]);
   }
 
-  const segments = extractExecutableCommandSegments(commandText);
+  const verifiedHomeFormatter = command?.verifiedHomeFormatter === true && command.rawCommand === commandText;
+  const segments = extractExecutableCommandSegments(commandText, verifiedHomeFormatter);
   if (segments.length === 0) {
     return allowDecision(request, "No executable shell segment was found.", []);
   }
 
-  const result = collectCommandSegmentEvaluations(policy, request, command, segments);
-  if (result.failures.length === 0) {
+  const result = collectCommandSegmentEvaluations(options, request, command, segments);
+  const failures = packageDefaultsAfterInputReview ? result.failures.filter(({ kind }) => kind !== "policy-missing") : result.failures;
+  if (failures.length === 0) {
     return allowDecision(request, commandSegmentsAllowedReason(segments, commandText), dedupeMatchedRules(result.matchedAllows));
   }
 
-  return commandSegmentFailureDecision(request, result.failures, warnedFingerprints);
+  return commandSegmentFailureDecision(request, failures, warnedFingerprints);
 }
 
 interface CommandSegmentEvaluationResult {
@@ -261,7 +263,7 @@ interface CommandSegmentEvaluation {
 }
 
 function collectCommandSegmentEvaluations(
-  policy: MergedGuardMePolicyConfig,
+  options: EvaluatePolicyRequestOptions,
   request: PolicyRequest,
   command: CommandClassification | undefined,
   segments: readonly ExecutableCommandSegment[],
@@ -270,7 +272,7 @@ function collectCommandSegmentEvaluations(
   const matchedAllows: MatchedRule[] = [];
   const allowedSegments: string[] = [];
   for (const segment of segments) {
-    const evaluation = evaluateCommandSegment(policy, request, command, segment, allowedSegments, failures.length);
+    const evaluation = evaluateCommandSegment(options, request, command, segment, allowedSegments, failures.length);
     if (evaluation.failure) {
       failures.push(evaluation.failure);
       continue;
@@ -286,20 +288,23 @@ function collectCommandSegmentEvaluations(
 }
 
 function evaluateCommandSegment(
-  policy: MergedGuardMePolicyConfig,
+  options: EvaluatePolicyRequestOptions,
   request: PolicyRequest,
   command: CommandClassification | undefined,
   segment: ExecutableCommandSegment,
   allowedSegments: readonly string[],
   failureIndex: number,
 ): CommandSegmentEvaluation {
+  const { policy, packageDefaultsAfterInputReview } = options;
   const exactAllow = firstMatchingExactSegmentCommandRule(policy.allowCommands, segment);
   const { wildcardOnlyCandidate } = segment;
   const wildcardOrExactAllow = firstMatchingCommandRuleForCandidates(policy.allowCommands, segment.allowCandidates)
     ?? (wildcardOnlyCandidate ? policy.allowCommands.find((rule) => hasCommandGlob(rule.pattern) && commandRuleMatchesCandidates(rule, [wildcardOnlyCandidate])) : undefined);
   const trackedRemoval = trackedRemovalTarget(segment, request.trackedPaths);
   const runnerVariable = runnerVariableAssignment(segment);
-  const builtinReason = builtinApprovalReason(trackedRemoval, runnerVariable) ?? rewrittenScriptReason(segment, command, request);
+  // Checked output can waive mutation-only risk, not indirect file access from a config or derived filename.
+  const indirectFileReview = packageDefaultsAfterInputReview ? segment.classification.indirectFileReview : undefined;
+  const builtinReason = indirectFileReview ?? builtinApprovalReason(trackedRemoval, runnerVariable) ?? rewrittenScriptReason(segment, command, request);
   if (!exactAllow && builtinReason) {
     return { failure: builtinApprovalFailure(request, segment, builtinReason, failureIndex) };
   }
@@ -492,19 +497,11 @@ function isNativeExecutableSegment(segment: ExecutableCommandSegment, nativeExec
 // names only as the first export argument; this catches any position and the
 // rest of the list. Prefix assignments (`PATH=$PWD/node_modules/.bin:$PATH npm
 // test`) stay allowed: they reach one command whose own rule still applies.
-const RUNNER_VARIABLES: ReadonlySet<string> = new Set([
-  "PATH", "BASH_ENV", "ENV", "SHELLOPTS", "PROMPT_COMMAND",
-  "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
-  "NODE_OPTIONS", "PERL5OPT", "RUBYOPT", "PYTHONSTARTUP", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
-  "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_ASKPASS", "SSH_ASKPASS",
-  "RUSTC_WRAPPER",
-]);
-
 function runnerVariableAssignment(segment: ExecutableCommandSegment): string | undefined {
   const [name, ...args] = segment.argv;
   if (name !== "export") return undefined;
   const names = args.filter(isEnvAssignment).map((token) => token.slice(0, token.indexOf("=")));
-  return names.find((name) => RUNNER_VARIABLES.has(name) || name.startsWith("DYLD_"));
+  return names.find(isRunnerVariable);
 }
 
 const RECURSIVE_LONG_FLAG = "--recursive";

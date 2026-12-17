@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
-import { open, realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve } from "node:path";
+import { lstat, open, realpath, stat } from "node:fs/promises";
+import os from "node:os";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import type { PolicyAction, TrackedPath } from "./action.ts";
-import { type CommandClassification, extractExecutableCommandSegments, nativeExecutableCandidate } from "./commands.ts";
+import { type CommandClassification, extractExecutableCommandSegments, HOME_RUSTFMT, nativeExecutableCandidate } from "./commands.ts";
 import { isPathInside, toPosixPath } from "./paths.ts";
 
 // Filesystem and git facts the synchronous policy evaluation cannot gather
@@ -65,6 +66,42 @@ export async function nativeExecutableTokens(command: string, cwd: string, tmpDi
   const tokens = [...new Set(segments.map((segment) => segment.argv[0]).filter((token): token is string => token !== undefined && eligible.has(token)))];
   const native = await Promise.all(tokens.map((token) => isNativeExecutableIn(token, cwd, roots)));
   return tokens.filter((_token, index) => native[index]);
+}
+
+// Only the standalone check may use the inherited HOME. A prefix, another command,
+// or a shell startup file can change the expansion before the formatter runs.
+export async function verifyHomeFormatter(command: string): Promise<boolean> {
+  if (process.platform === "win32" || process.env.BASH_ENV || process.env.ENV || !isStandaloneFormatterCheck(command.trim())) return false;
+  try {
+    const { homedir: accountHome, uid } = os.userInfo();
+    if (process.env.HOME !== accountHome || !isAbsolute(accountHome) || accountHome === "/" || await realpath(accountHome) !== accountHome) return false;
+    return await isTrustedNativeFormatter(accountHome, uid);
+  } catch {
+    // A missing account, path or executable is not proof of identity.
+    return false;
+  }
+}
+
+function isStandaloneFormatterCheck(text: string): boolean {
+  if (!text.startsWith(HOME_RUSTFMT)) return false;
+  const segments = extractExecutableCommandSegments(text);
+  const [segment] = segments;
+  if (segments.length !== 1 || segment?.sourceKind !== "top-level" || segment.originalText !== text || segment.invocation.redirects.length) return false;
+  const [executable, option] = segment.invocation.words;
+  return executable?.value === HOME_RUSTFMT && executable.start === 0 && text.slice(0, executable.end) === HOME_RUSTFMT &&
+    option !== undefined && text.slice(option.start, option.end) === "--check";
+}
+
+async function isTrustedNativeFormatter(home: string, uid: number): Promise<boolean> {
+  const file = join(home, HOME_RUSTFMT.slice(2));
+  for (let directory = dirname(file); ; directory = dirname(directory)) {
+    const info = await lstat(directory);
+    if (!info.isDirectory() || (info.uid !== uid && info.uid !== 0) || (info.mode & 0o022) !== 0) return false;
+    if (directory === home) break;
+  }
+  const info = await lstat(file);
+  if (!info.isFile() || (info.uid !== uid && info.uid !== 0) || (info.mode & 0o022) !== 0 || (info.mode & 0o111) === 0) return false;
+  return hasNativeMagic(file);
 }
 
 async function executableRoots(cwd: string, tmpDir: string | undefined): Promise<readonly string[]> {

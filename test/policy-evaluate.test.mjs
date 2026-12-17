@@ -1550,6 +1550,76 @@ test(boundaryDecisionName("R12.10", "known expanding stdin requires fresh review
   assert.deepEqual([first.outcome, first.reasonCode, retry.outcome, retry.choices], ["coach", "inspection-review", "needs-user-decision", ["allow-once", "deny-once"]]);
 });
 
+test("package defaults after input consent do not waive a separate dangerous command rule", () => {
+  const { request } = shellRequest(identityCwd, "label-first; label-review");
+  const reason = "Synthetic review required";
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), dangerousCommands: [{ pattern: "label-review", reason }] });
+  const decision = evaluatePolicyRequest({ policy, request: { ...request, requiresExactCommandAllow: true }, packageDefaultsAfterInputReview: true });
+  assert.deepEqual([decision.outcome, decision.risk, decision.reasonCode], ["coach", "dangerous", "dangerous-command"]);
+  assert.ok(decision.reason.includes(reason));
+  assert.ok(!decision.reason.includes("label-first"));
+});
+
+test("package defaults after input consent preserve curl's independent file review", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "guardme-package-output-"));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  const output = "curl --output report.txt https://example.invalid/data";
+  const indirect = "curl --config options.txt --output report.txt https://example.invalid/data";
+  const decide = async (command, rules = {}) => {
+    const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
+    assert.ok("request" in mapped);
+    const policy = policyFrom({ ...createEmptyPolicyConfig(), ...rules });
+    return evaluatePolicyRequest({ ...mapped, policy, request: { ...mapped.request, requiresExactCommandAllow: true }, packageDefaultsAfterInputReview: true });
+  };
+  assert.equal((await decide(output)).outcome, "allow");
+  const needsReview = await decide(indirect, { allowCommands: [{ pattern: "curl *" }] });
+  assert.equal(needsReview.outcome, "coach");
+  assert.match(needsReview.reason, /curl configuration/);
+  assert.equal((await decide(indirect, { allowCommands: [exactCommand(indirect)] })).outcome, "allow");
+  const denied = await decide(indirect, { zeroAccessPaths: [{ pattern: "options.txt", actions: ["read"] }], allowCommands: [exactCommand(indirect)] });
+  assert.deepEqual([denied.outcome, denied.hard], ["deny", true]);
+});
+
+test("prefixed inspected documents can use wildcard rules without sharing exact grants", () => {
+  const document = "node <<'JS'\nvoid 0\nJS";
+  const prefixed = `LABEL=notes ${document}`;
+  const exact = { allowCommands: [exactCommand(document)] };
+  const wildcard = { allowCommands: [{ pattern: "node *" }] };
+  assert.equal(boundaryDecision(document, exact).outcome, "allow");
+  assert.equal(boundaryDecision(prefixed, wildcard).outcome, "allow");
+  assert.equal(boundaryDecision(prefixed, exact).outcome, "coach");
+  const restriction = { pattern: document, reason: "Synthetic document restriction" };
+  const denied = boundaryDecision(prefixed, { ...wildcard, denyCommands: [restriction] });
+  assert.deepEqual([denied.outcome, denied.reason], ["deny", restriction.reason]);
+  const dangerous = boundaryDecision(prefixed, { ...wildcard, dangerousCommands: [restriction] });
+  assert.deepEqual([dangerous.outcome, dangerous.risk], ["coach", "dangerous"]);
+  assert.ok(dangerous.reason.includes(restriction.reason));
+});
+
+test("inspecting heredoc stdin does not review interpreter startup settings", () => {
+  const document = "node <<'JS'\nvoid 0\nJS";
+  for (const prefix of ["env NODE_OPTIONS=--no-warnings", "OPENSSL_CONF=./fixtures/inert.cnf", "UNVERIFIED_SETUP=example"]) {
+    const startup = `${prefix} ${document}`;
+    const events = [];
+    const classified = classifyShellCommand(startup, (...event) => events.push(event));
+    assert.deepEqual(events, [["stdin", "void 0\n"]], prefix);
+    assert.equal(extractExecutableCommandSegments(startup)[0].wildcardOnlyCandidate, undefined, prefix);
+    const rules = { allowCommands: [{ pattern: "node *" }, exactCommand(document), exactCommand(startup)] };
+    const result = boundaryDecision(startup, rules);
+    assert.deepEqual([classified.review?.mode, result.outcome, result.reasonCode], ["once", "coach", "inspection-review"], prefix);
+    assert.match(result.reason, /startup/i);
+  }
+});
+
+test("unresolved home-relative tools stay denied even with command grants", () => {
+  const literalPath = "~/tools/label-tool report";
+  for (const pattern of ["label-tool *", "label-tool report", literalPath]) {
+    const decision = boundaryDecision(literalPath, { allowCommands: [{ pattern }] });
+    assert.deepEqual([decision.outcome, decision.risk], ["deny", "hard-denied"], pattern);
+  }
+  assert.equal(boundaryDecision("~/tools*/label-tool report").outcome, "deny");
+});
+
 test(boundaryDecisionName("R23.1", "exact denies see both original and boundary-safe effective words before grants"), () => {
   const effective = 'label-tool "two words" end';
   const original = 'label-tool < in.txt "two words" > out.txt end';
