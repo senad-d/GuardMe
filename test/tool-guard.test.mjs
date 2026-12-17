@@ -7,14 +7,16 @@ import { outsideRoot } from "./support/outside-root.mjs";
 
 import { EXTENSION_STATUS_KEY } from "../src/constants.ts";
 import { writeGuardMeRuntimeSettings } from "../src/config/runtime-settings.ts";
-import { registerGuard, evaluateGuardedToolCall, mapToolCallToPolicyRequest } from "../src/events/register-guard.ts";
+import { registerGuard, evaluateGuardedToolCall, mapToolCallToPolicyRequest, persistApprovalRuleIfRequested, reloadPolicyAfterPersistentDecision } from "../src/events/register-guard.ts";
+import { classifyShellCommand, extractExecutableCommandSegments } from "../src/policy/commands.ts";
+import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
 import { registerGuidance } from "../src/events/register-guidance.ts";
 import { getGuardMeSessionState, startGuardMeSession, stopGuardMeSession } from "../src/events/register-lifecycle.ts";
 import { beginGuardMeAgentTurn } from "../src/events/session-store.ts";
 import { resolveStatePaths } from "../src/state/warnings.ts";
 
 async function createGuardContext(options = {}) {
-  const root = outsideRoot("guardme-tool-guard-");
+  const root = options.root ?? outsideRoot("guardme-tool-guard-");
   const home = join(root, "home");
   const cwd = join(root, "project");
   await mkdir(cwd, { recursive: true });
@@ -1473,4 +1475,278 @@ test("agent mode grants a session allowance for approved policy-missing commands
   const automaticRecords = records.filter((record) => record.type === "automatic-decision");
   assert.equal(automaticRecords.length, 3);
   stopGuardMeSession(ctx);
+});
+
+const boundaryGuardName = (id, description) => "shell boundaries before code: " + id + " " + description;
+const boundaryShell = (command) => ({ toolName: "bash", input: { command } });
+
+async function boundaryGuard(t, options = {}) {
+  const fixture = await createGuardContext(options);
+  t.after(() => stopGuardMeSession(fixture.ctx));
+  return { ...fixture, call: (command) => evaluateGuardedToolCall(boundaryShell(command), fixture.ctx) };
+}
+
+function boundaryGuardPolicy({ allow = [], deny = [], paths = [], read = [] } = {}) {
+  const sections = [
+    ["allowCommands", allow.map((pattern) => ({ pattern }))], ["denyCommands", deny],
+    ["allowPaths", read.map((pattern) => ({ pattern, actions: ["read"] }))], ["denyPaths", paths],
+  ];
+  const lines = ["version: 1"];
+  for (const [section, rules] of sections) {
+    if (!rules.length) continue;
+    lines.push(section + ":");
+    for (const { pattern, reason, actions } of rules) {
+      lines.push("  - pattern: " + JSON.stringify(pattern));
+      if (actions) lines.push("    actions: [" + actions.join(", ") + "]");
+      if (reason) lines.push("    reason: " + JSON.stringify(reason));
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
+async function boundarySave(command, cwd, home) {
+  const state = getGuardMeSessionState();
+  const mapped = await mapToolCallToPolicyRequest(boundaryShell(command), cwd, home);
+  assert.ok(mapped?.request, "the synthetic shell request must map");
+  const request = { ...mapped.request, requiresExactCommandAllow: true };
+  const decision = evaluatePolicyRequest({ policy: state.config.config, ...mapped, request });
+  assert.equal(decision.outcome, "coach", "this invocation must be proposed for exact approval");
+  const save = await persistApprovalRuleIfRequested(state, request, "allow-local", decision);
+  await reloadPolicyAfterPersistentDecision(state, save.persistedTo);
+  return { save, suggestion: decision.suggestedCommandRule };
+}
+
+test(boundaryGuardName("R14.7", "harmless and file-only redirects still authorize each mapped action"), async (t) => {
+  const protectedOutput = "> held.txt echo label";
+  const protectedInput = "< held.txt";
+  const { call, cwd, home } = await boundaryGuard(t, {
+    localPolicy: boundaryGuardPolicy({
+      allow: [protectedOutput, protectedInput],
+      paths: [{ pattern: "held.txt", actions: ["read", "write"], reason: "Synthetic file restriction" }],
+    }),
+  });
+  const ordinary = "> ordinary.txt echo label";
+  assert.equal(await call(ordinary), undefined);
+  const mapped = await mapToolCallToPolicyRequest(boundaryShell(ordinary), cwd, home);
+  assert.ok(mapped.request.targets.some(({ raw, action }) => raw === "ordinary.txt" && action === "write"));
+  for (const command of [protectedOutput, protectedInput]) {
+    assert.match((await call(command))?.reason ?? "", /Synthetic file restriction/);
+  }
+  assert.deepEqual(extractExecutableCommandSegments(ordinary)[0]?.argv, ["echo", "label"]);
+});
+
+test(boundaryGuardName("R23.5", "exact save and reload refuse significant space folding but allow a faithful control"), async (t) => {
+  const localPolicy = boundaryGuardPolicy({ paths: [{ pattern: "held.txt", actions: ["write"], reason: "Synthetic held output" }] });
+  const { cwd, home, call } = await boundaryGuard(t, { localPolicy });
+  const policyFile = getGuardMeSessionState().config.paths.localPolicyPath;
+  const lossy = await boundarySave('label-tool "two  spaces" > first.txt', cwd, home);
+  const afterLossy = await readFile(policyFile, "utf8");
+  const misleadingVariant = await call('label-tool "two spaces" > first.txt');
+  assert.deepEqual([lossy.suggestion, lossy.save.saved, lossy.save.persistedTo], ['label-tool "two  spaces"', false, "none"]);
+  assert.equal(afterLossy, localPolicy);
+  assert.equal(misleadingVariant?.block, true);
+
+  const faithful = await boundarySave("label-tool pairs > first.txt", cwd, home);
+  assert.deepEqual([faithful.suggestion, faithful.save.saved, faithful.save.persistedTo], ["label-tool pairs", true, "local-yaml"]);
+  assert.equal(await call("label-tool pairs > second.txt"), undefined);
+  assert.match((await call("label-tool pairs > held.txt"))?.reason ?? "", /Synthetic held output/);
+});
+
+test(boundaryGuardName("R23.6", "saved output-only reuse preserves literal operator and input action"), async (t) => {
+  const { cwd, home, call } = await boundaryGuard(t, {
+    localPolicy: boundaryGuardPolicy({ paths: [{ pattern: "held.txt", actions: ["write"], reason: "Synthetic held output" }] }),
+  });
+  const sameArgs = 'label-tool ">" < in.txt';
+  const first = sameArgs + " > first.txt";
+  const saved = await boundarySave(first, cwd, home);
+  assert.deepEqual([saved.suggestion, saved.save.saved], [sameArgs, true]);
+  assert.equal(await call(first), undefined);
+  assert.equal(await call(sameArgs + " > second.txt"), undefined);
+  assert.match((await call(sameArgs + " > held.txt"))?.reason ?? "", /Synthetic held output/);
+  assert.equal((await call('label-tool ">" > second.txt'))?.block, true);
+  assert.equal((await call("label-tool < in.txt > second.txt"))?.block, true);
+});
+
+test(boundaryGuardName("R67.3", "derived top-level cd tracks its checked operand instead of the redirect target"), async (t) => {
+  const root = outsideRoot("guardme-boundary-cd-");
+  const nested = join(root, "project", "nested");
+  const { cwd, ctx } = await boundaryGuard(t, {
+    root, insecureEdits: false,
+    localPolicy: boundaryGuardPolicy({
+      allow: ["cd nested", "cd nested > report.txt", "cat leaf.txt"],
+      paths: [{ pattern: join(nested, "leaf.txt"), actions: ["read"], reason: "Synthetic checked directory read" }],
+    }),
+  });
+  await mkdir(nested);
+  await writeFile(join(cwd, "leaf.txt"), "outer label\n");
+  await writeFile(join(nested, "leaf.txt"), "inner label\n");
+  const proposed = (content) => evaluateGuardedToolCall({ toolName: "write", input: { path: "preview.sh", content } }, ctx);
+  assert.equal(await proposed("cat leaf.txt\n"), undefined);
+  const checked = await proposed("cd nested > report.txt\ncat leaf.txt\n");
+  assert.match(checked?.reason ?? "", /Synthetic checked directory read/);
+  const uncertain = await proposed("cd missing/../nested > report.txt\ncat leaf.txt\n");
+  assert.equal(uncertain?.block, true);
+  assert.match(uncertain.reason, /could not safely resolve|directory|uninspectable/i);
+});
+
+test(boundaryGuardName("R67.6", "proposed and outside documents use whole-unit grants and still check the body"), async (t) => {
+  const root = outsideRoot("guardme-boundary-doc-");
+  const path = join(root, "outside.sh");
+  const header = "sh -s <<'DOC'";
+  const doc = (label) => header + "\necho " + label + "\nDOC\n";
+  const invoke = "sh " + path;
+  const { ctx, call } = await boundaryGuard(t, {
+    root, insecureEdits: false,
+    localPolicy: boundaryGuardPolicy({
+      allow: [invoke, header, doc("control")], read: [path],
+      deny: [{ pattern: "echo stopped-label", reason: "Synthetic document body restriction" }],
+    }),
+  });
+  const proposed = (content) => evaluateGuardedToolCall({ toolName: "write", input: { path: "document.sh", content } }, ctx);
+  const outside = async (content) => {
+    await writeFile(path, content);
+    return call(invoke);
+  };
+  for (const inspect of [proposed, outside]) {
+    assert.equal((await inspect(doc("different")))?.block, true);
+    assert.equal(await inspect(doc("control")), undefined);
+    assert.match((await inspect(doc("stopped-label")))?.reason ?? "", /Synthetic document body restriction/);
+  }
+});
+
+test(boundaryGuardName("R67.7", "derived local and package inputs carry exact source, redirect denials and uninspected review"), async (t) => {
+  const inline = "python3 -c > held.txt '# label  two'";
+  const stdin = "sh -s <<< ': note' > held.txt";
+  const uninspected = 'sh -s <<< "$LABEL"';
+  const { cwd, call } = await boundaryGuard(t, {
+    localPolicy: boundaryGuardPolicy({
+      allow: [inline, stdin, uninspected, "sh local.sh", "npm run notes", "npm run review"],
+      paths: [{ pattern: "held.txt", actions: ["write"], reason: "Synthetic selected output restriction" }],
+    }),
+  });
+  await writeFile(join(cwd, "local.sh"), inline + "\n");
+  await writeFile(join(cwd, "package.json"), JSON.stringify({ scripts: { notes: stdin, review: uninspected } }));
+  for (const [direct, delegated, source] of [[inline, "sh local.sh", ["inline", "# label  two"]], [stdin, "npm run notes", ["stdin", ": note\n"]]]) {
+    const events = [];
+    const classification = classifyShellCommand(direct, (...event) => events.push(event));
+    assert.deepEqual(events, [source], direct);
+    assert.ok(classification.pathAccesses.some(({ rawPath, action }) => rawPath === "held.txt" && action === "write"));
+    for (const command of [direct, delegated]) assert.match((await call(command))?.reason ?? "", /Synthetic selected output restriction/);
+  }
+  await writeFile(join(cwd, "local.sh"), uninspected + "\n");
+  for (const command of [uninspected, "sh local.sh", "npm run review"]) assert.equal((await call(command))?.block, true, command);
+});
+
+test(boundaryGuardName("R23.rework", "whole local scripts keep original spelling for denials but not grants"), async (t) => {
+  const original = (label) => `label-tool ${label} "$LABEL"`;
+  const analyzed = (label) => `label-tool ${label} "note.txt"`;
+  const invoke = (label) => `sh ${label}.sh`;
+  const labels = ["original", "analysis", "original-only", "control"];
+  const originalReason = "Synthetic original script spelling restriction";
+  const analysisReason = "Synthetic analyzed script spelling restriction";
+  const { cwd, call } = await boundaryGuard(t, {
+    localPolicy: boundaryGuardPolicy({
+      allow: [...labels.map(invoke), analyzed("original"), analyzed("analysis"), original("original-only"), analyzed("control")],
+      deny: [{ pattern: original("original"), reason: originalReason }, { pattern: analyzed("analysis"), reason: analysisReason }],
+    }),
+  });
+  for (const label of labels) {
+    await writeFile(join(cwd, `${label}.sh`), `LABEL=note.txt
+${original(label)}
+`);
+  }
+  assert.equal(await call(invoke("control")), undefined);
+  assert.equal((await call(invoke("original-only")))?.block, true);
+  assert.match((await call(invoke("analysis")))?.reason ?? "", new RegExp(analysisReason));
+  assert.match((await call(invoke("original")))?.reason ?? "", new RegExp(originalReason));
+});
+
+test(boundaryGuardName("R68.2", "only real mock allow-once consent clears this call and only once is offered"), async (t) => {
+  const command = 'sh -s <<< "$LABEL" > output.txt';
+  const originalPolicy = boundaryGuardPolicy({ allow: [command] });
+  const { ctx, call, cwd } = await boundaryGuard(t, { localPolicy: originalPolicy, environment: { GUARDME_APPROVAL_MODE: "list" } });
+  const events = [];
+  registerGuard({ on: () => {}, events: { emit: (name, data) => events.push({ name, data }) } });
+  t.after(() => registerGuard({ on: () => {} }));
+  assert.equal((await call(command))?.block, true, "coaching does not let the tool through");
+  beginGuardMeAgentTurn();
+  assert.equal((await call(command))?.block, true, "without a UI there can be no consent");
+  ctx.hasUI = true;
+  for (const [choice, blocked] of [["Deny once", true], ["Allow for project", true], ["Allow once", false], [undefined, true]]) {
+    const priorEvents = events.length;
+    let choices;
+    ctx.ui.select = async (_, options) => {
+      choices = options;
+      return choice;
+    };
+    beginGuardMeAgentTurn();
+    const result = await call(command);
+    assert.equal(result?.block === true, blocked, String(choice));
+    assert.deepEqual(new Set(choices), new Set(["Deny once", "Allow once"]));
+    const opened = events.slice(priorEvents).find(({ data }) => data.active);
+    assert.deepEqual(opened?.data.guard.rule.scopes, ["once"]);
+    assert.equal(opened.data.guard.rule.alsoAllows, undefined);
+  }
+  // Permit the inspection review only. Any ordinary approval for the newly
+  // added segment is explicitly rejected, regardless of which question leads.
+  const combined = command + "; label-tool other";
+  ctx.ui.select = async (_, options) => options.length === 2 ? "Allow once" : "Deny once";
+  assert.equal((await call(combined))?.block, true);
+  beginGuardMeAgentTurn();
+  assert.equal((await call(combined))?.block, true, "review consent does not approve an independent missing rule");
+
+  const configPath = getGuardMeSessionState().config.paths.localPolicyPath;
+  assert.equal(await readFile(configPath, "utf8"), originalPolicy);
+  await assert.rejects(access(join(cwd, "output.txt")), { code: "ENOENT" });
+});
+
+test(boundaryGuardName("R68.3", "remembered derived approvals and agent retry cannot replace fresh review"), async (t) => {
+  const root = outsideRoot("guardme-boundary-review-");
+  const path = join(root, "review.sh");
+  const invoke = "sh " + path;
+  const review = 'sh -s <<< "$LABEL"';
+  const originalPolicy = boundaryGuardPolicy({ allow: [invoke, review], read: [path] });
+  const { ctx, home, cwd, call } = await boundaryGuard(t, { root, localPolicy: originalPolicy, environment: { GUARDME_APPROVAL_MODE: "list" } });
+  await writeFile(path, "label-tool unrelated\n" + review + "\n" + review + "\n");
+  ctx.hasUI = true;
+  let ordinaryConsents = 0;
+  let reviewConsents = 0;
+  ctx.ui.select = async (_, options) => {
+    if (options.length > 2) {
+      ordinaryConsents += 1;
+      return "Allow once";
+    }
+    reviewConsents += 1;
+    return reviewConsents === 1 ? "Allow once" : "Deny once";
+  };
+  assert.equal((await call(invoke))?.block, true, "first derived restriction coaches");
+  beginGuardMeAgentTurn();
+  // Three distinct line fingerprints may be coached first. Each attempt simulates
+  // the user consenting to only the first actual review of that tool call.
+  for (let turn = 0; turn < 3; turn += 1) {
+    ordinaryConsents = 0;
+    reviewConsents = 0;
+    const prompted = await call(invoke);
+    assert.equal(prompted?.block, true, "one consent must not clear a second source");
+    if (reviewConsents === 2) break;
+    beginGuardMeAgentTurn();
+  }
+  assert.deepEqual([ordinaryConsents, reviewConsents], [1, 2]);
+
+  stopGuardMeSession(ctx);
+  await writeFile(path, review + "\n");
+  await startGuardMeSession(ctx, { homeDir: home, environment: { GUARDME_APPROVAL_MODE: "agent" } });
+  let agentPrompts = 0;
+  ctx.ui.select = async () => {
+    agentPrompts += 1;
+    return "Allow once";
+  };
+  const first = await call(invoke);
+  beginGuardMeAgentTurn();
+  const later = await call(invoke);
+  assert.deepEqual([first?.block, later?.block, agentPrompts], [true, true, 0]);
+  const configPath = getGuardMeSessionState().config.paths.localPolicyPath;
+  assert.equal(await readFile(configPath, "utf8"), originalPolicy);
+  const stateText = await readFile(resolveStatePaths(cwd, home).localStatePath, "utf8");
+  assert.ok(stateText.trim().split("\n").every((line) => JSON.parse(line).type !== "automatic-decision"));
 });

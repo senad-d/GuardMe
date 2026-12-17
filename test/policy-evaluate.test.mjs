@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -8,7 +8,7 @@ import { outsideRoot } from "./support/outside-root.mjs";
 import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-policy.ts";
 import { createBuiltInDefaultPolicy, createEmptyPolicyConfig } from "../src/config/schema.ts";
 import { mapToolCallToPolicyRequest } from "../src/events/register-guard.ts";
-import { classifyShellCommand } from "../src/policy/commands.ts";
+import { classifyShellCommand, commandRuleMatchCandidates, extractExecutableCommandSegments } from "../src/policy/commands.ts";
 import { USER_DECISIONS } from "../src/policy/action.ts";
 import { commandGlobToRegExp, createPolicyFingerprint, evaluatePolicyRequest, isAgentAutomaticApprovalEligible } from "../src/policy/evaluate.ts";
 import { normalizePolicyPath, pathTargetFromNormalizedPath } from "../src/policy/paths.ts";
@@ -1484,3 +1484,236 @@ test("built-in rules cover lookups, image tools, Electron and Android while wrap
     assert.notEqual(decide(command), "allow", command);
   }
 });
+
+const boundaryDecisionName = (id, description) => "shell boundaries before code: " + id + " " + description;
+const exactCommand = (pattern) => ({ pattern });
+
+function boundaryDecision(command, rules = {}, overrides = {}, classify = classifyShellCommand) {
+  const { request } = shellRequest(identityCwd, command);
+  return evaluatePolicyRequest({
+    policy: policyFrom({ ...createEmptyPolicyConfig(), ...rules }),
+    request: { ...request, ...overrides }, commandClassification: classify(command),
+  });
+}
+
+test(boundaryDecisionName("R14.4", "read and write rules independently constrain repeated and read/write redirects"), () => {
+  const command = "< item.txt cat > item.txt <> item.txt >> item.txt";
+  const classified = classifyShellCommand(command);
+  assert.deepEqual(extractExecutableCommandSegments(command)[0]?.argv, ["cat"]);
+  const actions = new Set(classified.pathAccesses.filter(({ rawPath }) => rawPath === "item.txt").map(({ action }) => action));
+  assert.deepEqual(actions, new Set(["read", "write"]));
+  const allowCommands = [exactCommand(command)];
+  assert.equal(boundaryDecision(command, { allowCommands }).outcome, "allow");
+  for (const action of actions) {
+    const reason = "Synthetic " + action + " restriction";
+    const denied = boundaryDecision(command, { allowCommands, denyPaths: [{ pattern: "item.txt", actions: [action], reason }] });
+    assert.deepEqual([denied.outcome, denied.reason], ["deny", reason]);
+  }
+});
+
+test(boundaryDecisionName("R12.6", "uncertain, unreadable and closed stdin hard-fail despite exact rules"), () => {
+  for (const command of ["sh -s 0<&8", "sh -s 0> out.txt", "sh -s <&-"]) {
+    const events = [];
+    const actual = classifyShellCommand(command, (...event) => events.push(event));
+    assert.deepEqual([actual.inspectionError, actual.hardDenied, events], ["source", true, []], command);
+    const decision = boundaryDecision(command, { allowCommands: [exactCommand(command)] });
+    assert.deepEqual([decision.outcome, decision.hard], ["deny", true], command);
+  }
+});
+
+test(boundaryDecisionName("R12.9", "literal stdin body and carrier keep separate deny and review decisions"), () => {
+  const command = "sh -s <<< 'echo label'";
+  const denied = boundaryDecision(command, {
+    allowCommands: [exactCommand(command)],
+    denyCommands: [{ pattern: "echo label", reason: "Synthetic body restriction" }],
+  });
+  assert.deepEqual([denied.outcome, denied.reason], ["deny", "Synthetic body restriction"]);
+  const review = boundaryDecision(command, { dangerousCommands: [{ pattern: command, reason: "Synthetic carrier review" }] });
+  assert.equal(review.outcome, "coach");
+  assert.ok(review.matchedRules.some(({ category }) => category === "dangerousCommands"));
+  const incomplete = "sh -s <<< \"'unclosed\"";
+  assert.notEqual(boundaryDecision(incomplete, { allowCommands: [exactCommand(incomplete)] }).outcome, "allow");
+});
+
+test(boundaryDecisionName("R12.10", "known expanding stdin requires fresh review without literal code observations"), () => {
+  const command = 'sh -s <<< "$LABEL"';
+  const events = [];
+  const classified = classifyShellCommand(command, (...event) => events.push(event));
+  assert.deepEqual([classified.inspectionError, classified.review?.mode, events], [undefined, "once", []]);
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [exactCommand(command)] });
+  const { request } = shellRequest(identityCwd, command);
+  const options = { policy, request, commandClassification: classified };
+  const first = evaluatePolicyRequest(options);
+  const retry = evaluatePolicyRequest({ ...options, warnedFingerprints: new Set([first.fingerprint]) });
+  assert.deepEqual([first.outcome, first.reasonCode, retry.outcome, retry.choices], ["coach", "inspection-review", "needs-user-decision", ["allow-once", "deny-once"]]);
+});
+
+test(boundaryDecisionName("R23.1", "exact denies see both original and boundary-safe effective words before grants"), () => {
+  const effective = 'label-tool "two words" end';
+  const original = 'label-tool < in.txt "two words" > out.txt end';
+  const [segment] = extractExecutableCommandSegments(original);
+  assert.deepEqual(segment?.argv, ["label-tool", "two words", "end"]);
+  assert.ok(segment.matchCandidates.includes(original));
+  assert.ok(segment.matchCandidates.includes(effective));
+  assert.ok(commandRuleMatchCandidates(original).includes(effective));
+  assert.ok(!segment.allowCandidates.includes(effective), "an input-free deny view is not grant material");
+  for (const [pattern, grant] of [[original, effective], [effective, original]]) {
+    const result = boundaryDecision(original, {
+      denyCommands: [{ pattern, reason: "Synthetic view restriction" }], allowCommands: [exactCommand(grant)],
+    });
+    assert.deepEqual([result.outcome, result.reason], ["deny", "Synthetic view restriction"]);
+  }
+});
+
+test(boundaryDecisionName("R23.3", "mapping keeps provenance and applies submitted and expanded denies without rewriting input"), async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "guardme-boundary-mapping-"));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  const original = 'label-tool "$PWD/label.txt"';
+  const expanded = 'label-tool "' + cwd + '/label.txt"';
+  const input = Object.freeze({ command: original });
+  const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input }, cwd);
+  assert.deepEqual([mapped?.request?.command, mapped?.request?.originalCommand, input.command], [expanded, original, original]);
+  for (const pattern of [original, expanded]) {
+    const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [exactCommand(expanded)], denyCommands: [{ pattern, reason: "Synthetic spelling restriction" }] });
+    const decision = evaluatePolicyRequest({ policy, ...mapped });
+    assert.deepEqual([decision.outcome, decision.reason], ["deny", "Synthetic spelling restriction"], pattern);
+  }
+});
+
+test(boundaryDecisionName("R23.4", "an exact grant does not fold whitespace, drop empty arguments or reuse a deny-only projection"), () => {
+  const grant = 'label-tool "one  two" "" < in.txt';
+  const rules = { allowCommands: [exactCommand(grant)] };
+  const strict = { requiresExactCommandAllow: true };
+  assert.equal(boundaryDecision(grant, rules, strict).outcome, "allow");
+  for (const variant of ['label-tool "one two" "" < in.txt', 'label-tool "one  two" < in.txt', 'label-tool "one  two" ""']) {
+    assert.notEqual(boundaryDecision(variant, rules, strict).outcome, "allow", variant);
+  }
+  const withoutInput = { allowCommands: [exactCommand('label-tool "one  two" ""')] };
+  assert.notEqual(boundaryDecision(grant, withoutInput, strict).outcome, "allow");
+});
+
+test(boundaryDecisionName("R23.7", "exact output reuse cannot approve a compound or a changed literal word inventory"), () => {
+  const grant = 'label-tool ">"';
+  const rules = { allowCommands: [exactCommand(grant)] };
+  const strict = { requiresExactCommandAllow: true };
+  assert.equal(boundaryDecision(grant + " > out.txt", rules, strict).outcome, "allow");
+  for (const command of [grant + " > out.txt; second-label", grant + " extra > out.txt", "label-tool > out.txt"]) {
+    assert.notEqual(boundaryDecision(command, rules, strict).outcome, "allow", command);
+  }
+});
+
+test(boundaryDecisionName("R25.6", "known dynamic inline source requires review; ambiguous selection is terminal"), () => {
+  for (const [command, error, review, outcome] of [
+    ['python3 -c "$LABEL"', undefined, "once", "coach"],
+    ['python3 $LABEL -c "# label"', "source", undefined, "deny"],
+  ]) {
+    const events = [];
+    const result = classifyShellCommand(command, (...event) => events.push(event));
+    assert.deepEqual([result.inspectionError, result.review?.mode, events], [error, review, []], command);
+    assert.equal(boundaryDecision(command, { allowCommands: [exactCommand(command)] }).outcome, outcome, command);
+  }
+});
+
+test(boundaryDecisionName("R67.1", "redirect policy uses checked identity for grants and both identities for protection"), async (t) => {
+  const command = "> requested.txt label-tool";
+  const checked = "/mock-peer/checked.txt";
+  const target = { kind: "path", raw: "requested.txt", action: "write", absolutePath: identityCwd + "/requested.txt", canonicalPath: checked };
+  const { classified } = shellRequest(identityCwd, command);
+  assert.deepEqual(extractExecutableCommandSegments(command)[0]?.argv, ["label-tool"]);
+  assert.ok(classified.pathAccesses.some(({ rawPath, action }) => rawPath === target.raw && action === target.action));
+  const allowCommands = [exactCommand(command)];
+  const allowPath = (pattern) => ({ pattern, actions: ["write"] });
+  const decide = (rules) => boundaryDecision(command, { allowCommands, ...rules }, { targets: [target] });
+  for (const pattern of [target.raw, checked]) {
+    const denied = decide({ allowPaths: [allowPath(checked)], denyPaths: [allowPath(pattern)] });
+    assert.deepEqual([denied.outcome, denied.matchedRules[0]?.category], ["deny", "denyPaths"], pattern);
+  }
+  assert.equal(decide({ allowPaths: [allowPath(checked)] }).outcome, "allow");
+  assert.equal(decide({ allowPaths: [allowPath(target.absolutePath)] }).outcome, "deny");
+  const cwd = await mkdtemp(join(tmpdir(), "guardme-boundary-identity-"));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  const unresolved = "> missing/../requested.txt label-tool";
+  const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command: unresolved } }, cwd);
+  assert.ok(mapped?.request);
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [exactCommand(unresolved)] });
+  assert.deepEqual(decisionFlags(evaluatePolicyRequest({ policy, ...mapped })), hardBlock);
+});
+
+test(boundaryDecisionName("R67.2", "native eligibility remains direct even when projected executable words match"), () => {
+  const direct = "./label-bin sample > out.txt";
+  const changedContext = "env -C staging ./label-bin sample > out.txt";
+  const nativeExecutables = ["./label-bin"];
+  for (const command of [direct, changedContext]) assert.deepEqual(extractExecutableCommandSegments(command)[0]?.argv, ["./label-bin", "sample"]);
+  assert.equal(boundaryDecision(direct, {}, { nativeExecutables }).outcome, "allow");
+  assert.notEqual(boundaryDecision(changedContext, {}, { nativeExecutables }).outcome, "allow");
+});
+
+test(boundaryDecisionName("R67.4", "rewritten-script review remains independent of redirect checks"), () => {
+  const write = "printf label > demo.sh";
+  const carrier = "> other.txt ./demo.sh";
+  const command = write + "; " + carrier;
+  const allowCommands = [exactCommand(write)];
+  const result = boundaryDecision(command, { allowCommands });
+  assert.equal(result.outcome, "coach");
+  assert.match(result.reason, /also writes.*demo\.sh/);
+  const denied = boundaryDecision(command, {
+    allowCommands, denyPaths: [{ pattern: "other.txt", actions: ["write"], reason: "Synthetic output restriction" }],
+  });
+  assert.deepEqual([denied.outcome, denied.reason], ["deny", "Synthetic output restriction"]);
+});
+
+test(boundaryDecisionName("R68.1", "classification and request review markers override every automatic allow"), () => {
+  const cases = [
+    ["label-tool one", { allowCommands: [exactCommand("label-tool one")] }],
+    ["label-tool one", { allowCommands: [exactCommand("label-tool *")] }],
+    ["echo sample", {}], ["", {}],
+  ];
+  for (const marker of ["classification", "request"]) {
+    for (const [command, rules] of cases) {
+      const policy = policyFrom({ ...createEmptyPolicyConfig(), ...rules });
+      const { request, classified } = shellRequest(identityCwd, command);
+      const options = {
+        policy, request: marker === "request" ? { ...request, reviewMode: "once" } : request,
+        commandClassification: marker === "classification" ? { ...classified, review: { mode: "once", reason: "Synthetic program review" } } : classified,
+      };
+      const first = evaluatePolicyRequest(options);
+      const second = evaluatePolicyRequest({ ...options, warnedFingerprints: new Set([first.fingerprint]) });
+      assert.deepEqual([first.outcome, first.risk, first.reasonCode, second.outcome, second.choices], [
+        "coach", "dangerous", "inspection-review", "needs-user-decision", ["allow-once", "deny-once"],
+      ], marker + ": " + command);
+      for (const decision of [first, second]) {
+        assert.equal(isAgentAutomaticApprovalEligible(decision), false);
+        assert.deepEqual([decision.suggestedCommandRule, decision.additionalCommandRules], [undefined, undefined]);
+      }
+    }
+  }
+});
+
+test(boundaryDecisionName("R68.4", "review never replaces denials or changes ordinary consent choices"), () => {
+  const command = "label-tool > held.txt";
+  const reviewMode = "once";
+  const denyReasons = [
+    { denyCommands: [{ pattern: command, reason: "Synthetic command denial" }] },
+    { denyPaths: [{ pattern: "held.txt", actions: ["write"], reason: "Synthetic path denial" }] },
+  ];
+  for (const rules of denyReasons) assert.equal(boundaryDecision(command, rules, { reviewMode }).outcome, "deny");
+  assert.deepEqual(decisionFlags(boundaryDecision("label-tool >", {}, { reviewMode })), hardBlock);
+  const marked = boundaryDecision(command, { allowCommands: [exactCommand(command)] }, { reviewMode });
+  assert.deepEqual([marked.outcome, marked.reasonCode], ["coach", "inspection-review"]);
+  assert.notEqual(boundaryDecision(command, {}, { reviewMode }).outcome, "allow");
+  const { request, classified } = shellRequest(identityCwd, command);
+  const options = { policy: policyFrom(createEmptyPolicyConfig()), request, commandClassification: classified };
+  const ordinary = evaluatePolicyRequest(options);
+  const prompted = evaluatePolicyRequest({ ...options, warnedFingerprints: new Set([ordinary.fingerprint]) });
+  assert.equal(prompted.outcome, "needs-user-decision");
+  assert.ok(prompted.choices.includes("allow-local"));
+  assert.notEqual(prompted.reasonCode, "inspection-review");
+});
+
+test(boundaryDecisionName("R14.backend", "an exact grant cannot authorize an unresolved redirect filename"), () => {
+  const command = 'label-tool > "$LABEL"';
+  const result = boundaryDecision(command, { allowCommands: [exactCommand(command)] });
+  assert.deepEqual(decisionFlags(result), hardBlock);
+  assert.match(result.reason, /redirect.*(resolve|uncertain)|resolve.*redirect/i);
+});
+

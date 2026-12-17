@@ -33,6 +33,7 @@ export const POLICY_DECISION_OUTCOMES = ["allow", "deny", "coach", "needs-user-d
 export type PolicyDecisionOutcome = (typeof POLICY_DECISION_OUTCOMES)[number];
 
 export const POLICY_REASON_CODES = [
+  "inspection-review",
   "dangerous-command",
   "policy-missing-command",
   "script-content-denied",
@@ -139,6 +140,9 @@ export interface PolicyRequest {
   readonly cwd: string;
   readonly targets: readonly PolicyTarget[];
   readonly command?: string;
+  /** Submitted spelling is available for denials, not grants. */
+  readonly originalCommand?: string;
+  readonly reviewMode?: "once";
   readonly riskHint?: RiskLevel;
   readonly fingerprintSeed?: string;
   readonly reasonCode?: PolicyReasonCode;

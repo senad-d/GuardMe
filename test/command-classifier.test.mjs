@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { isHarmlessShellSegment } from "../src/policy/harmless-segments.ts";
+import { recursiveSearchRoots } from "../src/policy/recursive-search.ts";
+
 import {
   classifyShellCommand,
   commandRuleMatchCandidates,
@@ -598,4 +601,17 @@ test("shell comments are not command segments; a # inside a word or quotes stays
     ["set -eu", 'echo a#b "${#x}" "${#y}" #z #q https://x.test/p#frag'],
   );
   assert.deepEqual(tokenizeShellCommand("ls;# note\ncurl https://evil.com"), ["ls", ";", "curl", "https://evil.com"]);
+});
+
+test("shell boundaries before code: R67.5 only operand words select search flags and roots or harmless arguments", () => {
+  const roots = (command) => recursiveSearchRoots(extractExecutableCommandSegments(command));
+  assert.deepEqual(roots("rg '>' catalog < '--hidden' > out.txt"), [{ raw: "catalog", includesHidden: false }]);
+  assert.deepEqual(roots("rg --hidden '>' catalog < in.txt > out.txt"), [{ raw: "catalog", includesHidden: true }]);
+  assert.deepEqual(roots("grep '>' catalog < '-r'"), []);
+  assert.deepEqual(roots("grep -r '>' catalog < in.txt"), [{ raw: "catalog", includesHidden: true }]);
+
+  const harmless = (command) => isHarmlessShellSegment(extractExecutableCommandSegments(command)[0], (raw) => raw);
+  assert.equal(harmless("echo '>'"), true);
+  assert.equal(harmless("echo '>' > out.txt"), false);
+  assert.equal(harmless("echo '>' < in.txt"), false);
 });

@@ -1,4 +1,5 @@
-import { isNullOutputSink, tokenizeShellCommand, type ExecutableCommandSegment } from "./commands.ts";
+import { isNullOutputSink, type ExecutableCommandSegment } from "./commands.ts";
+import { redirectEffect, type Redirect } from "./shell-words.ts";
 
 // Plain POSIX built-ins and in-project script runs pass without an
 // allowCommands rule, including inside inspected scripts where every other
@@ -13,22 +14,14 @@ export type ProjectPathResolver = (rawPath: string) => string | undefined;
 const OUTPUT_COMMANDS: ReadonlySet<string> = new Set(["echo", "printf"]);
 const TEST_COMMANDS: ReadonlySet<string> = new Set(["test", "[", "[["]);
 const SHELL_WRAPPERS: ReadonlySet<string> = new Set(["sh", "bash", "zsh"]);
-const FD_DUPLICATION = /^\d?>&$/u;
-const FD_NUMBER = /^\d$/u;
-const REDIRECTION_START = /^(?:\d*|&)[<>]/u;
-const NULL_OUTPUT_REDIRECTION = /^[12]?>(?:[>|])?$/u;
 const UNRESOLVED_PATH = /[$`~*?[\]{}]/u;
 
-export function isHarmlessShellSegment(segment: ExecutableCommandSegment, resolveProjectPath: ProjectPathResolver): boolean {
+export function isHarmlessShellSegment(segment: ExecutableCommandSegment, resolveProjectPath: ProjectPathResolver, allowProjectOutput = false): boolean {
   if (segment.hardDenied || segment.dangerous || segment.requiresUserDecision || segment.credentialAccess) {
     return false;
   }
-  const tokens = withoutNullOutputRedirections(tokenizeShellCommand(segment.normalizedText));
-  if (hasFileRedirection(tokens)) {
-    return false;
-  }
-  const commandTokens = withoutFdDuplications(tokens);
-  const [name = "", ...args] = commandTokens;
+  if (!segment.directExecutable || segment.invocation.redirects.some((redirect) => !isHarmlessRedirect(redirect, resolveProjectPath, allowProjectOutput))) return false;
+  const [name = "", ...args] = segment.argv;
   if (name === "set") {
     // Bare `set` prints every shell variable, environment included.
     return args.length > 0;
@@ -45,28 +38,14 @@ export function isHarmlessShellSegment(segment: ExecutableCommandSegment, resolv
   return isProjectScriptRun(name, args, resolveProjectPath);
 }
 
-// `>&2` and `2>&1` duplicate descriptors; remaining file redirections
-// keep the normal write and path checks.
-function hasFileRedirection(tokens: readonly string[]): boolean {
-  return tokens.some((token, index) => (FD_DUPLICATION.test(token) ? !FD_NUMBER.test(tokens[index + 1] ?? "") : REDIRECTION_START.test(token)));
-}
-
-// Ignore only stdout/stderr writes to the literal null sink, not inputs or here-documents.
-function withoutNullOutputRedirections(tokens: readonly string[]): readonly string[] {
-  const kept: string[] = [];
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index] ?? "";
-    if (NULL_OUTPUT_REDIRECTION.test(token) && isNullOutputSink(tokens[index + 1] ?? "")) {
-      index += 1;
-    } else {
-      kept.push(token);
-    }
+function isHarmlessRedirect(redirect: Redirect, resolveProjectPath: ProjectPathResolver, allowProjectOutput: boolean): boolean {
+  const effect = redirectEffect(redirect);
+  if ("error" in effect || effect.fd === 0 || !redirect.operator.includes(">")) return false;
+  if (effect.kind === "file") {
+    return effect.write && !effect.read && !redirect.target.dynamic &&
+      (isNullOutputSink(redirect.target.value) || (allowProjectOutput && isProjectPath(redirect.target.value, resolveProjectPath)));
   }
-  return kept;
-}
-
-function withoutFdDuplications(tokens: readonly string[]): readonly string[] {
-  return tokens.filter((token, index) => !FD_DUPLICATION.test(token) && !(FD_NUMBER.test(token) && FD_DUPLICATION.test(tokens[index - 1] ?? "")));
+  return effect.kind === "copy" || effect.kind === "close" || (effect.kind === "move" && effect.from !== 0);
 }
 
 function isProjectDirectoryChange(args: readonly string[], resolveProjectPath: ProjectPathResolver): boolean {

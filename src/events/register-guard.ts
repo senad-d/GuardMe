@@ -12,12 +12,11 @@ import {
   detectPackageScriptExecutions,
   extractExecutableCommandSegments,
   runsCodeFromInput,
-  tokenizeShellCommand,
   type ExecutableCommandSegment,
   type LocalScriptExecution,
   type PackageScriptExecution,
 } from "../policy/commands.ts";
-import { ASK_BY_RETRY, createPolicyFingerprint, evaluatePolicyRequest, isAgentAutomaticApprovalEligible, scriptFindingDecision } from "../policy/evaluate.ts";
+import { ASK_BY_RETRY, createPolicyFingerprint, evaluatePolicyRequest, hasCommandGlob, isAgentAutomaticApprovalEligible, scriptFindingDecision } from "../policy/evaluate.ts";
 import {
   analyzeInterpreterScript,
   detectInterpreterScriptExecutions,
@@ -204,7 +203,7 @@ export async function evaluateGuardedToolCall(
     }
   }
 
-  const directBlock = await handlePolicyDecision(state, ctx, mapped.request, decision);
+  const directBlock = await handleEvaluatedDecision(state, ctx, mapped, decision);
   if (directBlock) {
     return directBlock;
   }
@@ -261,6 +260,7 @@ async function mapShellToolCallToPolicyRequest(
   cwd: string,
   homeDir: string | undefined,
   shellDirectory: string | undefined,
+  originalCommand?: string,
 ): Promise<ClassifiedShellRequest | { readonly error: string }> {
   const rawCommand = readStringProperty(event.input, "command");
   if (!rawCommand) {
@@ -270,22 +270,15 @@ async function mapShellToolCallToPolicyRequest(
   // path is what gets checked, so scratch under $TMPDIR passes like its path.
   // Names assigned from mktemp resolve to their template path for the same reason.
   const command = expandAssignedPathVariables(expandStableShellVariables(rawCommand, process.env, cwd), process.env, cwd);
-  const commandClassification = classifyShellCommand(command);
+  const original = originalCommand ?? rawCommand;
+  const commandClassification = classifyShellWithProvenance(command, original);
+  const provenance = shellProvenance(commandClassification, command, original);
   const targets = await shellCommandTargets(commandClassification, cwd, homeDir, shellDirectory);
   if ("error" in targets) {
     // Keep an unproven shell operand denied without inventing a checked target.
     return {
-      request: { toolName: event.toolName, action: commandClassification.primaryAction, cwd, command, targets: [], riskHint: "hard-denied" },
-      commandClassification: {
-        ...commandClassification,
-        kind: "hard-denied",
-        risk: "hard-denied",
-        hardDenied: true,
-        dangerous: true,
-        requiresUserDecision: false,
-        reason: targets.error,
-        matchedPatterns: ["unresolved-shell-path"],
-      },
+      request: { toolName: event.toolName, action: commandClassification.primaryAction, cwd, command, ...provenance, targets: [], riskHint: "hard-denied" },
+      commandClassification: unresolvedShellPath(commandClassification, targets.error),
     };
   }
   const trackedPaths = await trackedRemovalTargets(commandClassification, cwd);
@@ -298,6 +291,7 @@ async function mapShellToolCallToPolicyRequest(
       action: commandClassification.primaryAction,
       cwd,
       command,
+      ...provenance,
       targets: targets.targets,
       riskHint: commandClassification.risk,
       ...(trackedPaths.length > 0 ? { trackedPaths } : {}),
@@ -307,6 +301,43 @@ async function mapShellToolCallToPolicyRequest(
     },
     commandClassification,
   };
+}
+
+function unresolvedShellPath(classified: ReturnType<typeof classifyShellCommand>, reason: string): ReturnType<typeof classifyShellCommand> {
+  return { ...classified, kind: "hard-denied", risk: "hard-denied", hardDenied: true, dangerous: true, requiresUserDecision: false, reason, matchedPatterns: ["unresolved-shell-path"] };
+}
+
+function classifyShellWithProvenance(command: string, original: string): ReturnType<typeof classifyShellCommand> {
+  const classified = classifyShellCommand(command);
+  if (command === original || classified.hardDenied) return classified;
+  const submitted = classifyShellCommand(original);
+  if (submitted.inspectionError === "syntax") return { ...submitted, rawCommand: command };
+  return submitted.review ? { ...classified, review: submitted.review } : classified;
+}
+
+function shellProvenance(classified: ReturnType<typeof classifyShellCommand>, command: string, original: string): Pick<PolicyRequest, "originalCommand" | "reviewMode"> {
+  return {
+    ...(original === command ? {} : { originalCommand: original }),
+    ...(classified.review ? { reviewMode: classified.review.mode } : {}),
+  };
+}
+
+type EvaluatedCall = { readonly request: PolicyRequest; readonly commandClassification?: ReturnType<typeof classifyShellCommand> };
+
+function ordinaryDecisionAfterReview(state: GuardMeSessionState, mapped: EvaluatedCall): PolicyDecision {
+  const { reviewMode: _mode, ...request } = mapped.request;
+  const { review: _review, ...classification } = mapped.commandClassification ?? classifyShellCommand(request.command ?? "");
+  return evaluatePolicyRequest({ policy: state.config.config, request, commandClassification: classification, warnedFingerprints: currentWarnedFingerprints(state) });
+}
+
+async function handleEvaluatedDecision(state: GuardMeSessionState, ctx: GuardedToolCallContext, mapped: EvaluatedCall, decision: PolicyDecision): Promise<ToolCallBlockResult | undefined> {
+  const blocked = await handlePolicyDecision(state, ctx, mapped.request, decision);
+  if (blocked || !isInspectionReview(decision)) return blocked;
+  return handlePolicyDecision(state, ctx, mapped.request, ordinaryDecisionAfterReview(state, mapped));
+}
+
+function isInspectionReview(decision: PolicyDecision): boolean {
+  return decision.reasonCode === "inspection-review";
 }
 
 async function handlePolicyDecision(
@@ -357,7 +388,10 @@ async function handleApprovalDecision(
     return block(formatAgentModeBlockReason(request, decision, AGENT_APPROVAL_BLOCK_REASON, AGENT_APPROVAL_NEXT_STEP));
   }
 
-  const rule = approvalRule(request, decision, state.projectTrusted);
+  const review = isInspectionReview(decision);
+  const rule: ApprovalRule = review
+    ? { pattern: "", covers: "uninspected program input for this call only", exact: true, scopes: ["once"] }
+    : approvalRule(request, decision, state.projectTrusted);
   const id = ++approvalEventId;
   approvalEvents?.emit("herdr:blocked", { active: true, id, label: `GuardMe approval: ${request.toolName}`, guard: approvalEventGuard(request, decision, rule) });
   let approval: Awaited<ReturnType<typeof requestApprovalDecision>>;
@@ -369,6 +403,9 @@ async function handleApprovalDecision(
   if (approval.kind === "blocked") {
     recordDecisionGuidance(request, decision, APPROVAL_UNAVAILABLE_NEXT_STEP);
     return block(formatApprovalUnavailableBlockReason(request, decision, approval.reason));
+  }
+  if (review && approval.decision !== "allow-once") {
+    return block("GuardMe did not receive one-call consent for the uninspected program.");
   }
   const persisted = await persistApprovalRuleIfRequested(state, request, approval.decision, decision);
   if (!persisted.saved) {
@@ -466,10 +503,14 @@ async function inspectWriteEditContentBeforeMutation(
   const snippets = await proposedContentSnippets(event, request, contract);
   for (const snippet of snippets) {
     const inspection = extractScriptCommandsFromContent({ path: snippet.path, content: snippet.content });
+    const shellFacts = inspection.commands.some(({ context }) => context === "shell-script" || context === "heredoc-shell")
+      ? analyzeScriptShellFacts(snippet.content, snippet.path ? dirname(resolvePath(request.cwd, snippet.path)) : request.cwd)
+      : undefined;
     const blockResult = await evaluateScriptContentInspection(state, ctx, request, inspection, {
       sourceKind: "script-content",
       sourcePath: snippet.path,
       snippetLabel: snippet.label,
+      ...(shellFacts ? { shellFacts } : {}),
     });
     if (blockResult) {
       return blockResult;
@@ -580,14 +621,15 @@ async function evaluateShellScriptAsCommand(
 ): Promise<ToolCallBlockResult | undefined> {
   const shellFacts = analyzeScriptShellFacts(read.content, dirname(read.path));
   // Names the script assigns once to a literal path read as that path, as in line-by-line inspection.
-  const text = resolveScriptDirnameZero(read.content.replace(/^#![^\n]*/u, ""), dirname(read.path))
+  const original = read.content.replace(/^#![^\n]*/u, "");
+  const text = resolveScriptDirnameZero(original, dirname(read.path))
     .split("\n")
     .map((line, index) => substituteResolvedVariables(line, index + 1, shellFacts.variables))
     .join("\n");
   if (text.trim() === "") {
     return undefined;
   }
-  const mapped = await mapToolCallToPolicyRequest({ toolName: request.toolName, input: { command: text } }, request.cwd, state.homeDir, "bash", request.shellDirectory);
+  const mapped = await mapShellToolCallToPolicyRequest({ toolName: request.toolName, input: { command: text } }, request.cwd, state.homeDir, request.shellDirectory, original);
   if ("error" in mapped) {
     return uninspectableScriptBlock(state, ctx, request, script, script.rawPath, mapped.error);
   }
@@ -618,7 +660,7 @@ async function evaluateShellScriptAsCommand(
       return nestedBlock;
     }
   }
-  const handled = await handlePolicyDecision(state, ctx, mapped.request, decision);
+  const handled = await handleEvaluatedDecision(state, ctx, mapped, decision);
   return handled ? block(`GuardMe blocked local script ${script.rawPath} before execution.\n\n${handled.reason}`) : undefined;
 }
 
@@ -881,7 +923,10 @@ async function evaluateScriptContentInspection(
   }
 
   let shellDirectory = parentRequest.shellDirectory;
-  for (const command of inspection.commands) {
+  const commands = inspection.commands.some(({ context }) => context === "heredoc-shell")
+    ? [...inspection.commands].sort((a, b) => a.lineStart - b.lineStart)
+    : inspection.commands;
+  for (const command of commands) {
     const derived = await scriptCommandPolicyRequest(parentRequest, command, source, state.homeDir, shellDirectory);
     if ("error" in derived) {
       if (source.nestedScriptsOnly) {
@@ -944,7 +989,12 @@ async function scriptLineBlock(
     return "skip";
   }
   const asked = askNowAfterAnApproval(state, derived, decision, source.approvedSegments);
-  const handled = await handleScriptCommandDecision(state, ctx, derived.request, asked, source.approvedSegments);
+  let handled = await handleScriptCommandDecision(state, ctx, derived.request, asked, source.approvedSegments);
+  if (!handled && isInspectionReview(asked)) {
+    const ordinary = ordinaryDecisionAfterReview(state, derived);
+    if (source.allowCommandDefaultDeny && isCommandDefaultDenyDecision(ordinary) && !runsCodeFromInput(derived.request.command ?? "")) return "skip";
+    handled = await handleScriptCommandDecision(state, ctx, derived.request, ordinary, source.approvedSegments);
+  }
   return handled ? block(formatScriptContentBlockReason(source.sourceKind, source.sourcePath, command, handled.reason)) : undefined;
 }
 
@@ -958,7 +1008,7 @@ function askNowAfterAnApproval(
   decision: PolicyDecision,
   approvedSegments: Set<string> | undefined,
 ): PolicyDecision {
-  if (decision.outcome !== "coach" || (approvedSegments?.size ?? 0) === 0 || usesAgentApprovalMode(state)) {
+  if (decision.outcome !== "coach" || isInspectionReview(decision) || (approvedSegments?.size ?? 0) === 0 || usesAgentApprovalMode(state)) {
     return decision;
   }
   const retried = evaluatePolicyRequest({
@@ -980,11 +1030,11 @@ async function handleScriptCommandDecision(
   approvedSegments: Set<string> | undefined,
 ): Promise<ToolCallBlockResult | undefined> {
   const key = `${request.shellDirectory ?? request.cwd}\0${request.command ?? ""}`;
-  if (decision.outcome === "needs-user-decision" && approvedSegments?.has(key)) {
+  if (!isInspectionReview(decision) && decision.outcome === "needs-user-decision" && approvedSegments?.has(key)) {
     return undefined;
   }
   const handled = await handlePolicyDecision(state, ctx, request, decision);
-  if (!handled && decision.outcome === "needs-user-decision") {
+  if (!handled && !isInspectionReview(decision) && decision.outcome === "needs-user-decision") {
     approvedSegments?.add(key);
   }
   return handled;
@@ -997,7 +1047,10 @@ function trackedDirectoryChange(command: ExtractedScriptCommand, request: Policy
   if (!facts?.topLevelLines.has(command.lineStart) || command.lineStart !== command.lineEnd) {
     return undefined;
   }
-  const [name, operand, ...rest] = tokenizeShellCommand(request.command ?? "");
+  const segments = extractExecutableCommandSegments(request.command ?? "");
+  const [segment] = segments;
+  if (segments.length !== 1 || !segment?.directExecutable) return undefined;
+  const [name, operand, ...rest] = segment.argv;
   if (name !== "cd" || !operand || operand.startsWith("-") || rest.length > 0) {
     return undefined;
   }
@@ -1328,19 +1381,18 @@ async function scriptCommandPolicyRequest(
 ): Promise<ClassifiedShellRequest | { readonly error: string }> {
   const dirnameResolved = source.scriptDirectory ? resolveScriptDirnameZero(command.command, source.scriptDirectory) : command.command;
   const commandText = source.shellFacts ? substituteResolvedVariables(dirnameResolved, command.lineStart, source.shellFacts.variables) : dirnameResolved;
-  const commandClassification = classifyShellCommand(commandText);
+  const commandClassification = classifyShellWithProvenance(commandText, command.command);
   const targets = await shellCommandTargets(commandClassification, parentRequest.cwd, homeDir, shellDirectory);
-  if ("error" in targets) {
-    return targets;
-  }
+  const classified = "error" in targets ? unresolvedShellPath(commandClassification, targets.error) : commandClassification;
   return {
     request: {
       toolName: parentRequest.toolName,
       action: commandClassification.primaryAction,
       cwd: parentRequest.cwd,
       command: commandText,
+      ...shellProvenance(commandClassification, commandText, command.command),
       targets: [
-        ...targets.targets,
+        ...("error" in targets ? [] : targets.targets),
         { kind: "tool", raw: `${source.sourceKind}:${source.sourcePath ?? source.snippetLabel}:${command.lineStart}:${command.preview}` },
       ],
       riskHint: commandClassification.risk,
@@ -1353,7 +1405,7 @@ async function scriptCommandPolicyRequest(
       ...(parentRequest.scratchRoots ? { scratchRoots: parentRequest.scratchRoots } : {}),
       ...(shellDirectory ? { shellDirectory } : {}),
     },
-    commandClassification,
+    commandClassification: classified,
   };
 }
 
@@ -1448,6 +1500,9 @@ export async function persistApprovalRuleIfRequested(
     return { saved: true, reason: "No persistent rule requested.", persistedTo: "none" };
   }
 
+  const refusal = persistenceRefusal(request, policyDecision);
+  if (refusal) return { saved: false, persistedTo: "none", reason: refusal };
+
   let scope: "global" | "session" | "local" = "local";
   if (userDecision.endsWith("global")) {
     scope = "global";
@@ -1485,6 +1540,16 @@ export async function persistApprovalRuleIfRequested(
     reason: result.reason ?? (result.saved ? "Saved GuardMe policy rule." : "Unable to save GuardMe policy rule."),
     persistedTo: ({ global: "global-yaml", local: "local-yaml", session: "session" } as const)[scope],
   };
+}
+
+function persistenceRefusal(request: PolicyRequest, decision: PolicyDecision): string | undefined {
+  if (isInspectionReview(decision)) return "Inspection review is only available as consent for this call.";
+  const pattern = decision.suggestedCommandRule ?? request.command;
+  const patterns = [pattern, ...(decision.additionalCommandRules ?? [])];
+  if (patterns.some((exact) => exact && !hasCommandGlob(exact) && exact.trim() !== exact.trim().replaceAll(/\s+/gu, " "))) {
+    return "GuardMe cannot save this exact command without changing its spelling. Use allow once or add a faithful exact rule manually.";
+  }
+  return undefined;
 }
 
 /** Picks up a rule another agent or the user saved while this session runs. */
@@ -1767,6 +1832,9 @@ async function shellCommandTargets(
   homeDir: string | undefined,
   baseDirectory?: string,
 ): Promise<{ readonly targets: readonly PathTarget[] } | { readonly error: string }> {
+  if (commandClassification.pathAccesses.some(({ unresolvedRedirect }) => unresolvedRedirect)) {
+    return { error: "GuardMe could not safely resolve a shell redirect filename." };
+  }
   const normalized = await normalizeTargets(commandClassification.targetPaths, cwd, homeDir, true, baseDirectory);
   if ("error" in normalized) {
     return normalized;
@@ -1876,10 +1944,10 @@ async function protectedMutationTargetDescendants(action: PolicyAction, target: 
 function protectedShellDiscoveryTargets(segments: readonly ExecutableCommandSegment[]): readonly PathTarget[] {
   const protectedTargets: PathTarget[] = [];
   for (const segment of segments) {
-    if (segment.commandName !== "find") {
+    if (basename(segment.argv[0] ?? "").toLowerCase() !== "find") {
       continue;
     }
-    const pattern = shellFindPattern(segment.originalText) ?? shellFindPattern(segment.normalizedText);
+    const pattern = shellFindPattern(segment.argv);
     if (pattern && isCredentialLikeDiscoveryPattern(pattern)) {
       protectedTargets.push({ kind: "path", raw: pattern, discovery: true, action: segment.action });
     }
@@ -1887,8 +1955,7 @@ function protectedShellDiscoveryTargets(segments: readonly ExecutableCommandSegm
   return protectedTargets;
 }
 
-function shellFindPattern(command: string): string | undefined {
-  const tokens = tokenizeShellCommand(command);
+function shellFindPattern(tokens: readonly string[]): string | undefined {
   const findIndex = tokens.findIndex((token) => basename(token).toLowerCase() === "find");
   if (findIndex < 0) {
     return undefined;

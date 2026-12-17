@@ -3,7 +3,7 @@ import { basename, relative, resolve } from "node:path";
 
 import type { MergedGuardMePolicyConfig, SourcedGuardMePathRule } from "../config/merge-policy.ts";
 import type { ExecutableCommandSegment } from "./commands.ts";
-import { tokenizeShellCommand } from "./commands.ts";
+import { splitGrepArgs } from "./grep-args.ts";
 import { isPathInside } from "./paths.ts";
 
 // Reads are open across the system, so a recursive content search rooted
@@ -28,17 +28,15 @@ export function recursiveSearchRoots(segments: readonly ExecutableCommandSegment
     if (!GREP_FAMILY.has(command)) {
       continue;
     }
-    const args = tokenizeShellCommand(segment.originalText).slice(1);
+    const args = segment.argv.slice(1);
+    const endOfOptions = args.indexOf("--");
     const isRg = command === "rg";
-    if (!isRg && !args.some(isGrepRecursiveFlag)) {
-      continue;
-    }
-    const includesHidden = !isRg || args.some((arg) => RG_HIDDEN_FLAGS.has(arg));
-    for (const access of segment.classification.pathAccesses) {
-      if (access.action === "read") {
-        roots.push({ raw: access.rawPath, includesHidden });
-      }
-    }
+    const { operands, nonPathIndexes } = splitGrepArgs(args, isRg);
+    const flags = args.filter((_arg, index) => (endOfOptions < 0 || index < endOfOptions) && !nonPathIndexes.has(index));
+    if (!isRg && !flags.some(isGrepRecursiveFlag)) continue;
+    const includesHidden = !isRg || flags.some((arg) => RG_HIDDEN_FLAGS.has(arg));
+    const paths = operands.length === 0 ? ["."] : operands.filter((operand) => operand !== "-");
+    for (const raw of paths) roots.push({ raw, includesHidden });
   }
   return roots;
 }
