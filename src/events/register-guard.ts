@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Dirent } from "node:fs";
-import { glob, readFile, readdir, stat } from "node:fs/promises";
+import { glob, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 
@@ -12,12 +12,13 @@ import {
   detectLocalScriptExecutions,
   detectPackageScriptExecutions,
   extractExecutableCommandSegments,
+  resolveInitialShellProgram,
   runsCodeFromInput,
   type ExecutableCommandSegment,
   type LocalScriptExecution,
   type PackageScriptExecution,
 } from "../policy/commands.ts";
-import { ASK_BY_RETRY, createPolicyFingerprint, evaluatePolicyRequest, hasCommandGlob, isAgentAutomaticApprovalEligible, scriptFindingDecision } from "../policy/evaluate.ts";
+import { ASK_BY_RETRY, createPolicyFingerprint, evaluatePolicyRequest, isAgentAutomaticApprovalEligible, scriptFindingDecision, type EvaluatePolicyRequestOptions } from "../policy/evaluate.ts";
 import {
   analyzeInterpreterScript,
   detectInterpreterScriptExecutions,
@@ -26,7 +27,7 @@ import {
   type InterpreterScriptExecution,
 } from "../policy/interpreter-scripts.ts";
 import { agreesWithPiPath, expandStableShellVariables, isPathInside, isProcessEnvironmentSearchRoot, normalizePolicyPath, pathTargetFromNormalizedPath, resolveScriptDirnameZero } from "../policy/paths.ts";
-import { nativeExecutableTokens, sessionScratchRoots, trackedRemovalTargets, verifyHomeFormatter } from "../policy/shell-target-facts.ts";
+import { nativeExecutableTokens, sessionScratchRoots, trackedRemovalTargets } from "../policy/shell-target-facts.ts";
 import { analyzeScriptShellFacts, substituteResolvedVariables, type ScriptShellFacts } from "../policy/script-variables.ts";
 import { expandAssignedPathVariables } from "../policy/temp-variables.ts";
 import { isHiddenBelow, recursiveSearchRoots, type RecursiveSearchRoot } from "../policy/recursive-search.ts";
@@ -39,7 +40,7 @@ import {
   type ScriptContentExtractionResult,
 } from "../policy/script-content.ts";
 import { loadGuardMeConfig, policyFilesSignature } from "../config/load-config.ts";
-import { type ApprovalRule, approvalRule, persistUserDecisionRule } from "../config/write-policy.ts";
+import { type ApprovalRule, approvalRule, commandApprovalPersistenceRefusal, persistUserDecisionRule } from "../config/write-policy.ts";
 import { type PersistedDecisionTarget, appendAutomaticDecisionRecord, appendDecisionRecord, appendWarningRecord } from "../state/warnings.ts";
 import {
   APPROVAL_UNAVAILABLE_NEXT_STEP,
@@ -141,6 +142,8 @@ interface ScriptContentInspectionOptions extends ScriptInspectionSource {
   readonly allowCommandDefaultDeny?: boolean;
   /** Scripts already inspected in this chain; set when scripts it runs must be inspected too. */
   readonly visitedScripts?: Set<string>;
+  /** Package manifests and named scripts currently on the Node lookup chain. */
+  readonly visitedPackageScripts?: Set<string>;
   /** Segments the user already allowed in this tool call (shell directory + command); asked once per call. */
   readonly approvedSegments?: Set<string>;
 }
@@ -270,11 +273,14 @@ async function mapShellToolCallToPolicyRequest(
   // The shell expands these from the agent's own environment; the literal
   // path is what gets checked, so scratch under $TMPDIR passes like its path.
   // Names assigned from mktemp resolve to their template path for the same reason.
-  const command = expandAssignedPathVariables(expandStableShellVariables(rawCommand, process.env, cwd), process.env, cwd);
+  const outerCommand = event.toolName === "bash" && originalCommand === undefined && shellDirectory === undefined;
+  const literalProgram = outerCommand && !process.env.BASH_ENV && !process.env.ENV
+    ? resolveInitialShellProgram(rawCommand, (name, loopVariable) => resolveOuterShellScalar(name, loopVariable, cwd))
+    : undefined;
+  const command = expandAssignedPathVariables(expandStableShellVariables(literalProgram ?? rawCommand, process.env, cwd), process.env, cwd);
   const original = originalCommand ?? rawCommand;
-  const verifiedFormatter = event.toolName === "bash" && originalCommand === undefined && shellDirectory === undefined &&
-    command === rawCommand && await verifyHomeFormatter(command);
-  const commandClassification = classifyShellWithProvenance(command, original, verifiedFormatter);
+  // Waive review only for the operand resolved above, not for other input in the call.
+  const commandClassification = classifyShellWithProvenance(command, literalProgram ?? original);
   const provenance = shellProvenance(commandClassification, command, original);
   const targets = await shellCommandTargets(commandClassification, cwd, homeDir, shellDirectory);
   if ("error" in targets) {
@@ -310,8 +316,17 @@ function unresolvedShellPath(classified: ReturnType<typeof classifyShellCommand>
   return { ...classified, kind: "hard-denied", risk: "hard-denied", hardDenied: true, dangerous: true, requiresUserDecision: false, reason, matchedPatterns: ["unresolved-shell-path"] };
 }
 
-function classifyShellWithProvenance(command: string, original: string, verifiedHomeFormatter = false): ReturnType<typeof classifyShellCommand> {
-  const classified = classifyShellCommand(command, undefined, verifiedHomeFormatter);
+function resolveOuterShellScalar(name: string, loopVariable: boolean, cwd: string): string | undefined {
+  const reference = `$${name}`;
+  const stable = expandStableShellVariables(reference, process.env, cwd);
+  if (stable !== reference) return stable;
+  // Before any preceding Bash command, an unexported loop variable in the inner program
+  // has no value in the outer shell. An inherited variable is not assumed safe.
+  return loopVariable && !Object.hasOwn(process.env, name) ? "" : undefined;
+}
+
+function classifyShellWithProvenance(command: string, original: string): ReturnType<typeof classifyShellCommand> {
+  const classified = classifyShellCommand(command);
   if (command === original || classified.hardDenied) return classified;
   const submitted = classifyShellCommand(original);
   if (submitted.inspectionError === "syntax") return { ...submitted, rawCommand: command };
@@ -330,13 +345,22 @@ type EvaluatedCall = { readonly request: PolicyRequest; readonly commandClassifi
 function ordinaryDecisionAfterReview(state: GuardMeSessionState, mapped: EvaluatedCall, packageDefaultsAfterInputReview = false): PolicyDecision {
   const { reviewMode: _mode, ...request } = mapped.request;
   const { review: _review, ...classification } = mapped.commandClassification ?? classifyShellCommand(request.command ?? "");
-  return evaluatePolicyRequest({
+  const options = {
     policy: state.config.config,
     request,
     commandClassification: classification,
     warnedFingerprints: currentWarnedFingerprints(state),
     packageDefaultsAfterInputReview,
-  });
+  };
+  // The user is already at the dialog. A separate approval still needs its own
+  // answer, but shouldn't spend this call's input consent on another coaching turn.
+  return promptWithoutCoaching(options, evaluatePolicyRequest(options));
+}
+
+function promptWithoutCoaching(options: EvaluatePolicyRequestOptions, decision: PolicyDecision): PolicyDecision {
+  if (decision.outcome !== "coach") return decision;
+  const retried = evaluatePolicyRequest({ ...options, warnedFingerprints: new Set([...(options.warnedFingerprints ?? []), decision.fingerprint]) });
+  return retried.outcome === "needs-user-decision" ? retried : decision;
 }
 
 async function handleEvaluatedDecision(state: GuardMeSessionState, ctx: GuardedToolCallContext, mapped: EvaluatedCall, decision: PolicyDecision): Promise<ToolCallBlockResult | undefined> {
@@ -980,15 +1004,17 @@ async function scriptLineBlock(
   command: ExtractedScriptCommand,
   source: ScriptContentInspectionOptions,
 ): Promise<ToolCallBlockResult | "skip" | undefined> {
-  if (source.nestedScriptsOnly) {
-    return undefined;
-  }
-  const decision = evaluatePolicyRequest({
+  const decision = source.nestedScriptsOnly ? undefined : evaluatePolicyRequest({
     policy: state.config.config,
     request: derived.request,
     commandClassification: derived.commandClassification,
     warnedFingerprints: currentWarnedFingerprints(state),
   });
+  if (decision?.outcome !== "deny" && (source.visitedScripts || source.visitedPackageScripts) && derived.request.command) {
+    const nested = await inspectNestedNodePackageScripts(state, ctx, derived.request, source.visitedPackageScripts);
+    if (nested) return nested;
+  }
+  if (!decision) return undefined;
   // Package scripts may run tools without an allow rule, but not a shell or interpreter fed piped or downloaded code.
   if (source.allowCommandDefaultDeny && isCommandDefaultDenyDecision(decision) && !runsCodeFromInput(derived.request.command ?? "")) {
     return "skip";
@@ -1016,13 +1042,12 @@ function askNowAfterAnApproval(
   if (decision.outcome !== "coach" || isInspectionReview(decision) || (approvedSegments?.size ?? 0) === 0 || usesAgentApprovalMode(state)) {
     return decision;
   }
-  const retried = evaluatePolicyRequest({
+  return promptWithoutCoaching({
     policy: state.config.config,
     request: derived.request,
     commandClassification: derived.commandClassification,
-    warnedFingerprints: new Set([...currentWarnedFingerprints(state), decision.fingerprint]),
-  });
-  return retried.outcome === "needs-user-decision" ? retried : decision;
+    warnedFingerprints: currentWarnedFingerprints(state),
+  }, decision);
 }
 
 // The same segment from the same shell directory asks once per tool call:
@@ -1231,13 +1256,63 @@ async function readInspectableScriptContent(
   }
 }
 
+async function inspectNestedNodePackageScripts(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  request: PolicyRequest,
+  visitedScripts: Set<string> | undefined,
+): Promise<ToolCallBlockResult | undefined> {
+  for (const script of detectPackageScriptExecutions(request.command ?? "")) {
+    if (script.packageManager !== "node") continue;
+    const blocked = await inspectPackageScriptBeforeExecution(state, ctx, request, script, visitedScripts);
+    if (blocked) return blocked;
+  }
+  return undefined;
+}
+
 async function inspectPackageScriptBeforeExecution(
   state: GuardMeSessionState,
   ctx: GuardedToolCallContext,
   request: PolicyRequest,
   script: PackageScriptExecution,
+  visitedScripts: Set<string> = new Set(),
 ): Promise<ToolCallBlockResult | undefined> {
-  const normalized = await normalizeTargets([script.rawPath], request.cwd, state.homeDir, true);
+  if (script.packageManager !== "node") {
+    const result = await inspectPackageScriptAt(state, ctx, request, script, visitedScripts);
+    return result === "missing" ? undefined : result;
+  }
+
+  // Node searches from its working directory up to the nearest package.json.
+  // Don't inspect an unrelated manifest if the call changes directories dynamically.
+  if (script.changesDirectory || request.targets.some((target) => target.kind === "path" && target.directoryChange)) {
+    return block("GuardMe cannot bind node --run to a package.json when the command changes directories. Run it from the intended working directory.");
+  }
+  let project: string;
+  let directory: string;
+  try {
+    project = await realpath(request.cwd);
+    directory = request.shellDirectory ? await realpath(request.shellDirectory) : project;
+  } catch (error) {
+    return block(`GuardMe could not resolve the working directory for node --run: ${formatPathResolutionError(error)}.`);
+  }
+  while (isPathInside(project, directory)) {
+    const result = await inspectPackageScriptAt(state, ctx, request, script, visitedScripts, directory);
+    if (result !== "missing") return result;
+    if (directory === project) break;
+    directory = dirname(directory);
+  }
+  return block("GuardMe could not find a package.json for node --run within the project.");
+}
+
+async function inspectPackageScriptAt(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  request: PolicyRequest,
+  script: PackageScriptExecution,
+  visitedScripts: Set<string>,
+  directory?: string,
+): Promise<ToolCallBlockResult | "missing" | undefined> {
+  const normalized = await normalizeTargets([script.rawPath], request.cwd, state.homeDir, true, directory);
   if ("error" in normalized) {
     const synthetic = packageScriptUninspectableRequest(request, script, script.rawPath, normalized.error);
     const decision = evaluatePolicyRequest({
@@ -1249,9 +1324,7 @@ async function inspectPackageScriptBeforeExecution(
   }
 
   const packageJsonTarget = normalized.targets[0];
-  if (!packageJsonTarget) {
-    return undefined;
-  }
+  if (!packageJsonTarget) return "missing";
 
   // Package scripts run in their package directory while GuardMe resolves their
   // paths against this project, so a package outside it keeps the boundary like cd.
@@ -1273,9 +1346,7 @@ async function inspectPackageScriptBeforeExecution(
   }
 
   const content = await readInspectablePackageJsonContent(packageJsonTarget, script);
-  if ("missing" in content) {
-    return undefined;
-  }
+  if ("missing" in content) return "missing";
 
   if ("error" in content) {
     const synthetic = packageScriptUninspectableRequest(request, script, packageJsonTarget.raw, content.error);
@@ -1288,27 +1359,28 @@ async function inspectPackageScriptBeforeExecution(
     return handled ?? block(content.error);
   }
 
-  const inspection = extractScriptCommandsFromContent({
-    path: packageJsonTarget.canonicalPath ?? packageJsonTarget.absolutePath ?? script.rawPath,
-    content: content.content,
-  });
-  const scopedInspection = packageScriptInspection(inspection, script.scriptName);
-  if (!scopedInspection.commandBearing) {
-    return undefined;
+  const path = packageJsonTarget.canonicalPath ?? packageJsonTarget.absolutePath ?? script.rawPath;
+  const inspection = extractScriptCommandsFromContent({ path, content: content.content });
+  const scopedInspection = packageScriptInspection(inspection, script);
+  if (!scopedInspection.commandBearing) return undefined;
+  const key = `package:\0${path}\0${script.scriptName}`;
+  if (visitedScripts.has(key) || visitedScripts.size >= MAX_NESTED_SCRIPTS) {
+    return block("GuardMe could not inspect a recursive or deeply nested package script invocation.");
   }
-
-  const blockResult = await evaluateScriptContentInspection(state, ctx, request, scopedInspection, {
-    sourceKind: "local-script",
-    sourcePath: script.rawPath,
-    snippetLabel: script.invocation,
-    shellHint: true,
-    allowCommandDefaultDeny: true,
-  });
-  if (blockResult) {
-    return blockResult;
+  visitedScripts.add(key);
+  try {
+    const scriptRequest = { ...request, shellDirectory: dirname(packageJsonTarget.absolutePath ?? path) };
+    return await evaluateScriptContentInspection(state, ctx, scriptRequest, scopedInspection, {
+      sourceKind: "local-script",
+      sourcePath: script.rawPath,
+      snippetLabel: script.invocation,
+      shellHint: true,
+      allowCommandDefaultDeny: true,
+      visitedPackageScripts: visitedScripts,
+    });
+  } finally {
+    visitedScripts.delete(key);
   }
-
-  return undefined;
 }
 
 async function readInspectablePackageJsonContent(
@@ -1353,13 +1425,15 @@ async function readInspectablePackageJsonContent(
 
 function packageScriptInspection(
   inspection: ScriptContentExtractionResult,
-  scriptName: string,
+  script: PackageScriptExecution,
 ): ScriptContentExtractionResult {
   if (inspection.uninspectable) {
     return inspection;
   }
 
-  const scriptNames = packageScriptNames(scriptName);
+  // Unlike npm, Node does not run pre/post lifecycle scripts.
+  const { scriptName, packageManager } = script;
+  const scriptNames = packageManager === "node" ? new Set([scriptName]) : packageScriptNames(scriptName);
   const commands = inspection.commands.filter((command) => {
     const extractedName = packageJsonScriptName(command);
     return extractedName ? scriptNames.has(extractedName) : false;
@@ -1373,7 +1447,7 @@ function packageScriptNames(scriptName: string): ReadonlySet<string> {
 }
 
 function packageJsonScriptName(command: ExtractedScriptCommand): string | undefined {
-  const match = /^package\.json script '(.+)'$/u.exec(command.label);
+  const match = /^package\.json script '(.+)'$/su.exec(command.label);
   return match?.[1];
 }
 
@@ -1505,7 +1579,9 @@ export async function persistApprovalRuleIfRequested(
     return { saved: true, reason: "No persistent rule requested.", persistedTo: "none" };
   }
 
-  const refusal = persistenceRefusal(request, policyDecision);
+  const refusal = isInspectionReview(policyDecision)
+    ? "Inspection review is only available as consent for this call."
+    : commandApprovalPersistenceRefusal(request, policyDecision);
   if (refusal) return { saved: false, persistedTo: "none", reason: refusal };
 
   let scope: "global" | "session" | "local" = "local";
@@ -1545,16 +1621,6 @@ export async function persistApprovalRuleIfRequested(
     reason: result.reason ?? (result.saved ? "Saved GuardMe policy rule." : "Unable to save GuardMe policy rule."),
     persistedTo: ({ global: "global-yaml", local: "local-yaml", session: "session" } as const)[scope],
   };
-}
-
-function persistenceRefusal(request: PolicyRequest, decision: PolicyDecision): string | undefined {
-  if (isInspectionReview(decision)) return "Inspection review is only available as consent for this call.";
-  const pattern = decision.suggestedCommandRule ?? request.command;
-  const patterns = [pattern, ...(decision.additionalCommandRules ?? [])];
-  if (patterns.some((exact) => exact && !hasCommandGlob(exact) && exact.trim() !== exact.trim().replaceAll(/\s+/gu, " "))) {
-    return "GuardMe cannot save this exact command without changing its spelling. Use allow once or add a faithful exact rule manually.";
-  }
-  return undefined;
 }
 
 /** Picks up a rule another agent or the user saved while this session runs. */

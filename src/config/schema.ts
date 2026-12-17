@@ -10,7 +10,6 @@ import {
   isPolicyAction,
 } from "../policy/action.ts";
 
-import { HOME_RUSTFMT } from "../policy/commands.ts";
 import { OS_TEMP_ROOT_PATTERNS } from "./os-temp-patterns.ts";
 import { TOOL_LOCATION_PATTERNS } from "./tool-location-patterns.ts";
 
@@ -352,7 +351,6 @@ export function createBuiltInDefaultPolicy(): GuardMePolicyConfig {
       { pattern: "rake *", reason: "Common project rake command." },
       { pattern: "rustc *", reason: "Common project rustc command." },
       { pattern: "rustfmt *", reason: "Rust toolchain formatter." },
-      { pattern: `${HOME_RUSTFMT} --check *`, reason: "Check formatting with the verified stable Rust toolchain formatter." },
       { pattern: "cargo-clippy *", reason: "Rust toolchain linter." },
       { pattern: "clippy-driver *", reason: "Rust toolchain linter." },
       { pattern: "mypy *", reason: "Common project mypy command." },

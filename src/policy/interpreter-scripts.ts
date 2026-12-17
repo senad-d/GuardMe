@@ -115,8 +115,8 @@ function interpreterExecutionsFromTokens(tokens: readonly string[], source: Prog
   }
   const args = tokens.slice(1);
   const multiFile = source.kind === "other" && MULTI_FILE_FLAGS.has(source.option);
-  if (source.kind === "inline" || source.kind === "stdin" || source.kind === "shell" || source.kind === "error") return [];
-  if (source.kind === "none") return [];
+  if (source.kind === "inline" || source.kind === "stdin" || source.kind === "shell" || source.kind === "error" || source.kind === "review") return [];
+  if (source.kind === "none" || source.kind === "package-script") return [];
   if (source.kind === "other" && !multiFile) return [];
   if (source.kind === "unrecognized" && args.some((arg) => INLINE_OPTIONS.has(arg) && isInlineOption(arg, language))) return [];
   const positionals = source.kind === "file" ? [source.word.value] : scriptPositionals(args, interpreter);

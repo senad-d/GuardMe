@@ -179,6 +179,35 @@ test(name("R25.3", "empty shell and inline operands are distinct from missing re
   }
 });
 
+test("Node print mode does not hide any literal eval operand", () => {
+  for (const [command, code] of [
+    ["node -p -e 'process.env'", ["process.env"]],
+    ["node -pe 'process.env'", ["process.env"]],
+    ["node --print --eval='process.env'", ["process.env"]],
+    ["node -e 'console.log(1)' -e 'console.log(process.env)'", ["console.log(1)", "console.log(process.env)"]],
+    ["node -p 'process.env'", ["process.env"]],
+  ]) {
+    const { result, events } = observe(command);
+    assert.equal(result.hardDenied, true, command);
+    assert.deepEqual(events, code.map((text) => ["inline", text]), command);
+  }
+  assert.deepEqual(observe("node -p -e '1' -- -e 'not code'").events, [["inline", "1"]]);
+});
+
+test("common runtime options preserve file selection or print and exit", () => {
+  for (const options of ["--experimental-vm-modules", "--watch", "--inspect", "--inspect=localhost:9229", "--new-flag", "--new-flag=example"]) {
+    const command = `node ${options} sample.js`;
+    assert.deepEqual(detectInterpreterScriptExecutions(command).map(({ rawPath }) => rawPath), ["sample.js"], command);
+    assert.equal(classifyShellCommand(command).inspectionError, undefined, command);
+  }
+  for (const command of ["ruby -v", "php -v"]) {
+    assert.equal(classifyShellCommand(command).inspectionError, undefined, command);
+    assert.equal(runsCodeFromInput(command), false, command);
+  }
+  const ambiguous = classifyShellCommand("node -Z sample.js");
+  assert.deepEqual([ambiguous.hardDenied, ambiguous.review?.mode], [false, "once"]);
+});
+
 test(name("R25.4", "attached and separated source positions exclude option-like script arguments"), () => {
   for (const command of ["node --eval='// label  two' extra", "node --eval '// label  two' extra"]) {
     assert.deepEqual(observe(command).events, [["inline", "// label  two"]]);
@@ -190,10 +219,10 @@ test(name("R25.4", "attached and separated source positions exclude option-like 
   }
 });
 
-test(name("R25.5", "recognized option values are consumed, and unknown arity fails closed"), () => {
+test(name("R25.5", "recognized option values are consumed, and a dynamic option fails closed"), () => {
   const known = observe("python3 --check-hash-based-pycs always -W default -c '# label'");
   assert.deepEqual([known.events, known.result.inspectionError], [[["inline", "# label"]], undefined]);
-  const command = "python3 --unknown-label option-value -c '# label'";
+  const command = 'python3 "$FLAG" option-value -c "# label"';
   const unknown = observe(command);
   assert.deepEqual([unknown.events, unknown.result.inspectionError, unknown.result.hardDenied], [[], "source", true]);
   assert.deepEqual(detectInterpreterScriptExecutions(command), []);

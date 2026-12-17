@@ -17,7 +17,7 @@ import {
 } from "./action.ts";
 import {
   UNRESOLVED_REDIRECT_REASON,
-  commandDenySeparatorSpelling,
+  commandSeparatorSpelling,
   commandHasMultipleShellSegments,
   commandRuleMatchCandidates,
   commandSegmentRuleMatchCandidates,
@@ -79,6 +79,10 @@ export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): Po
   const command = options.commandClassification ?? (request.command ? classifyShellCommand(request.command) : undefined);
   const ordinary = evaluateOrdinaryPolicyRequest(options, command);
   if (ordinary.outcome === "deny" || (!command?.review && request.reviewMode !== "once")) return ordinary;
+  if (command?.review?.checksVisibleCode && ordinary.outcome !== "allow" && ordinary.matchedRules.some(({ category }) => category === "dangerousCommands")) {
+    // One-call consent for unknown bytes must not replace a danger decision on visible program text.
+    return denyDecision(request, ordinary.risk, `${ordinary.reason} Provide literal, inspectable program input for this command.`, ordinary.matchedRules, true);
+  }
   return inspectionReviewDecision(request, command?.review?.reason, options.warnedFingerprints);
 }
 
@@ -105,7 +109,7 @@ function evaluateOrdinaryPolicyRequest(options: EvaluatePolicyRequestOptions, co
     return identityDenial;
   }
 
-  const commandDeny = firstMatchingCommandDeny(policy.denyCommands, commandCandidates);
+  const commandDeny = firstMatchingCommandRuleForCandidates(policy.denyCommands, commandCandidates);
   if (commandDeny) {
     return denyDecision(request, "medium", commandDeny.reason ?? `Command denied by ${commandDeny.source.kind} policy.`, [matchedRule(commandDeny)], false);
   }
@@ -236,8 +240,7 @@ function evaluateCommandSegments(options: EvaluatePolicyRequestOptions, command:
     return allowDecision(request, wholeCommandAllow.reason ?? `Command allowed exactly by ${wholeCommandAllow.source.kind} policy.`, [matchedRule(wholeCommandAllow)]);
   }
 
-  const verifiedHomeFormatter = command?.verifiedHomeFormatter === true && command.rawCommand === commandText;
-  const segments = extractExecutableCommandSegments(commandText, verifiedHomeFormatter);
+  const segments = extractExecutableCommandSegments(commandText);
   if (segments.length === 0) {
     return allowDecision(request, "No executable shell segment was found.", []);
   }
@@ -299,7 +302,7 @@ function evaluateCommandSegment(
   const exactAllow = firstMatchingExactSegmentCommandRule(policy.allowCommands, segment);
   const { wildcardOnlyCandidate } = segment;
   const wildcardOrExactAllow = firstMatchingCommandRuleForCandidates(policy.allowCommands, segment.allowCandidates)
-    ?? (wildcardOnlyCandidate ? policy.allowCommands.find((rule) => hasCommandGlob(rule.pattern) && commandRuleMatchesCandidates(rule, [wildcardOnlyCandidate])) : undefined);
+    ?? (wildcardOnlyCandidate ? firstMatchingCommandRuleForCandidates(policy.allowCommands, [wildcardOnlyCandidate], hasCommandGlob) : undefined);
   const trackedRemoval = trackedRemovalTarget(segment, request.trackedPaths);
   const runnerVariable = runnerVariableAssignment(segment);
   // Checked output can waive mutation-only risk, not indirect file access from a config or derived filename.
@@ -1241,18 +1244,13 @@ function firstMatchingExactWholeCommandAllowRule(
 function firstMatchingCommandRuleForCandidates(
   rules: readonly SourcedGuardMeRule[],
   candidates: readonly string[],
+  acceptsPattern: (pattern: string) => boolean = () => true,
 ): SourcedGuardMeRule | undefined {
-  return rules.find((rule) => commandRuleMatchesCandidates(rule, candidates));
-}
-
-function firstMatchingCommandDeny(rules: readonly SourcedGuardMeRule[], candidates: readonly string[]): SourcedGuardMeRule | undefined {
-  const separatorSpellings = candidates.map(commandDenySeparatorSpelling);
+  const spellings = candidates.map(commandSeparatorSpelling);
   return rules.find(({ pattern }) => {
-    const exactSpelling = commandGlobToRegExp(pattern);
-    if (candidates.some((candidate) => exactSpelling.test(normalizeCommandText(candidate)))) return true;
-    const separatorPattern = commandDenySeparatorSpelling(pattern);
-    const compatible = separatorPattern === pattern.trim() ? exactSpelling : commandGlobToRegExp(separatorPattern);
-    return separatorSpellings.some((candidate) => compatible.test(candidate));
+    if (!acceptsPattern(pattern)) return false;
+    const regex = commandGlobToRegExp(commandSeparatorSpelling(pattern));
+    return spellings.some((candidate) => regex.test(candidate));
   });
 }
 
@@ -1260,12 +1258,7 @@ function firstMatchingExactCommandRuleForCandidates(
   rules: readonly SourcedGuardMeRule[],
   candidates: readonly string[],
 ): SourcedGuardMeRule | undefined {
-  return rules.find((rule) => !hasCommandGlob(rule.pattern) && commandRuleMatchesCandidates(rule, candidates));
-}
-
-function commandRuleMatchesCandidates(rule: SourcedGuardMeRule, candidates: readonly string[]): boolean {
-  const regex = commandGlobToRegExp(rule.pattern);
-  return candidates.some((candidate) => regex.test(normalizeCommandText(candidate)));
+  return firstMatchingCommandRuleForCandidates(rules, candidates, (pattern) => !hasCommandGlob(pattern));
 }
 
 function commandSegmentRequiresExactAllow(

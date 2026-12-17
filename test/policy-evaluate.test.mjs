@@ -1612,7 +1612,7 @@ test("inspecting heredoc stdin does not review interpreter startup settings", ()
 });
 
 test("unresolved home-relative tools stay denied even with command grants", () => {
-  const literalPath = "~/tools/label-tool report";
+  const literalPath = "~/$DIR/label-tool report";
   for (const pattern of ["label-tool *", "label-tool report", literalPath]) {
     const decision = boundaryDecision(literalPath, { allowCommands: [{ pattern }] });
     assert.deepEqual([decision.outcome, decision.risk], ["deny", "hard-denied"], pattern);
@@ -1675,14 +1675,14 @@ test("shell boundaries rework: R23 quoted denies ignore inter-word separators on
     const decision = boundaryDecision(command, { denyCommands: [{ pattern, reason }], allowCommands: [exactCommand(command)] });
     assert.equal(decision.outcome, "allow", command);
   }
-  const decision = boundaryDecision("label-tool\t'one  two' ''", { allowCommands: [exactCommand(pattern)] }, { requiresExactCommandAllow: true });
+  const decision = boundaryDecision("label-tool\t'one two' ''", { allowCommands: [exactCommand(pattern)] }, { requiresExactCommandAllow: true });
   assert.notEqual(decision.outcome, "allow");
 });
 
 test("shell boundaries rework: R25 an ambiguous runner source is a mapped hard error before an exact rule", async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "guardme-runner-review-"));
   t.after(() => rm(cwd, { force: true, recursive: true }));
-  const command = "uv run python3 --label-option sample.py";
+  const command = 'uv run python3 "$UNRESOLVED_FLAG" sample.py';
   const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [exactCommand(command)] });
   const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
   assert.equal(mapped?.commandClassification?.inspectionError, "source");
@@ -1715,6 +1715,84 @@ test(boundaryDecisionName("R23.7", "exact output reuse cannot approve a compound
   for (const command of [grant + " > out.txt; second-label", grant + " extra > out.txt", "label-tool > out.txt"]) {
     assert.notEqual(boundaryDecision(command, rules, strict).outcome, "allow", command);
   }
+});
+
+function defaultShellDecision(command) {
+  const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
+  const { request } = shellRequest(identityCwd, command);
+  return evaluatePolicyRequest({ policy, request });
+}
+
+test("command rule matching folds only unquoted separators", () => {
+  const wildcard = { allowCommands: [exactCommand("mytool run *")] };
+  for (const command of ["mytool  run x", "mytool\trun x"]) {
+    assert.equal(boundaryDecision(command, wildcard).outcome, "allow", command);
+  }
+  const exact = { allowCommands: [exactCommand('mytool run "two  words"')] };
+  assert.equal(boundaryDecision('mytool  run "two  words"', exact).outcome, "allow");
+  assert.notEqual(boundaryDecision('mytool run "two words"', exact).outcome, "allow");
+});
+
+test("conditional and loop arithmetic use the built-in no-op rule", () => {
+  for (const command of ["if ((x>1)); then ls; fi", "while ((i<3)); do ls; done"]) {
+    assert.equal(defaultShellDecision(command).outcome, "allow", command);
+  }
+});
+
+test("literal home-relative executables use their basename without allowing expanding names", () => {
+  for (const command of ["~/.cargo/bin/cargo build", "~/.local/bin/uv run pytest", "~/tools/custom/cargo build", "~/'[tools]'/cargo build"]) {
+    assert.equal(defaultShellDecision(command).outcome, "allow", command);
+  }
+  assert.equal(classifyShellCommand("~/.local/bin/$TOOL sample").hardDenied, true);
+});
+
+test("quoted and escaped executables can use wildcard rules without deriving an exact grant", () => {
+  for (const command of ['"cargo" build', "'npm' test", "\\rm -rf build"]) {
+    assert.equal(defaultShellDecision(command).outcome, "allow", command);
+  }
+  const exact = { allowCommands: [exactCommand("label-tool sample")] };
+  assert.notEqual(boundaryDecision('"label-tool" sample', exact).outcome, "allow");
+});
+
+test("combined stdout and stderr append retains checked writes", () => {
+  const command = "echo hi &>> out.log";
+  assert.equal(defaultShellDecision(command).outcome, "allow");
+  assert.deepEqual(classifyShellCommand(command).pathAccesses.map(({ action, rawPath }) => [action, rawPath]), [["write", "out.log"]]);
+});
+
+test("compact redirects retain wildcard eligibility and checked targets", () => {
+  for (const command of ["cat<a.js", "cat<<'EOF'\nlabel\nEOF"]) {
+    assert.equal(defaultShellDecision(command).outcome, "allow", command);
+  }
+  const denied = { denyPaths: [{ pattern: "held.txt", actions: ["read"], reason: "Synthetic checked input" }] };
+  assert.match(boundaryDecision("cat<held.txt", denied).reason, /Synthetic checked input/);
+});
+
+test("leading static redirects use wildcard compatibility without granting an exact rearrangement", async () => {
+  const cwd = outsideRoot("guardme-leading-redirect-");
+  await writeFile(join(cwd, "sample.js"), "// fixture\n");
+  const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
+  for (const command of ["<sample.js cat", "< sample.js cat"]) {
+    const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
+    assert.ok("request" in mapped);
+    assert.equal(evaluatePolicyRequest({ policy, ...mapped }).outcome, "allow", command);
+    assert.ok(mapped.request.targets.some(({ action, raw }) => action === "read" && raw === "sample.js"));
+    const exact = { allowCommands: [exactCommand("cat < sample.js")] };
+    assert.notEqual(boundaryDecision(command, exact, { requiresExactCommandAllow: true }).outcome, "allow", command);
+  }
+  assert.equal(defaultShellDecision("<.env cat").outcome, "deny");
+});
+
+test("process substitutions in redirects check the nested command instead of inventing a filename", () => {
+  for (const command of ["wc -l < <(ls)", "while read l; do echo label; done < <(ls)", "npm test > >(tee out.log)"]) {
+    assert.equal(defaultShellDecision(command).outcome, "allow", command);
+    assert.ok(classifyShellCommand(command).pathAccesses.every(({ rawPath }) => !rawPath.includes("(")), command);
+  }
+  assert.match(defaultShellDecision("wc -l < <(sudo ls)").reason, /Privilege escalation is blocked/);
+  assert.ok(classifyShellCommand("wc -l < '<(ls)'").pathAccesses.some(({ rawPath }) => rawPath === "<(ls)"));
+  assert.ok(classifyShellCommand("wc -l < <(ls).txt").pathAccesses.some(({ unresolvedRedirect }) => unresolvedRedirect));
+  const tooDeep = `${"wc -l < <(".repeat(6)}ls${")".repeat(6)}`;
+  assert.equal(defaultShellDecision(tooDeep).outcome, "deny");
 });
 
 test(boundaryDecisionName("R25.6", "known dynamic inline source requires review; ambiguous selection is terminal"), () => {

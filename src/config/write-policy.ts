@@ -4,6 +4,7 @@ import { basename, dirname, posix, resolve } from "node:path";
 
 import { POLICY_VERSION } from "../constants.ts";
 import { POLICY_ACTIONS, type PathTarget, type PolicyAction, type PolicyDecision, type PolicyDiagnostic, type PolicyRequest, type UserDecision } from "../policy/action.ts";
+import { commandSeparatorSpelling } from "../policy/commands.ts";
 import { hasCommandGlob } from "../policy/evaluate.ts";
 import { redactSensitiveText } from "../policy/redact.ts";
 import { gitLsFiles } from "../policy/shell-target-facts.ts";
@@ -603,20 +604,32 @@ export interface ApprovalRule {
 }
 export type ApprovalScope = "once" | "session" | "project" | "global";
 
+export function commandApprovalPersistenceRefusal(request: PolicyRequest, decision: PolicyDecision): string | undefined {
+  const patterns = [decision.suggestedCommandRule ?? request.command, ...(decision.additionalCommandRules ?? [])];
+  for (const pattern of patterns) {
+    if (!pattern || hasCommandGlob(pattern)) continue;
+    const spelling = commandSeparatorSpelling(pattern);
+    if (spelling !== spelling.replaceAll(/\s+/gu, " ")) {
+      return "GuardMe cannot save this exact command without changing its spelling. Use allow once or add a faithful exact rule manually.";
+    }
+  }
+  return undefined;
+}
+
 /** The rule an approval of this request saves, and the scopes it may be saved in. */
 export function approvalRule(request: PolicyRequest, decision: PolicyDecision, projectTrusted: boolean): ApprovalRule {
   const saveScopes: readonly ApprovalScope[] = projectTrusted ? ["once", "session", "project", "global"] : ["once", "session", "global"];
   if (request.command) {
-    const pattern = decision.suggestedCommandRule ?? request.command.trim().replaceAll(/\s+/g, " ");
+    const pattern = commandSeparatorSpelling(decision.suggestedCommandRule ?? request.command);
     const exact = !hasCommandGlob(pattern);
     // A command with secret-like values is never written to a policy file.
-    const alsoAllows = decision.additionalCommandRules ?? [];
+    const alsoAllows = (decision.additionalCommandRules ?? []).map(commandSeparatorSpelling);
     const secret = [pattern, ...alsoAllows].some((rule) => redactSensitiveText(rule) !== rule);
     return {
       pattern: redactSensitiveText(pattern),
       covers: exact ? "this exact command" : `every ${pattern.slice(0, -2)} command`,
       exact,
-      scopes: secret ? ["once"] : saveScopes,
+      scopes: secret || commandApprovalPersistenceRefusal(request, decision) ? ["once"] : saveScopes,
       ...(alsoAllows.length > 0 ? { alsoAllows: alsoAllows.map(redactSensitiveText) } : {}),
     };
   }
@@ -655,7 +668,7 @@ function ruleFromDecision(options: PersistUserDecisionRuleOptions, command: stri
 
   const reason = options.reason ?? `Saved from GuardMe approval decision '${options.decision}'.`;
   if (command) {
-    const commandPattern = command.trim().replaceAll(/\s+/g, " ");
+    const commandPattern = commandSeparatorSpelling(command);
     if (redactSensitiveText(commandPattern) !== commandPattern) {
       return {
         rejected: true,

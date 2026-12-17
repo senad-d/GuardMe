@@ -126,7 +126,7 @@ test("prefix assignments before a heredoc consumer keep the body inspectable", (
   }
   const searchPath = "PATH=\"$PWD/node_modules/.bin:$PATH\" node --input-type=module <<'JS'\nconsole.log(1)\nJS";
   const decision = evaluate(searchPath);
-  assert.deepEqual([decision.outcome, decision.reasonCode], ["coach", "inspection-review"]);
+  assert.equal(decision.outcome, "allow", decision.reason);
   assert.equal(extractExecutableCommandSegments(searchPath)[0].programInspected, true);
   assert.equal(evaluate("FOO=1 node <<'JS'\nconsole.log(process.env.HOME)\nJS").outcome, "deny");
   assert.equal(evaluate("FOO=1 bash <<'SH'\naws s3 ls\nSH").outcome, "deny");
