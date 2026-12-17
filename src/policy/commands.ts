@@ -96,6 +96,7 @@ export interface ExecutableCommandSegment {
   readonly classification: CommandClassification;
   readonly matchCandidates: readonly string[];
   readonly allowCandidates: readonly string[];
+  readonly lookupWildcardCandidate?: string;
   readonly invocation: InvocationWords;
   readonly effectiveWords: readonly ShellWord[];
   readonly argv: readonly string[];
@@ -196,6 +197,9 @@ interface ExecutableSegmentClassificationContext extends SegmentClassificationCo
 type SegmentClassificationOptions = Omit<ClassificationOptions, "rawCommand" | "targetPaths"> & {
   readonly targetPaths?: readonly string[];
 };
+
+export const UNRESOLVED_REDIRECT_REASON = "GuardMe could not safely resolve a shell redirect filename; write the path literally.";
+const DYNAMIC_EXECUTABLE_REASON = "Shell-expanded command names are denied because GuardMe cannot safely classify the executable.";
 
 const CLOUD_CLI_COMMANDS = new Set(["aws", "az", "gcloud"]);
 const ENVIRONMENT_DUMP_COMMANDS = new Set(["env", "printenv"]);
@@ -307,10 +311,17 @@ export function extractExecutableCommandSegments(command: string): readonly Exec
   return analyzeShellCommand(command, 0, "top-level").segments;
 }
 
-export function detectLocalScriptExecutions(command: string): readonly LocalScriptExecution[] {
+export function nativeExecutableCandidate(segment: ExecutableCommandSegment): string | undefined {
+  return segment.directExecutable && (segment.sourceKind === "top-level" || segment.sourceKind === "pipeline") ? segment.argv[0] : undefined;
+}
+
+export function detectLocalScriptExecutions(command: string, nativeExecutables: readonly string[] = []): readonly LocalScriptExecution[] {
   const executions = extractExecutableCommandSegments(command).flatMap((segment) => {
     const execution = localScriptExecutionFromSegment(segment);
-    return execution ? [execution] : [];
+    if (!execution) return [];
+    // Native metadata applies to this occurrence, not every use of its spelling.
+    if (execution.via === "direct" && nativeExecutableCandidate(segment) === execution.rawPath && nativeExecutables.includes(execution.rawPath)) return [];
+    return [execution];
   });
   return uniqueLocalScriptExecutions(executions);
 }
@@ -666,6 +677,7 @@ function executableSegmentFromClassification(
     hardDenied: classified.hardDenied, dangerous: classified.dangerous, requiresUserDecision: classified.requiresUserDecision,
     reason: classified.reason, credentialAccess: classified.credentialAccess,
     classification: classificationWithoutPriority, matchCandidates, allowCandidates,
+    lookupWildcardCandidate: lookupWildcardCandidate(command, unit),
     invocation, effectiveWords, argv, directExecutable, programSource, programInspected,
   };
 }
@@ -897,7 +909,7 @@ const FD_LIKE_WORD = /^(?:[0-9]+|\{[a-zA-Z_]\w*\})$/u;
 
 function consumeShellRedirect(command: string, state: ShellTokenizerState): void {
   const start = state.index;
-  const descriptor = !state.quotedWord && FD_LIKE_WORD.test(state.current) ? state.start : undefined;
+  const descriptor = command[start] !== "&" && !state.quotedWord && FD_LIKE_WORD.test(state.current) ? state.start : undefined;
   if (descriptor !== undefined && command.slice(descriptor, start) !== state.current) {
     state.error = "Ambiguous continued shell redirection descriptor.";
     return;
@@ -1120,7 +1132,7 @@ function classifyPreWrapperSegment(context: ExecutableSegmentClassificationConte
       kind: "hard-denied",
       primaryAction: "shell",
       risk: "hard-denied",
-      reason: "Shell-expanded command names are denied because GuardMe cannot safely classify the executable.",
+      reason: DYNAMIC_EXECUTABLE_REASON,
       matchedPatterns: [context.commandName],
       hardDenied: true,
       dangerous: true,
@@ -1643,6 +1655,19 @@ function segmentGrantCandidates(command: string, unit: ProjectedSegment): readon
     addGrantSpelling(candidates, command, unit, executable);
   }
   return uniqueStrings(candidates);
+}
+
+function lookupWildcardCandidate(command: string, unit: ProjectedSegment): string | undefined {
+  if (unit.expandedFunction || unit.hasDocument || unit.invocation.redirects.length) return undefined;
+  const [effective] = unit.effectiveWords;
+  if (!effective?.dynamic) return undefined;
+  const { words } = unit.invocation;
+  const submitted = words[skipLeadingEnvAssignments(wordValues(words), 0)];
+  if (!submitted || effective.start !== submitted.start || effective.value === submitted.value) return undefined;
+  const spelling = command.slice(submitted.start, submitted.end);
+  if (spelling !== `"${submitted.value}"`) return undefined;
+  // The legacy quoted lookup has a known command name, but is not exact grant material.
+  return effective.value + command.slice(submitted.end, unit.tokens.at(-1)?.end);
 }
 
 function addGrantSpelling(candidates: string[], command: string, unit: ProjectedSegment, executable: ShellWord): void {
@@ -2281,7 +2306,7 @@ function uncertainProgram(): ProgramSource & { kind: "error" } {
 }
 
 function selectInspection(unit: ProjectedSegment, documents: readonly HeredocInput[]): SelectedInspection {
-  if (unit.uncertainExecutable) return { kind: "error", reason: "The shell-expanded executable cannot be classified safely." };
+  if (unit.uncertainExecutable) return { kind: "error", reason: DYNAMIC_EXECUTABLE_REASON };
   const source = unit.programSource;
   if (source.kind === "error") return source;
   if (source.kind === "stdin") return inspectStdin(unit, source.shell, documents);

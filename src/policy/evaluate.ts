@@ -16,6 +16,7 @@ import {
   USER_DECISIONS,
 } from "./action.ts";
 import {
+  UNRESOLVED_REDIRECT_REASON,
   commandHasMultipleShellSegments,
   commandRuleMatchCandidates,
   commandSegmentRuleMatchCandidates,
@@ -27,6 +28,7 @@ import {
   classifyShellCommand,
   isEnvAssignment,
   isNullOutputSink,
+  nativeExecutableCandidate,
   tokenizeShellCommand,
   withoutOutputRedirections,
 } from "./commands.ts";
@@ -86,7 +88,7 @@ function evaluateOrdinaryPolicyRequest(options: EvaluatePolicyRequestOptions, co
   }
 
   if (command?.pathAccesses.some(({ unresolvedRedirect }) => unresolvedRedirect)) {
-    return denyDecision(request, "hard-denied", "GuardMe could not safely resolve a shell redirect filename.", [], true, "path-protected");
+    return denyDecision(request, "hard-denied", UNRESOLVED_REDIRECT_REASON, [], true, "path-protected");
   }
 
   const commandCandidates = uniqueStrings([
@@ -291,7 +293,9 @@ function evaluateCommandSegment(
   failureIndex: number,
 ): CommandSegmentEvaluation {
   const exactAllow = firstMatchingExactSegmentCommandRule(policy.allowCommands, segment);
-  const wildcardOrExactAllow = firstMatchingCommandRuleForCandidates(policy.allowCommands, segment.allowCandidates);
+  const { lookupWildcardCandidate } = segment;
+  const wildcardOrExactAllow = firstMatchingCommandRuleForCandidates(policy.allowCommands, segment.allowCandidates)
+    ?? (lookupWildcardCandidate ? policy.allowCommands.find((rule) => hasCommandGlob(rule.pattern) && commandRuleMatchesCandidates(rule, [lookupWildcardCandidate])) : undefined);
   const trackedRemoval = trackedRemovalTarget(segment, request.trackedPaths);
   const runnerVariable = runnerVariableAssignment(segment);
   const builtinReason = builtinApprovalReason(trackedRemoval, runnerVariable) ?? rewrittenScriptReason(segment, command, request);
@@ -388,8 +392,8 @@ const HARMLESS_SHELL_SEGMENT_RULE: MatchedRule = {
   reason: "set with arguments, echo/printf without a file redirect, test on project paths, cd into the project, and in-project script runs need no allow rule.",
 };
 
-// `printf x &> out` keeps its redirect only in the whole-command
-// classification, so any real file write keeps every segment on the normal path.
+// Every real file write in the whole command keeps its path checks, even
+// when the executable is an otherwise harmless built-in.
 function commandWritesPaths(command: CommandClassification | undefined): boolean {
   return command?.pathAccesses.some((access) => access.action !== "read" && access.action !== "list" && !isNullOutputAccess(access)) ?? false;
 }
@@ -476,8 +480,8 @@ function isNativeExecutableSegment(segment: ExecutableCommandSegment, nativeExec
   if (!nativeExecutables || nativeExecutables.length === 0 || segment.dangerous || segment.hardDenied) {
     return false;
   }
-  const token = segment.argv[0];
-  return segment.directExecutable && (segment.sourceKind === "top-level" || segment.sourceKind === "pipeline") && token !== undefined && nativeExecutables.includes(token);
+  const token = nativeExecutableCandidate(segment);
+  return token !== undefined && nativeExecutables.includes(token);
 }
 
 // `export NAME=value` is harmless except for names that change which program

@@ -1717,3 +1717,47 @@ test(boundaryDecisionName("R14.backend", "an exact grant cannot authorize an unr
   assert.match(result.reason, /redirect.*(resolve|uncertain)|resolve.*redirect/i);
 });
 
+
+test(boundaryDecisionName("R14.merge", "combined output remains harmless only after independent path checks"), () => {
+  const command = "printf sample &> report.txt";
+  const strict = { requiresExactCommandAllow: true };
+  assert.equal(boundaryDecision(command, {}, strict).outcome, "allow");
+  const blocked = boundaryDecision(command, {
+    allowCommands: [exactCommand(command)],
+    denyPaths: [{ pattern: "report.txt", actions: ["write"], reason: "Synthetic output restriction" }],
+  }, strict);
+  assert.deepEqual([blocked.outcome, blocked.reason], ["deny", "Synthetic output restriction"]);
+});
+
+test(boundaryDecisionName("R23.merge", "recognized quoted command lookup retains ordinary wildcard eligibility without new exact grants"), () => {
+  const command = 'LABEL=sample "$(command -v label-tool)" "two  words"';
+  const lookup = exactCommand("command -v *");
+  const effective = 'label-tool "two  words"';
+  const allowCommands = [lookup, exactCommand("label-tool *")];
+  assert.equal(boundaryDecision(command, { allowCommands }).outcome, "allow");
+  assert.notEqual(boundaryDecision(command, { allowCommands: [lookup, exactCommand(effective)] }).outcome, "allow");
+  assert.notEqual(boundaryDecision(command, { allowCommands }, { requiresExactCommandAllow: true }).outcome, "allow");
+  const blocked = boundaryDecision(command, { allowCommands, denyCommands: [{ pattern: effective, reason: "Synthetic lookup restriction" }] });
+  assert.deepEqual([blocked.outcome, blocked.reason], ["deny", "Synthetic lookup restriction"]);
+});
+
+test(boundaryDecisionName("R25.merge", "an unknown executable keeps the hard-deny diagnostic"), () => {
+  const command = '"$LABEL" sample';
+  const result = boundaryDecision(command, { allowCommands: [exactCommand(command)] });
+  assert.deepEqual(decisionFlags(result), hardBlock);
+  assert.match(result.reason, /Shell-expanded command names/);
+});
+
+test(boundaryDecisionName("R14.merge-guidance", "unresolved redirects advise writing the path literally in mapped and direct decisions"), async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "guardme-redirect-guidance-"));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  const command = 'printf sample > "report-$LABEL.txt"';
+  const allowCommands = [exactCommand(command)];
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands });
+  const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
+  assert.ok(mapped?.request);
+  for (const decision of [evaluatePolicyRequest({ policy, ...mapped }), boundaryDecision(command, { allowCommands })]) {
+    assert.deepEqual(decisionFlags(decision), hardBlock);
+    assert.match(decision.reason, /write the path literally/);
+  }
+});

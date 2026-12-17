@@ -127,3 +127,15 @@ test(name("R14.3", "unsupported fd syntax is rejected, never confused with a quo
     assert.equal(quoted.invocation.redirects[0]?.operator, ">");
   }
 });
+
+test(name("R66.merge", "combined output binds both output descriptors and does not consume an adjacent numeral"), async () => {
+  const { readRedirectOperator } = await wordRoles();
+  assert.deepEqual(readRedirectOperator("&> out.txt", 0), { token: "&>", nextIndex: 2 });
+  for (const fd of [1, 2]) {
+    const command = `label ${fd}<<< sample 2&> out.txt 0<&${fd}`;
+    const [segment] = extractExecutableCommandSegments(command);
+    assert.deepEqual(segment?.argv, ["label", "2"]);
+    assert.deepEqual(segment.invocation.redirects.map(({ operator }) => operator), [`${fd}<<<`, "&>", "0<&"]);
+    assert.equal(segment.invocation.stdin, "unknown");
+  }
+});

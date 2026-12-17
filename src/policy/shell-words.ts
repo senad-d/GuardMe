@@ -20,13 +20,12 @@ export interface InvocationWords {
 type RedirectOperator = { readonly token: string; readonly nextIndex: number };
 type SyntaxError = { readonly error: string };
 
-const REDIRECT_OPERATORS = ["<<<", "<<-", "<<", "<>", "<&", ">>", ">|", ">&", "<", ">"] as const;
+const REDIRECT_OPERATORS = ["<<<", "<<-", "<<", "<>", "<&", ">>", ">|", ">&", "&>", "<", ">"] as const;
 const DESCRIPTOR_PREFIX = /^(?:[0-9]+|\{[a-zA-Z_]\w*\})(?=[<>])/u;
 const FD_OPERAND = /^([0-9])(-?)$/u;
 
 /** Read one whole operator at a lexical boundary; do not salvage an invalid run. */
 export function readRedirectOperator(source: string, index: number): RedirectOperator | SyntaxError | undefined {
-  if (source.startsWith("&>", index)) return { error: "Unsupported combined shell redirection operator." };
   const descriptor = /^[0-9{]/u.test(source[index] ?? "") ? DESCRIPTOR_PREFIX.exec(source.slice(index))?.[0] ?? "" : "";
   if (descriptor.length > 1) return { error: "Unsupported shell redirection descriptor." };
   const operatorIndex = index + descriptor.length;
@@ -49,11 +48,12 @@ type RedirectEffect =
 export function redirectEffect({ operator, target }: Redirect): RedirectEffect | SyntaxError {
   const explicitFd = /^[0-9]/u.test(operator);
   const form = explicitFd ? operator.slice(1) : operator;
-  const fd = explicitFd ? Number(operator[0]) : Number(form.startsWith(">"));
+  const combinedOutput = form === "&>";
+  const fd = explicitFd ? Number(operator[0]) : Number(combinedOutput || form.startsWith(">"));
   if (form === "<<" || form === "<<-") return { kind: "document", fd };
   if (form === "<<<") return { kind: "here-string", fd };
   if (form !== "<&" && form !== ">&") {
-    return { kind: "file", fd, read: form.startsWith("<"), write: form !== "<" };
+    return { kind: "file", fd, read: form.startsWith("<"), write: form !== "<", stderr: combinedOutput };
   }
   if (target.dynamic) {
     return operator === ">&" ? { error: "Ambiguous shell descriptor or output filename." } : { kind: "unknown", fd };

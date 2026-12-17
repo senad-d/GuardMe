@@ -251,3 +251,9 @@ test(name("R12.backend", "a literal program with an incomplete connector cannot 
   assert.deepEqual([result.inspectionError, result.hardDenied], ["syntax", true]);
 });
 
+
+test(name("R67.merge", "native metadata skips only directly eligible occurrences during script selection"), () => {
+  const command = "env -C staging ./label-bin wrapped; ./label-bin direct; sh -c './label-bin nested'";
+  const scripts = detectLocalScriptExecutions(command, ["./label-bin"]);
+  assert.deepEqual(scripts.map(({ invocation }) => invocation), ["./label-bin wrapped", "./label-bin nested"]);
+});

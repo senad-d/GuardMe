@@ -7,6 +7,7 @@ import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { BUILT_IN_GUARDED_TOOLS, EXTENSION_STATUS_KEY, type GuardedToolContract } from "../constants.ts";
 import type { PathTarget, PolicyAction, PolicyDecision, PolicyDiagnostic, PolicyRequest, PolicyTarget, UserDecision } from "../policy/action.ts";
 import {
+  UNRESOLVED_REDIRECT_REASON,
   classifyShellCommand,
   detectLocalScriptExecutions,
   detectPackageScriptExecutions,
@@ -529,7 +530,7 @@ async function inspectLocalScriptsBeforeExecution(
   }
 
   const approvedSegments = new Set<string>();
-  for (const script of detectLocalScriptExecutions(request.command)) {
+  for (const script of detectLocalScriptExecutions(request.command, request.nativeExecutables)) {
     const blockResult = await inspectLocalScriptBeforeExecution(state, ctx, request, script, new Set(), approvedSegments);
     if (blockResult) {
       return blockResult;
@@ -561,10 +562,6 @@ async function inspectLocalScriptBeforeExecution(
   visitedScripts: Set<string> = new Set(),
   approvedSegments: Set<string> = new Set(),
 ): Promise<ToolCallBlockResult | undefined> {
-  // Native binaries have no script text; policy evaluation already checked them.
-  if (script.via === "direct" && request.nativeExecutables?.includes(script.rawPath)) {
-    return undefined;
-  }
   const read = await readScriptForInspection(state, ctx, request, script);
   if ("block" in read) {
     return read.block;
@@ -1833,7 +1830,7 @@ async function shellCommandTargets(
   baseDirectory?: string,
 ): Promise<{ readonly targets: readonly PathTarget[] } | { readonly error: string }> {
   if (commandClassification.pathAccesses.some(({ unresolvedRedirect }) => unresolvedRedirect)) {
-    return { error: "GuardMe could not safely resolve a shell redirect filename." };
+    return { error: UNRESOLVED_REDIRECT_REASON };
   }
   const normalized = await normalizeTargets(commandClassification.targetPaths, cwd, homeDir, true, baseDirectory);
   if ("error" in normalized) {
