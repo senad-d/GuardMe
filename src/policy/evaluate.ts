@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { basename, relative, resolve } from "node:path";
+import { basename, dirname, relative, resolve } from "node:path";
 
 import type { MergedGuardMePolicyConfig, SourcedGuardMePathRule, SourcedGuardMeRule } from "../config/merge-policy.ts";
 import {
@@ -30,7 +30,7 @@ import {
   tokenizeShellCommand,
   withoutOutputRedirections,
 } from "./commands.ts";
-import { type NormalizedPolicyPath, isAnchoredPolicyPathPattern, isPathInside, matchPolicyPathPattern, toPosixPath } from "./paths.ts";
+import { type NormalizedPolicyPath, isAnchoredPolicyPathPattern, isPathInside, isProcessEnvironmentPath, isProcessEnvironmentSearchRoot, matchPolicyPathPattern, stripPiPathPrefix, toPosixPath } from "./paths.ts";
 import { isHarmlessShellSegment } from "./harmless-segments.ts";
 import { protectedRuleUnderRoot } from "./recursive-search.ts";
 import { redactSensitiveText } from "./redact.ts";
@@ -79,7 +79,14 @@ export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): Po
     return denyDecision(request, "hard-denied", command.reason, [hardDenyMatchedRule(command)], true, request.reasonCode ?? "hard-denied-command");
   }
 
-  const commandDeny = request.command ? firstMatchingCommandRule(policy.denyCommands, request.command) : undefined;
+  const commandCandidates = request.command ? commandRuleMatchCandidates(request.command) : [];
+  const identityDenial = processEnvironmentReadDenial(request, normalizedPaths, command, commandCandidates)
+    ?? directoryChangeDenial(request, normalizedPaths, command);
+  if (identityDenial) {
+    return identityDenial;
+  }
+
+  const commandDeny = firstMatchingCommandRuleForCandidates(policy.denyCommands, commandCandidates);
   if (commandDeny) {
     return denyDecision(request, "medium", commandDeny.reason ?? `Command denied by ${commandDeny.source.kind} policy.`, [matchedRule(commandDeny)], false);
   }
@@ -271,7 +278,7 @@ function evaluateCommandSegment(
   if (!exactAllow && builtinReason) {
     return { failure: builtinApprovalFailure(request, segment, builtinReason, failureIndex) };
   }
-  const projectScopedDelete = isUnattendedPathMutation(segment, request.cwd, policy, request.scratchRoots ?? []);
+  const projectScopedDelete = isUnattendedPathMutation(segment, request, policy);
   const dangerousRule = firstMatchingSegmentCommandRule(policy.dangerousCommands, segment);
   const segmentRequiresExact = commandSegmentRequiresExactAllow(segment, Boolean(request.requiresExactCommandAllow), projectScopedDelete);
 
@@ -365,10 +372,9 @@ function isNullOutputAccess(access: CommandPathAccess): boolean {
   return access.action === "write" && isNullOutputSink(access.rawPath);
 }
 
-// Resolves a segment operand through the request's normalized targets, which
-// carry symlink-resolved paths, and falls back to resolving it against the
-// shell directory (cwd unless an inspected script changed it). Returns the
-// path relative to the project or the session TMPDIR, whichever holds it.
+// Prefer the checked target for the project/scratch boundary. Legacy script
+// invocations without a mapped operand still go through their separate
+// normalized read and inspection in the guard before execution.
 function allowedRootRelativePath(request: PolicyRequest, rawPath: string): string | undefined {
   const target = request.targets.find((candidate): candidate is PathTarget => candidate.kind === "path" && candidate.raw === rawPath);
   const fallback: PathTarget = request.shellDirectory ? { kind: "path", raw: rawPath, absolutePath: resolve(request.shellDirectory, rawPath) } : { kind: "path", raw: rawPath };
@@ -547,9 +553,8 @@ const COMMAND_GLOB_CHARACTERS = /[*?[\]{}]/u;
 // a recursive removal of git-tracked paths asks first (trackedRemovalTarget).
 function isUnattendedPathMutation(
   segment: ExecutableCommandSegment,
-  cwd: string,
+  request: PolicyRequest,
   policy: MergedGuardMePolicyConfig,
-  scratchRoots: readonly string[],
 ): boolean {
   if (segment.hardDenied || segment.targetPaths.length === 0) {
     return false;
@@ -562,19 +567,23 @@ function isUnattendedPathMutation(
   } else if (!UNATTENDED_WRITE_ACTIONS.has(segment.action)) {
     return false;
   }
-  return segment.targetPaths.every((raw) => isUnattendedTarget(segment, raw, cwd, policy, scratchRoots));
+  return segment.targetPaths.every((raw) => isUnattendedTarget(segment, raw, request, policy));
 }
 
-// `rm -f /tmp/session/tester-*`: a glob expands below its literal directory, so one whose
-// directory is the session's own scratch directory (TMPDIR) removes only that session's files
-// (Mission my-shop: an agent's cleanup of its own scratch files waited 267 minutes for approval).
-function isScratchGlob(raw: string, cwd: string, scratchRoots: readonly string[]): boolean {
-  const directory = raw.slice(0, raw.lastIndexOf("/", raw.search(COMMAND_GLOB_CHARACTERS)));
-  if (directory === "" || raw.includes("..")) {
+// A simple leaf-only removal glob cannot traverse a matched entry. Keep
+// the scratch waiver only when its requested literal parent is the checked
+// parent, not when a different spelling of the literal pattern is in scratch.
+function isScratchRemovalGlob(path: NormalizedPolicyPath, scratchRoots: readonly string[]): boolean {
+  const requested = resolve(path.absolutePath);
+  if (requested !== path.canonicalPath || hasUnresolvedShellReference(path.rawPath) ||
+    toPosixPath(path.absolutePath).split("/").includes("..") || toPosixPath(path.absolutePath).endsWith("/")) {
     return false;
   }
-  const path = normalizedPathFromTarget({ kind: "path", raw: directory }, cwd);
-  return scratchRoots.some((root) => path.canonicalPath === root || isPathInside(root, path.canonicalPath));
+  const leaf = basename(requested);
+  const directory = dirname(requested);
+  // A mandatory non-dot character prevents matching either dot entry.
+  return /^[\w.*?-]+$/u.test(leaf) && /[\w-]/u.test(leaf) && !COMMAND_GLOB_CHARACTERS.test(directory) &&
+    scratchRoots.some((root) => isPathInside(root, directory));
 }
 
 // Each path is judged by its own access: the read source of `cat /etc/hosts >
@@ -582,9 +591,8 @@ function isScratchGlob(raw: string, cwd: string, scratchRoots: readonly string[]
 function isUnattendedTarget(
   segment: ExecutableCommandSegment,
   raw: string,
-  cwd: string,
+  request: PolicyRequest,
   policy: MergedGuardMePolicyConfig,
-  scratchRoots: readonly string[],
 ): boolean {
   const accessActions = segment.classification.pathAccesses.filter((access) => access.rawPath === raw).map((access) => access.action);
   const actions = accessActions.length > 0 ? accessActions : [segment.action];
@@ -594,14 +602,26 @@ function isUnattendedTarget(
   if (raw === "" || raw.startsWith("~") || raw.includes("$")) {
     return false;
   }
-  if (COMMAND_GLOB_CHARACTERS.test(raw)) {
-    return isScratchGlob(raw, cwd, scratchRoots);
+  const targets = request.targets.filter((target): target is PathTarget => target.kind === "path" && target.raw === raw);
+  return targets.length > 0 && targets.every((target) => {
+    const path = normalizedPathFromTarget(target, request.cwd);
+    return allowsUnattendedMutation(path, actions, policy, request.scratchRoots ?? []);
+  });
+}
+
+function allowsUnattendedMutation(
+  path: NormalizedPolicyPath,
+  actions: readonly PolicyAction[],
+  policy: MergedGuardMePolicyConfig,
+  scratchRoots: readonly string[],
+): boolean {
+  if (COMMAND_GLOB_CHARACTERS.test(path.rawPath)) {
+    return actions.every((action) => action === "delete") && isScratchRemovalGlob(path, scratchRoots);
   }
-  const path = normalizedPathFromTarget({ kind: "path", raw }, cwd);
   if (path.isInsideProject) {
     return path.projectRelativePath !== undefined && path.projectRelativePath !== ".";
   }
-  return actions.every((action) => action === "read" || action === "list" || firstPathAllow(policy, path, action) !== undefined);
+  return actions.every((action) => action === "read" || action === "list" || firstPathAllow(policy, { ...path, action }, action) !== undefined);
 }
 
 function dangerousSegmentFailure(
@@ -843,7 +863,7 @@ function recursiveSearchDecision(
     return undefined;
   }
   for (const path of directPaths) {
-    if (!path.recursiveSearch) {
+    if (!path.recursiveSearch || path.isInsideProject) {
       continue;
     }
     const found = protectedRuleUnderRoot(policy, path.canonicalPath, path.searchIncludesHidden ?? true);
@@ -966,6 +986,94 @@ function outsidePathLabel(paths: readonly NormalizedPolicyPath[]): string {
   return ` Blocked path: '${label}'${action}${more}.${unresolved}`;
 }
 
+function directoryChangeDenial(
+  request: PolicyRequest,
+  paths: readonly NormalizedPolicyPath[],
+  command: CommandClassification | undefined,
+): PolicyDecision | undefined {
+  if (command && paths.some(isUnprovenDirectoryChange)) {
+    return hardPathIdentityDenial(request, "directory change path", "The logical directory change destination cannot be verified against the checked path.");
+  }
+  return undefined;
+}
+
+function isUnprovenDirectoryChange(path: NormalizedPolicyPath): boolean {
+  if (!path.directoryChange) {
+    return false;
+  }
+  if (COMMAND_GLOB_CHARACTERS.test(path.rawPath) || hasUnresolvedShellReference(path.rawPath)) {
+    return true;
+  }
+  // Logical shell cd can reduce a parent step before following a link.
+  return toPosixPath(path.absolutePath).split("/").includes("..") &&
+    (!path.exists || resolve(path.absolutePath) !== path.canonicalPath);
+}
+
+// A closing bracket or brace alone cannot start a pathname expansion.
+const SHELL_READ_PATTERN_START = /[*?[{]/u;
+
+function processEnvironmentReadDenial(
+  request: PolicyRequest,
+  paths: readonly NormalizedPolicyPath[],
+  command: CommandClassification | undefined,
+  commandCandidates: readonly string[],
+): PolicyDecision | undefined {
+  const readsContent = (path: NormalizedPolicyPath) => pathReadsContent(path, request.action, command);
+  if (paths.some((path) => canReadProcessEnvironment(path) && readsContent(path))) {
+    return hardPathIdentityDenial(request, "process environment path", "Reading Linux process or thread environment files is not permitted.");
+  }
+  if (command && paths.some((path) => SHELL_READ_PATTERN_START.test(path.rawPath) && readsContent(path))) {
+    return hardPathIdentityDenial(request, "unresolved read pattern", "A shell read pattern has unverified file targets. Use concrete paths instead.");
+  }
+  if (commandCandidates.some(hasUnverifiedCutInput)) {
+    return hardPathIdentityDenial(request, "unverified reader", "GuardMe cannot verify the file inputs of cut. Use a guarded file reader instead.");
+  }
+  return undefined;
+}
+
+function hasUnverifiedCutInput(candidate: string): boolean {
+  const words = tokenizeShellCommand(candidate);
+  // The classifier does not inventory cut operands. Only the standalone
+  // version query proves this candidate has no file input.
+  return basename(words[0] ?? "") === "cut" && !(words.length === 2 && words[1] === "--version");
+}
+
+function canReadProcessEnvironment(path: NormalizedPolicyPath): boolean {
+  const names = [path.rawPath, path.absolutePath, path.canonicalPath];
+  return names.some(isProcessEnvironmentPath) || (path.recursiveSearch === true && names.some(isProcessEnvironmentSearchRoot));
+}
+
+function hardPathIdentityDenial(request: PolicyRequest, label: string, reason: string): PolicyDecision {
+  const rule: MatchedRule = { category: "hardDeny", source: { kind: "builtin", label }, reason };
+  return denyDecision(request, "hard-denied", formatProtectedRuleReason(rule, reason), [rule], true, "path-protected");
+}
+
+function pathReadsContent(path: NormalizedPolicyPath, requestAction: PolicyAction, command: CommandClassification | undefined): boolean {
+  if (path.existenceCheck) {
+    return false;
+  }
+  const action = path.action ?? requestAction;
+  // A package-manifest read also carries directoryChange; it is still a read.
+  if (action === "read") {
+    return true;
+  }
+  if (!command) {
+    // Pi edit can read the original to reconstruct the proposed content.
+    return action === "edit";
+  }
+  const accesses = command.pathAccesses.filter((access) => access.rawPath === path.rawPath && !access.existenceOnly);
+  return accesses.some((access) => access.action === "read") ||
+    (accesses.some((access) => access.action === "edit") && hasShellContentEdit(command, path.rawPath));
+}
+
+// The current classifier distinguishes in-place sed content edits from
+// metadata-only edit actions. Use the segment so a mixed command retains both.
+function hasShellContentEdit(command: CommandClassification, rawPath: string): boolean {
+  return extractExecutableCommandSegments(command.rawCommand).some((segment) =>
+    segment.matchedPatterns.includes("sed -i") &&
+    segment.classification.pathAccesses.some((access) => access.rawPath === rawPath && access.action === "edit"));
+}
+
 function firstCredentialLikePathDenial(
   policy: MergedGuardMePolicyConfig,
   paths: readonly NormalizedPolicyPath[],
@@ -1085,10 +1193,6 @@ function isPathRuleAction(action: PolicyAction): action is PathPolicyAction {
   return PATH_RULE_ACTIONS.has(action);
 }
 
-function firstMatchingCommandRule(rules: readonly SourcedGuardMeRule[], command: string): SourcedGuardMeRule | undefined {
-  const candidates = commandRuleMatchCandidates(command);
-  return firstMatchingCommandRuleForCandidates(rules, candidates);
-}
 
 function firstMatchingSegmentCommandRule(
   rules: readonly SourcedGuardMeRule[],
@@ -1520,14 +1624,16 @@ function hardDenyMatchedRule(command: CommandClassification, category: MatchedRu
 
 function normalizedPathFromTarget(target: PathTarget, cwd: string): NormalizedPolicyPath {
   const projectRoot = target.projectRoot ?? resolve(cwd);
-  const absolutePath = target.absolutePath ?? target.canonicalPath ?? resolve(projectRoot, target.raw);
+  const inputPath = stripPiPathPrefix(target.raw);
+  const absolutePath = target.absolutePath ?? target.canonicalPath ?? resolve(projectRoot, inputPath);
   const canonicalPath = target.canonicalPath ?? absolutePath;
-  const isInsideProject = target.isInsideProject ?? isPathInside(projectRoot, canonicalPath);
-  const projectRelativePath = target.projectRelativePath ?? (isInsideProject ? toPosixPath(relative(projectRoot, canonicalPath) || ".") : undefined);
+  // Mapper flags may make a path more restrictive, but cannot move the checked object into the project.
+  const isInsideProject = target.isInsideProject !== false && isPathInside(projectRoot, canonicalPath);
+  const projectRelativePath = isInsideProject ? toPosixPath(relative(projectRoot, canonicalPath) || ".") : undefined;
 
   return {
     rawPath: target.raw,
-    inputPath: target.raw,
+    inputPath,
     absolutePath,
     canonicalPath,
     projectRoot,

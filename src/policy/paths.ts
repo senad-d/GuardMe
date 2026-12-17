@@ -1,6 +1,8 @@
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { realpath, stat } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import { realpath } from "node:fs";
+import { access, lstat, stat } from "node:fs/promises";
 import { homedir } from "node:os";
+import { promisify } from "node:util";
 
 import type { PathTarget, PolicyAction } from "./action.ts";
 import { prepareShellHeredocs } from "./heredocs.ts";
@@ -51,10 +53,8 @@ export interface PolicyPathMatchOptions {
   readonly cwd: string;
   readonly homeDir?: string;
   /**
-   * "all" (default) also matches the raw input path, which is safe only for
-   * deny-direction rules. "resolved" matches canonical/absolute forms alone so
-   * traversal (`docs/../..`) or symlink escapes cannot satisfy an allow rule
-   * written for the un-escaped location.
+   * "all" (default) includes the requested spellings for denial rules.
+   * "resolved" uses only the checked destination for grant rules.
    */
   readonly candidateScope?: "all" | "resolved";
 }
@@ -70,14 +70,16 @@ export async function normalizePolicyPath(
   rawPath: string,
   options: NormalizePolicyPathOptions,
 ): Promise<NormalizedPolicyPath> {
-  const homeDir = resolve(options.homeDir ?? homedir());
-  const projectRoot = await canonicalizeProjectRoot(options.cwd);
-  const inputPath = stripPiPathPrefix(rawPath.trim());
-  const expandedPath = expandHome(inputPath, homeDir);
+  const requestedRoot = absolutePolicyPath(options.cwd);
+  const projectRoot = await canonicalizeProjectRoot(requestedRoot);
+  const requestedBase = options.baseDirectory === undefined ? requestedRoot : absolutePolicyPath(options.baseDirectory);
+  const baseDirectory = requestedBase === requestedRoot ? projectRoot : await canonicalizeProjectRoot(requestedBase);
+  const inputPath = options.shellExpansion === true ? rawPath : stripPiPathPrefix(rawPath);
+  const expandedPath = expandHome(inputPath, options.homeDir);
   const hadTraversal = hasTraversalSegment(expandedPath);
   const unresolvedShellReference = options.shellExpansion === true && containsUnresolvedShellReference(expandedPath);
-  const absolutePath = isAbsolute(expandedPath) ? resolve(expandedPath) : resolve(options.baseDirectory ?? projectRoot, expandedPath);
-  const canonical = await canonicalizePath(absolutePath);
+  const absolutePath = absolutePolicyPath(expandedPath, requestedBase);
+  const canonical = await canonicalizePath(absolutePolicyPath(expandedPath, baseDirectory));
   const isInsideProject = !unresolvedShellReference && isPathInside(projectRoot, canonical.canonicalPath);
   const projectRelativePath = isInsideProject ? toPosixPath(relative(projectRoot, canonical.canonicalPath) || ".") : undefined;
 
@@ -93,6 +95,35 @@ export async function normalizePolicyPath(
     hadTraversal,
     ...(canonical.nearestExistingParent ? { nearestExistingParent: canonical.nearestExistingParent } : {}),
   };
+}
+
+// Pi resolves built-in file operands lexically before passing them to the OS.
+// Refuse spellings Pi rewrites rather than treating an unchecked rewrite as a grant.
+const PI_UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/u;
+const PI_WINDOWS_SHELL_PATH = /^\/(?:mnt\/|cygdrive\/)?[a-z](?:\/|$)/iu;
+
+export async function agreesWithPiPath(path: NormalizedPolicyPath, readFallback: boolean): Promise<boolean> {
+  if (PI_UNICODE_SPACES.test(path.inputPath) || path.inputPath.startsWith("file://") ||
+    (process.platform === "win32" && PI_WINDOWS_SHELL_PATH.test(path.inputPath))) {
+    return false;
+  }
+  const lexical = resolve(path.absolutePath);
+  if (lexical !== path.absolutePath) {
+    const checked = await canonicalizePath(lexical);
+    if (checked.canonicalPath !== path.canonicalPath || checked.exists !== path.exists) {
+      return false;
+    }
+  }
+  // Pi read may try alternate screenshot spellings if its first candidate is
+  // inaccessible. Do not authorize those unverified alternatives.
+  if (readFallback && (lexical.normalize("NFD") !== lexical || lexical.includes("'") || / (?:AM|PM)\./iu.test(lexical))) {
+    try {
+      await access(lexical);
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function pathTargetFromNormalizedPath(normalizedPath: NormalizedPolicyPath): PathTarget {
@@ -114,13 +145,53 @@ export function stripPiPathPrefix(pathValue: string): string {
 }
 
 export function expandHome(pathValue: string, homeDir = homedir()): string {
-  if (pathValue === "~") {
-    return resolve(homeDir);
-  }
-  if (pathValue.startsWith(`~${sep}`) || pathValue.startsWith("~/")) {
-    return join(resolve(homeDir), pathValue.slice(2));
+  if (pathValue === "~" || pathValue.startsWith(`~${sep}`) || pathValue.startsWith("~/")) {
+    return `${absolutePolicyPath(homeDir)}${pathValue.slice(1)}`;
   }
   return pathValue;
+}
+
+const PROC_PROCESS = /^(?:\d+|self|thread-self)$/u;
+const PROC_THREAD = /^\d+$/u;
+
+function procPathComponents(absolute: string): readonly string[] {
+  return absolute.split("/").filter((part) => part !== "" && part !== ".");
+}
+
+/** Recognize procfs environment identities without consulting the filesystem. */
+export function isProcessEnvironmentPath(pathValue: string): boolean {
+  const input = stripPiPathPrefix(pathValue);
+  if (!input.startsWith("/")) {
+    return false;
+  }
+  const parts = procPathComponents(input);
+  if (parts[0] !== "proc" || !PROC_PROCESS.test(parts[1] ?? "")) {
+    return false;
+  }
+  if (parts.length === 3) {
+    return parts[2] === "environ";
+  }
+  return parts.length === 5 && parts[2] === "task" && PROC_THREAD.test(parts[3] ?? "") && parts[4] === "environ";
+}
+
+/** Match roots known to encompass procfs environments. No descendant lookup. */
+export function isProcessEnvironmentSearchRoot(pathValue: string): boolean {
+  const input = stripPiPathPrefix(pathValue);
+  if (!input.startsWith("/")) {
+    return false;
+  }
+  const parts = procPathComponents(posix.normalize(input));
+  if (parts.length === 0) {
+    return true;
+  }
+  if (parts[0] !== "proc") {
+    return false;
+  }
+  if (parts.length === 1) {
+    return true;
+  }
+  return PROC_PROCESS.test(parts[1] ?? "") && (parts.length === 2 ||
+    (parts[2] === "task" && (parts.length === 3 || (parts.length === 4 && PROC_THREAD.test(parts[3] ?? "")))));
 }
 
 /**
@@ -208,22 +279,38 @@ function normalizePattern(pattern: string, projectRoot: string, homeDir: string)
 function pathMatchCandidates(normalizedPath: NormalizedPolicyPath, scope: "all" | "resolved"): readonly string[] {
   const candidates = new Set<string>();
   candidates.add(toPosixPath(normalizedPath.canonicalPath));
-  candidates.add(toPosixPath(normalizedPath.absolutePath));
   if (normalizedPath.projectRelativePath) {
     candidates.add(normalizedPath.projectRelativePath);
   }
-  if (scope === "all" && normalizedPath.inputPath !== "") {
-    candidates.add(toPosixPath(normalizedPath.inputPath));
+  if (scope === "all") {
+    candidates.add(toPosixPath(normalizedPath.absolutePath));
+    candidates.add(toPosixPath(resolve(normalizedPath.absolutePath)));
+    if (normalizedPath.inputPath !== "") {
+      candidates.add(toPosixPath(normalizedPath.inputPath));
+      candidates.add(toPosixPath(normalizedPath.rawPath));
+    }
   }
   return [...candidates];
 }
 
-async function canonicalizeProjectRoot(cwd: string): Promise<string> {
-  try {
-    return await realpath(cwd);
-  } catch {
-    return resolve(cwd);
+// Do not use path.resolve, path.join, or the JS realpath implementation on
+// the requested spelling: they can reduce parent steps before the OS follows links.
+const realpathInFilesystemOrder = promisify(realpath.native);
+
+function absolutePolicyPath(operand: string, base = process.cwd()): string {
+  if (isAbsolute(operand)) {
+    return operand;
   }
+  const separator = base.endsWith(sep) ? "" : sep;
+  return `${base}${separator}${operand}`;
+}
+
+async function canonicalizeProjectRoot(cwd: string): Promise<string> {
+  const canonical = await realpathInFilesystemOrder(cwd);
+  if (!(await stat(canonical)).isDirectory()) {
+    throw new Error("Policy base must be an existing directory.");
+  }
+  return canonical;
 }
 
 async function canonicalizePath(absolutePath: string): Promise<{
@@ -231,36 +318,59 @@ async function canonicalizePath(absolutePath: string): Promise<{
   readonly exists: boolean;
   readonly nearestExistingParent?: string;
 }> {
+  const missingSegments: string[] = [];
+  let current = absolutePath;
+  let exists = true;
+  for (;;) {
+    const checkedPath = await existingCanonicalPath(current);
+    if (checkedPath !== undefined) {
+      if (exists) {
+        return { canonicalPath: checkedPath, exists: true };
+      }
+      if (!(await stat(checkedPath)).isDirectory()) {
+        throw new Error("Missing policy path suffix has no existing directory parent.");
+      }
+      return {
+        canonicalPath: join(checkedPath, ...missingSegments.reverse()),
+        exists: false,
+        nearestExistingParent: checkedPath,
+      };
+    }
+
+    const parent = dirname(current);
+    const leaf = basename(current);
+    if (parent === current || leaf === "..") {
+      throw new Error("Policy path has an unproven parent component.");
+    }
+    if (leaf !== ".") {
+      missingSegments.push(leaf);
+    }
+    exists = false;
+    current = parent;
+  }
+}
+
+async function existingCanonicalPath(pathValue: string): Promise<string | undefined> {
   try {
-    await stat(absolutePath);
-    return { canonicalPath: await realpath(absolutePath), exists: true };
+    return await realpathInFilesystemOrder(pathValue);
   } catch (error) {
     if (!isMissingPathError(error)) {
       throw error;
     }
-  }
-
-  const missingSegments: string[] = [];
-  let current = absolutePath;
-  while (dirname(current) !== current) {
-    missingSegments.unshift(current.slice(dirname(current).length + 1));
-    current = dirname(current);
+    // ENOENT alone does not distinguish an absent entry from a dangling link.
+    // Inspect the last entry without following it or its trailing separators.
+    const leaf = basename(pathValue);
+    const entry = leaf ? absolutePolicyPath(leaf, dirname(pathValue)) : pathValue;
     try {
-      await stat(current);
-      const canonicalParent = await realpath(current);
-      return {
-        canonicalPath: resolve(canonicalParent, ...missingSegments),
-        exists: false,
-        nearestExistingParent: canonicalParent,
-      };
-    } catch (error) {
-      if (!isMissingPathError(error)) {
-        throw error;
+      await lstat(entry);
+    } catch (entryError) {
+      if (isMissingPathError(entryError)) {
+        return undefined;
       }
+      throw entryError;
     }
+    throw error;
   }
-
-  return { canonicalPath: absolutePath, exists: false };
 }
 
 function hasTraversalSegment(pathValue: string): boolean {
