@@ -77,7 +77,10 @@ export const ASK_BY_RETRY =
 export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): PolicyDecision {
   const { request } = options;
   const command = options.commandClassification ?? (request.command ? classifyShellCommand(request.command) : undefined);
-  const ordinary = evaluateOrdinaryPolicyRequest(options, command);
+  // Do not let a transformed spelling or a supplied partial inventory hide exhaustion.
+  const submitted = command?.inspectionError !== "limit" && request.originalCommand && request.originalCommand !== request.command
+    ? classifyShellCommand(request.originalCommand) : undefined;
+  const ordinary = evaluateOrdinaryPolicyRequest(options, submitted?.inspectionError === "limit" ? submitted : command);
   if (ordinary.outcome === "deny" || (!command?.review && request.reviewMode !== "once")) return ordinary;
   if (command?.review?.checksVisibleCode && ordinary.outcome !== "allow" && ordinary.matchedRules.some(({ category }) => category === "dangerousCommands")) {
     // One-call consent for unknown bytes must not replace a danger decision on visible program text.
@@ -88,9 +91,6 @@ export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): Po
 
 function evaluateOrdinaryPolicyRequest(options: EvaluatePolicyRequestOptions, command: CommandClassification | undefined): PolicyDecision {
   const { policy, request } = options;
-  const pathTargets = request.targets.filter((target): target is PathTarget => target.kind === "path");
-  const normalizedPaths = pathTargets.map((target) => withCommandAccessFlags(normalizedPathFromTarget(target, request.cwd), command));
-
   if (command?.hardDenied || command?.inspectionError) {
     return denyDecision(request, "hard-denied", command.reason, [hardDenyMatchedRule(command)], true, request.reasonCode ?? "hard-denied-command");
   }
@@ -103,6 +103,8 @@ function evaluateOrdinaryPolicyRequest(options: EvaluatePolicyRequestOptions, co
     ...(request.command ? commandRuleMatchCandidates(request.command) : []),
     ...(request.originalCommand && request.originalCommand !== request.command ? commandRuleMatchCandidates(request.originalCommand) : []),
   ]);
+  const pathTargets = request.targets.filter((target): target is PathTarget => target.kind === "path");
+  const normalizedPaths = pathTargets.map((target) => withCommandAccessFlags(normalizedPathFromTarget(target, request.cwd), command));
   const identityDenial = processEnvironmentReadDenial(request, normalizedPaths, command, commandCandidates)
     ?? directoryChangeDenial(request, normalizedPaths, command);
   if (identityDenial) {

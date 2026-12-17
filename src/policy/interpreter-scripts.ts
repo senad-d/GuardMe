@@ -21,6 +21,7 @@ import { collapseByCharacter } from "./text-utils.ts";
 export type ScriptLanguage = "javascript" | "python" | "ruby" | "perl" | "php";
 
 export interface InterpreterScriptExecution {
+  readonly segmentId: number;
   readonly rawPath: string;
   readonly invocation: string;
   readonly language: ScriptLanguage;
@@ -91,23 +92,14 @@ const MAX_CALL_ARGUMENT_CHARS = 4000;
 const STRING_LITERAL = /(["'`])((?:\\.|(?!\1)[^\\\n])*)\1/gu;
 
 export function detectInterpreterScriptExecutions(command: string): readonly InterpreterScriptExecution[] {
-  const executions: InterpreterScriptExecution[] = [];
-  const seen = new Set<string>();
-  for (const segment of extractExecutableCommandSegments(command)) {
+  return extractExecutableCommandSegments(command).flatMap((segment) => {
     const argv = segment.runnerInterpreter?.words.map(({ value }) => value) ?? segment.argv;
     const source = segment.runnerInterpreter?.source ?? segment.programSource;
-    for (const execution of interpreterExecutionsFromTokens(argv, source)) {
-      const key = `${execution.rawPath}\u0000${execution.language}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        executions.push(execution);
-      }
-    }
-  }
-  return executions;
+    return interpreterExecutionsFromTokens(argv, source, segment.segmentId);
+  });
 }
 
-function interpreterExecutionsFromTokens(tokens: readonly string[], source: ProgramSource): readonly InterpreterScriptExecution[] {
+function interpreterExecutionsFromTokens(tokens: readonly string[], source: ProgramSource, segmentId: number): readonly InterpreterScriptExecution[] {
   const interpreter = basename(tokens[0] ?? "").toLowerCase();
   const language = INTERPRETER_LANGUAGES[interpreter] ?? INTERPRETER_LANGUAGES[interpreter.replace(/(?<=[a-z])[\d.]+$/u, "")];
   if (!language) {
@@ -126,7 +118,7 @@ function interpreterExecutionsFromTokens(tokens: readonly string[], source: Prog
   const invocation = tokens.map(quoteCommandToken).join(" ");
   return files
     .filter((file) => source.kind === "file" || file !== "-")
-    .map((rawPath) => ({ rawPath, invocation, language: EXTENSION_LANGUAGES[extname(rawPath).toLowerCase()] ?? language }));
+    .map((rawPath) => ({ segmentId, rawPath, invocation, language: EXTENSION_LANGUAGES[extname(rawPath).toLowerCase()] ?? language }));
 }
 
 // `-r` means --require for node but a one-liner for ruby; `-c` is a config

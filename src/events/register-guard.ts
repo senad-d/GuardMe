@@ -280,7 +280,7 @@ async function mapShellToolCallToPolicyRequest(
   const command = expandAssignedPathVariables(expandStableShellVariables(literalProgram ?? rawCommand, process.env, cwd), process.env, cwd);
   const original = originalCommand ?? rawCommand;
   // Waive review only for the operand resolved above, not for other input in the call.
-  const commandClassification = classifyShellWithProvenance(command, literalProgram ?? original);
+  const commandClassification = classifyShellWithProvenance(command, literalProgram ?? original, original);
   const provenance = shellProvenance(commandClassification, command, original);
   const targets = await shellCommandTargets(commandClassification, cwd, homeDir, shellDirectory);
   if ("error" in targets) {
@@ -313,6 +313,7 @@ async function mapShellToolCallToPolicyRequest(
 }
 
 function unresolvedShellPath(classified: ReturnType<typeof classifyShellCommand>, reason: string): ReturnType<typeof classifyShellCommand> {
+  if (classified.inspectionError === "limit") return classified;
   return { ...classified, kind: "hard-denied", risk: "hard-denied", hardDenied: true, dangerous: true, requiresUserDecision: false, reason, matchedPatterns: ["unresolved-shell-path"] };
 }
 
@@ -325,12 +326,19 @@ function resolveOuterShellScalar(name: string, loopVariable: boolean, cwd: strin
   return loopVariable && !Object.hasOwn(process.env, name) ? "" : undefined;
 }
 
-function classifyShellWithProvenance(command: string, original: string): ReturnType<typeof classifyShellCommand> {
+function classifyShellWithProvenance(command: string, original: string, submittedCommand = original): ReturnType<typeof classifyShellCommand> {
   const classified = classifyShellCommand(command);
+  if (classified.inspectionError === "limit") return classified;
+  const originalClassification = command === original ? classified : classifyShellCommand(original);
+  const submitted = submittedCommand === original ? originalClassification : classifyShellCommand(submittedCommand);
+  const exhausted = [originalClassification, submitted].find(({ inspectionError }) => inspectionError === "limit");
+  if (exhausted) {
+    return { ...classified, inspectionError: "limit", kind: "hard-denied", risk: "hard-denied", hardDenied: true,
+      dangerous: true, requiresUserDecision: false, reason: exhausted.reason, review: undefined };
+  }
   if (command === original || classified.hardDenied) return classified;
-  const submitted = classifyShellCommand(original);
-  if (submitted.inspectionError === "syntax") return { ...submitted, rawCommand: command };
-  return submitted.review ? { ...classified, review: submitted.review } : classified;
+  if (originalClassification.inspectionError === "syntax") return { ...originalClassification, rawCommand: command };
+  return originalClassification.review ? { ...classified, review: originalClassification.review } : classified;
 }
 
 function shellProvenance(classified: ReturnType<typeof classifyShellCommand>, command: string, original: string): Pick<PolicyRequest, "originalCommand" | "reviewMode"> {
@@ -780,7 +788,7 @@ async function inspectInterpreterScriptBeforeExecution(
   // `node --test test/*.test.mjs`: the shell expands the glob, so every match runs.
   const matches = await expandScriptGlob(execution.rawPath, request.cwd);
   if (matches.length > MAX_GLOB_SCRIPT_FILES) {
-    const script: LocalScriptExecution = { rawPath: execution.rawPath, invocation: execution.invocation, shellHint: false, via: "direct" };
+    const script: LocalScriptExecution = { segmentId: execution.segmentId, rawPath: execution.rawPath, invocation: execution.invocation, shellHint: false, via: "direct" };
     return uninspectableScriptBlock(state, ctx, request, script, execution.rawPath, `Script glob '${execution.rawPath}' matches more than ${MAX_GLOB_SCRIPT_FILES} files to inspect.`);
   }
   for (const rawPath of matches) {
@@ -814,7 +822,7 @@ async function inspectInterpreterScriptFile(
   execution: InterpreterScriptExecution,
 ): Promise<ToolCallBlockResult | undefined> {
   const rawPath = await resolveInterpreterScriptPath(execution, request.cwd);
-  const script: LocalScriptExecution = { rawPath, invocation: execution.invocation, shellHint: false, via: "direct" };
+  const script: LocalScriptExecution = { segmentId: execution.segmentId, rawPath, invocation: execution.invocation, shellHint: false, via: "direct" };
   const read = await readScriptForInspection(state, ctx, request, script);
   if ("block" in read) {
     return read.block;

@@ -1915,3 +1915,101 @@ test("input consent is followed by the ordinary decision in the same call", asyn
   assert.ok(prompts[1]?.includes("Allow for session"));
   assert.equal(prompts.length, 2);
 });
+
+
+test("child invocations before code: R18 mocked Bash blocks only restricted child actions even with exact grants", async (t) => {
+  const command = (tool, path) => "printf sibling; nice " + tool + " " + path;
+  const cases = [
+    ["cat", "held.txt", "read", "Synthetic child read restriction"],
+    ["touch", "held.txt", "write", "Synthetic child write restriction"],
+    ["cat", "open.txt", "read", undefined],
+    ["touch", "open.txt", "write", undefined],
+  ];
+  const unknown = ["printf sibling; xargs cat open.txt", 'printf sibling; nice cp open.txt "$DESTINATION"'];
+  const { call, cwd, home } = await boundaryGuard(t, {
+    localPolicy: boundaryGuardPolicy({
+      allow: [...cases.map(([tool, path]) => command(tool, path)), ...unknown],
+      paths: cases.filter(([, , , reason]) => reason).map(([, pattern, action, reason]) => ({ pattern, actions: [action], reason })),
+    }),
+  });
+  const results = [];
+  for (const [tool, path, , reason] of cases) {
+    const raw = command(tool, path);
+    const mapped = await mapToolCallToPolicyRequest(boundaryShell(raw), cwd, home);
+    assert.ok(mapped?.request, "the synthetic Bash request must map");
+    const block = await call(raw);
+    const actions = mapped.request.targets.filter(({ raw: target }) => target === path).map(({ action }) => action);
+    results.push([tool, path, actions, block?.block, reason ? Boolean(block?.reason.includes(reason)) : undefined]);
+  }
+  assert.deepEqual(results, cases.map(([tool, path, action, reason]) => [tool, path, [action], reason ? true : undefined, reason ? true : undefined]));
+  for (const raw of unknown) {
+    const mapped = await mapToolCallToPolicyRequest(boundaryShell(raw), cwd, home);
+    assert.deepEqual([mapped.commandClassification?.inspectionError, (await call(raw))?.block], ["source", true], raw);
+  }
+});
+
+test("child invocations before code: R13 mocked Bash checks complete leaves and never prompts for a limit", async (t) => {
+  const nested = (depth) => "nice ".repeat(depth) + "cat leaf.txt";
+  const transformed = 'printf "%s" "$PWD"; ' + nested(6);
+  const { ctx, call, cwd, home } = await boundaryGuard(t, {
+    localPolicy: boundaryGuardPolicy({ allow: [nested(4), nested(5), nested(6), "nice *", "printf *"] }),
+    environment: { GUARDME_APPROVAL_MODE: "agent" },
+  });
+  ctx.hasUI = true;
+  let prompts = 0;
+  const prompt = async () => { prompts += 1; return undefined; };
+  ctx.ui.select = prompt;
+  ctx.ui.custom = prompt;
+  const cases = [];
+  for (const raw of [nested(4), nested(5), nested(6), transformed]) {
+    const mapped = await mapToolCallToPolicyRequest(boundaryShell(raw), cwd, home);
+    assert.ok(mapped?.request, "the synthetic Bash request must map");
+    const block = await call(raw);
+    cases.push([mapped.commandClassification.inspectionError, block?.block, mapped.request.originalCommand]);
+  }
+  beginGuardMeAgentTurn();
+  const later = await call(nested(6));
+  const automatic = getGuardMeSessionState().warnings.records.some(({ type }) => type === "automatic-decision");
+  assert.deepEqual({ cases, later: later?.block, prompts, automatic }, {
+    cases: [[undefined, undefined, undefined], [undefined, undefined, undefined], ["limit", true, undefined], ["limit", true, transformed]],
+    later: true, prompts: 0, automatic: false,
+  });
+});
+
+test("child invocations before code: V22 mocked Bash inspects the same local, package and interpreter files through exec", async (t) => {
+  const scriptCases = [
+    ["./sample-local.sh < in.txt", "Synthetic local body restriction"],
+    ["npm run sample < in.txt", "Synthetic package body restriction"],
+    ["python3 sample.py < in.txt", "Synthetic interpreter source restriction"],
+  ];
+  const wrapped = (command) => "command exec -a ./label.sh -- " + command;
+  const realProgram = wrapped("note-tool sample");
+  const invalid = "command exec -z note-tool sample";
+  const root = outsideRoot("guardme-child-exec-");
+  const scriptOutput = join(root, "project", "script-output.txt");
+  const { cwd, call } = await boundaryGuard(t, {
+    root,
+    localPolicy: boundaryGuardPolicy({
+      allow: [...scriptCases.flatMap(([command]) => [command, wrapped(command)]), realProgram, invalid],
+      deny: [
+        { pattern: "printf local-note", reason: scriptCases[0][1] },
+        { pattern: "printf package-note", reason: scriptCases[1][1] },
+        { pattern: "note-tool sample", reason: "Synthetic effective program restriction" },
+      ],
+      paths: [{ pattern: scriptOutput, actions: ["write"], reason: scriptCases[2][1] }],
+    }),
+  });
+  await writeFile(join(cwd, "sample-local.sh"), "#!/bin/sh\nprintf local-note\n");
+  await writeFile(join(cwd, "package.json"), JSON.stringify({ scripts: { sample: "printf package-note" } }));
+  await writeFile(join(cwd, "sample.py"), `open(${JSON.stringify(scriptOutput)}, "w")\n`);
+  const reasons = [];
+  for (const [command, reason] of [...scriptCases, [realProgram, "Synthetic effective program restriction"]]) {
+    for (const raw of command === realProgram ? [command] : [command, wrapped(command)]) {
+      const block = await call(raw);
+      reasons.push([raw, block?.block, Boolean(block?.reason.includes(reason))]);
+    }
+  }
+  assert.deepEqual(reasons, [...scriptCases.flatMap(([command]) => [command, wrapped(command)]), realProgram]
+    .map((command) => [command, true, true]));
+  assert.equal((await call(invalid))?.block, true);
+});

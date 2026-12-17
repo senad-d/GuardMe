@@ -101,6 +101,27 @@ export function stdinBinding(redirects: readonly Redirect[]): StdinBinding {
   return descriptors.get(0) ?? { kind: "none" };
 }
 
+/** Select a program from exec's role-separated arguments, not its redirects. */
+export function execProgramIndex(args: readonly string[]): number | "unknown" | undefined {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index] ?? "";
+    if (arg === "--") {
+      const program = args[index + 1];
+      if (program === undefined) return undefined;
+      return program === "" ? "unknown" : index + 1;
+    }
+    if (arg === "") return "unknown";
+    if (!arg.startsWith("-") || arg === "-") return index;
+    const labelIndex = arg.indexOf("a", 1);
+    if (!/^[cl]*$/u.test(arg.slice(1, labelIndex < 0 ? arg.length : labelIndex))) return "unknown";
+    if (labelIndex === arg.length - 1) {
+      index += 1;
+      if (index >= args.length) return "unknown";
+    }
+  }
+  return undefined;
+}
+
 export function splitInvocation(tokens: readonly ShellWord[]): InvocationWords | SyntaxError {
   const words: ShellWord[] = [];
   const redirects: Redirect[] = [];

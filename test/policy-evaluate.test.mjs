@@ -1994,3 +1994,88 @@ test(boundaryDecisionName("R14.merge-guidance", "unresolved redirects advise wri
     assert.match(decision.reason, /write the path literally/);
   }
 });
+
+
+test("child invocations before code: R13 supplied, computed and submitted limit beats exact and family grants", () => {
+  const noSegments = "> out.txt";
+  const submitted = "nice ".repeat(6) + "cat leaf.txt";
+  const transformed = "printf note";
+  const zero = classifyShellCommand(noSegments);
+  assert.deepEqual(extractExecutableCommandSegments(noSegments), []);
+  const fromOriginal = classifyShellCommand(submitted);
+  const inputs = [
+    ["supplied, zero segments", noSegments, undefined, { ...zero, inspectionError: "limit" }],
+    ["computed", submitted, undefined, undefined],
+    ["submitted before transformation", transformed, submitted, { ...fromOriginal, rawCommand: transformed }],
+  ];
+  const outcomes = inputs.flatMap(([label, command, originalCommand, commandClassification]) => [
+    ["exact", command], ["family", command.split(" ")[0] + " *"],
+  ].map(([grant, pattern]) => {
+    const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [exactCommand(pattern)] });
+    const request = { ...shellRequest(identityCwd, command).request, originalCommand };
+    const decision = evaluatePolicyRequest({ policy, request, commandClassification });
+    return [label, grant, { ...decisionFlags(decision), prompt: decision.prompt, choices: decision.choices,
+      automatic: isAgentAutomaticApprovalEligible(decision) }];
+  }));
+  assert.deepEqual(outcomes, inputs.flatMap(([label]) => ["exact", "family"].map((grant) =>
+    [label, grant, { ...hardBlock, prompt: undefined, choices: undefined, automatic: false }])));
+});
+
+test("child invocations: R18 string children keep unresolved non-path arguments and known sibling reads", () => {
+  for (const [argument, unresolved] of [['"$NOTE"', true], ['"$(printf note)$NOTE"', true], ['"$(printf note)"', false], ["note", false]]) {
+    const command = `watch 'printf %s ${argument}; cat sibling.txt'`;
+    const classified = classifyShellCommand(command);
+    const child = extractExecutableCommandSegments(command).find(({ commandName, argv }) => commandName === "printf" && argv[1] === "%s");
+    const decision = boundaryDecision(command, { allowCommands: [exactCommand(command)] });
+    assert.ok(child, command);
+    assert.deepEqual(classified.unresolvedChildren, unresolved ? [{ segmentId: child.segmentId, kind: "arguments" }] : undefined, command);
+    assert.deepEqual([classified.inspectionError, classified.hardDenied, decision.outcome, decision.hard],
+      unresolved ? ["source", true, "deny", true] : [undefined, false, "allow", undefined], command);
+    assert.deepEqual(classified.pathAccesses.map(({ action, rawPath }) => [action, rawPath]), [["read", "sibling.txt"]], command);
+  }
+  const routed = classifyShellCommand(`watch 'sh -c "$NOTE"'`);
+  assert.deepEqual([routed.inspectionError, routed.review?.mode], [undefined, "once"]);
+});
+
+test("child invocations: R13 a complete supplied projection cannot hide submitted exhaustion", () => {
+  const command = "> note.txt";
+  const originalCommand = `${"nice ".repeat(6)}cat leaf.txt`;
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [exactCommand(command)] });
+  const request = { ...shellRequest(identityCwd, command).request, originalCommand };
+  const decision = evaluatePolicyRequest({ policy, request, commandClassification: classifyShellCommand(command) });
+  assert.deepEqual([decisionFlags(decision), isAgentAutomaticApprovalEligible(decision)], [hardBlock, false]);
+});
+
+test("child invocations before code: R66 exec data, stdin code and denial-only spellings keep separate gates", () => {
+  const prefix = "command exec -a ./label.sh -- ";
+  const observed = (command) => {
+    const events = [];
+    const result = classifyShellCommand(command, (...event) => events.push(event));
+    return { result, events };
+  };
+  const data = observed(prefix + "cat < in.txt");
+  const stdin = prefix + "sh -s <<< 'printf source-note'";
+  const deniedBody = boundaryDecision(stdin, {
+    allowCommands: [exactCommand(stdin)], denyCommands: [{ pattern: "printf source-note", reason: "Synthetic stdin body restriction" }],
+  });
+  const wrapped = prefix + 'note-tool "two words" < in.txt';
+  const effective = 'note-tool "two words"';
+  const [segment] = extractExecutableCommandSegments(wrapped);
+  const denyReasons = [wrapped, effective].map((pattern) => boundaryDecision(wrapped, {
+    allowCommands: [exactCommand(wrapped)], denyCommands: [{ pattern, reason: "Synthetic spelling restriction" }],
+  }).reason);
+  const unsupported = [prefix + "sh -s 0<&8", "command exec -z note-tool"].map((command) =>
+    decisionFlags(boundaryDecision(command, { allowCommands: [exactCommand(command)] })));
+  assert.deepEqual({
+    data: [data.events, data.result.pathAccesses.map(({ action, rawPath }) => [action, rawPath])],
+    stdin: [observed(stdin).events, commandRuleMatchCandidates(stdin).includes("printf source-note"), deniedBody.outcome, deniedBody.reason],
+    views: [segment?.matchCandidates.includes(effective), segment?.allowCandidates.includes(effective),
+      boundaryDecision(wrapped, { allowCommands: [exactCommand(effective)] }).outcome === "allow"],
+    denyReasons, unsupported,
+  }, {
+    data: [[], [["read", "in.txt"]]],
+    stdin: [[["stdin", "printf source-note\n"]], true, "deny", "Synthetic stdin body restriction"],
+    views: [true, false, false],
+    denyReasons: ["Synthetic spelling restriction", "Synthetic spelling restriction"], unsupported: [hardBlock, hardBlock],
+  });
+});
