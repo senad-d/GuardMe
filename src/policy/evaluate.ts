@@ -17,6 +17,7 @@ import {
 } from "./action.ts";
 import {
   UNRESOLVED_REDIRECT_REASON,
+  commandDenySeparatorSpelling,
   commandHasMultipleShellSegments,
   commandRuleMatchCandidates,
   commandSegmentRuleMatchCandidates,
@@ -101,7 +102,7 @@ function evaluateOrdinaryPolicyRequest(options: EvaluatePolicyRequestOptions, co
     return identityDenial;
   }
 
-  const commandDeny = firstMatchingCommandRuleForCandidates(policy.denyCommands, commandCandidates);
+  const commandDeny = firstMatchingCommandDeny(policy.denyCommands, commandCandidates);
   if (commandDeny) {
     return denyDecision(request, "medium", commandDeny.reason ?? `Command denied by ${commandDeny.source.kind} policy.`, [matchedRule(commandDeny)], false);
   }
@@ -1245,6 +1246,17 @@ function firstMatchingCommandRuleForCandidates(
   candidates: readonly string[],
 ): SourcedGuardMeRule | undefined {
   return rules.find((rule) => commandRuleMatchesCandidates(rule, candidates));
+}
+
+function firstMatchingCommandDeny(rules: readonly SourcedGuardMeRule[], candidates: readonly string[]): SourcedGuardMeRule | undefined {
+  const separatorSpellings = candidates.map(commandDenySeparatorSpelling);
+  return rules.find(({ pattern }) => {
+    const exactSpelling = commandGlobToRegExp(pattern);
+    if (candidates.some((candidate) => exactSpelling.test(normalizeCommandText(candidate)))) return true;
+    const separatorPattern = commandDenySeparatorSpelling(pattern);
+    const compatible = separatorPattern === pattern.trim() ? exactSpelling : commandGlobToRegExp(separatorPattern);
+    return separatorSpellings.some((candidate) => compatible.test(candidate));
+  });
 }
 
 function firstMatchingExactCommandRuleForCandidates(

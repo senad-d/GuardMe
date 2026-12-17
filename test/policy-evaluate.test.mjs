@@ -1500,7 +1500,9 @@ test(boundaryDecisionName("R14.4", "read and write rules independently constrain
   const command = "< item.txt cat > item.txt <> item.txt >> item.txt";
   const classified = classifyShellCommand(command);
   assert.deepEqual(extractExecutableCommandSegments(command)[0]?.argv, ["cat"]);
-  const actions = new Set(classified.pathAccesses.filter(({ rawPath }) => rawPath === "item.txt").map(({ action }) => action));
+  const inventory = classified.pathAccesses.filter(({ rawPath }) => rawPath === "item.txt").map(({ action }) => action);
+  assert.deepEqual(inventory, ["read", "write", "read", "write", "write"]);
+  const actions = new Set(inventory);
   assert.deepEqual(actions, new Set(["read", "write"]));
   const allowCommands = [exactCommand(command)];
   assert.equal(boundaryDecision(command, { allowCommands }).outcome, "allow");
@@ -1590,6 +1592,49 @@ test(boundaryDecisionName("R23.4", "an exact grant does not fold whitespace, dro
   }
   const withoutInput = { allowCommands: [exactCommand('label-tool "one  two" ""')] };
   assert.notEqual(boundaryDecision(grant, withoutInput, strict).outcome, "allow");
+});
+
+test("shell boundaries rework: R23 quoted denies ignore inter-word separators only", () => {
+  const pattern = "label-tool 'one  two' ''";
+  const reason = "Synthetic quoted command policy";
+  for (const command of ["label-tool   'one  two' ''", "label-tool\t'one  two'\t''", "command ./label-tool < in.txt 'one  two' ''"]) {
+    const decision = boundaryDecision(command, { denyCommands: [{ pattern, reason }], allowCommands: [exactCommand(command)] });
+    assert.deepEqual([decision.outcome, decision.reason], ["deny", reason], command);
+  }
+  for (const command of ["label-tool 'one two' ''", "label-tool 'one  two'"]) {
+    const decision = boundaryDecision(command, { denyCommands: [{ pattern, reason }], allowCommands: [exactCommand(command)] });
+    assert.equal(decision.outcome, "allow", command);
+  }
+  const decision = boundaryDecision("label-tool\t'one  two' ''", { allowCommands: [exactCommand(pattern)] }, { requiresExactCommandAllow: true });
+  assert.notEqual(decision.outcome, "allow");
+});
+
+test("shell boundaries rework: R25 an ambiguous runner source is a mapped hard error before an exact rule", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "guardme-runner-review-"));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  const command = "uv run python3 --label-option sample.py";
+  const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [exactCommand(command)] });
+  const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
+  assert.equal(mapped?.commandClassification?.inspectionError, "source");
+  assert.deepEqual(decisionFlags(evaluatePolicyRequest({ policy, ...mapped })), hardBlock);
+});
+
+test("shell boundaries rework: R67 search traversal uses only parsed options", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "guardme-search-boundary-"));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  for (const [command, root, expected] of [
+    ["grep -e '--' -r catalog < in.txt", "catalog", [true, true]],
+    ["rg -e '--' --hidden catalog > out.txt", "catalog", [true, true]],
+    ["rg --regexp '--hidden' catalog", "catalog", [true, false]],
+    ["rg --glob '--hidden' phrase -- catalog", "catalog", [true, false]],
+    ["rg -e phrase -- catalog --hidden", "catalog", [true, false]],
+    ["grep -epattern -e '-r' -- catalog", "catalog", [undefined, undefined]],
+  ]) {
+    const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
+    const target = mapped?.request?.targets.find(({ raw }) => raw === root);
+    assert.ok(target, command);
+    assert.deepEqual([target.recursiveSearch, target.searchIncludesHidden], expected, command);
+  }
 });
 
 test(boundaryDecisionName("R23.7", "exact output reuse cannot approve a compound or a changed literal word inventory"), () => {

@@ -5,11 +5,9 @@ import {
   containsProtectedEnvReference,
   extractExecutableCommandSegments,
   quoteCommandToken,
-  selectProgram,
   type ProgramSource,
 } from "./commands.ts";
 import type { ExtractedScriptCommand } from "./script-content.ts";
-import type { ShellWord } from "./shell-words.ts";
 import { collapseByCharacter } from "./text-utils.ts";
 
 // Script files run by an interpreter (`python3 x.py`, `node x.js`, `./x.py`)
@@ -87,9 +85,6 @@ const VALUE_OPTIONS = new Set([
 const INLINE_OPTIONS = new Set(["-e", "-E", "-p", "--eval", "--print", "-m", "-r", "-c"]);
 const RUN_SUBCOMMANDS = new Set(["run", "exec", "x"]);
 const MULTI_FILE_FLAGS = new Set(["--test"]);
-const SCRIPT_RUNNER_PREFIXES: readonly (readonly string[])[] = [["uv", "run"], ["poetry", "run"], ["pipenv", "run"], ["pnpm", "exec"], ["npx"], ["pdm", "run"], ["hatch", "run"]];
-
-const RUNNER_VALUE_OPTIONS = new Set(["--with", "--python", "--project", "--directory", "--package", "-p", "--env-file", "--group", "--extra"]);
 // For bun a bare word after `bun`/`bun run` is a package.json script name.
 const EXTENSION_REQUIRED_INTERPRETERS = new Set(["bun"]);
 const MAX_CALL_ARGUMENT_CHARS = 4000;
@@ -99,9 +94,9 @@ export function detectInterpreterScriptExecutions(command: string): readonly Int
   const executions: InterpreterScriptExecution[] = [];
   const seen = new Set<string>();
   for (const segment of extractExecutableCommandSegments(command)) {
-    const words = stripRunnerPrefix(segment.effectiveWords);
-    const source = words === segment.effectiveWords ? segment.programSource : selectProgram(words);
-    for (const execution of interpreterExecutionsFromTokens(words.map(({ value }) => value), source)) {
+    const argv = segment.runnerInterpreter?.words.map(({ value }) => value) ?? segment.argv;
+    const source = segment.runnerInterpreter?.source ?? segment.programSource;
+    for (const execution of interpreterExecutionsFromTokens(argv, source)) {
       const key = `${execution.rawPath}\u0000${execution.language}`;
       if (!seen.has(key)) {
         seen.add(key);
@@ -110,19 +105,6 @@ export function detectInterpreterScriptExecutions(command: string): readonly Int
     }
   }
   return executions;
-}
-
-function stripRunnerPrefix(tokens: readonly ShellWord[]): readonly ShellWord[] {
-  const prefix = SCRIPT_RUNNER_PREFIXES.find((candidate) => candidate.every((word, index) => tokens[index]?.value === word));
-  if (!prefix) {
-    return tokens;
-  }
-  const rest = tokens.slice(prefix.length);
-  let index = 0;
-  while (index < rest.length && rest[index]?.value.startsWith("-")) {
-    index += RUNNER_VALUE_OPTIONS.has(rest[index]?.value ?? "") ? 2 : 1;
-  }
-  return rest.slice(index);
 }
 
 function interpreterExecutionsFromTokens(tokens: readonly string[], source: ProgramSource): readonly InterpreterScriptExecution[] {

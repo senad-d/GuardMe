@@ -212,6 +212,25 @@ test(name("R25.7", "local, package and interpreter selectors are insensitive to 
   }
 });
 
+test("shell boundaries rework: R25 Bash single dash ends options before selection of a file", () => {
+  const command = "bash - < input.txt 'script label.sh'";
+  assert.equal(extractExecutableCommandSegments(command)[0]?.programSource.kind, "file");
+  assert.deepEqual(detectLocalScriptExecutions(command).map(({ rawPath }) => rawPath), ["script label.sh"]);
+  assert.equal(runsCodeFromInput(command), false);
+  for (const stdin of ["bash -s - script.sh <<< ':'", "bash - <<< ':'"]) {
+    assert.deepEqual(detectLocalScriptExecutions(stdin), []);
+    assert.deepEqual(observe(stdin).events, [["stdin", ":\n"]]);
+  }
+});
+
+test("shell boundaries rework: R25 existing runner file selection stays separate from non-file modes", () => {
+  const file = "uv run --python 3.12 python3 > out.txt 'script label.py' -c extra";
+  assert.deepEqual(detectInterpreterScriptExecutions(file).map(({ rawPath }) => rawPath), ["script label.py"]);
+  for (const args of ["--help", "-c '# label'", "-"]) {
+    assert.deepEqual(detectInterpreterScriptExecutions(`uv run python3 ${args}`), []);
+  }
+});
+
 test(name("R25.selected-file", "a quoted operator-like filename remains the selected interpreter file"), () => {
   for (const command of ["python3 '<sample.py'", "python3 < in.txt '<sample.py' > out.txt"]) {
     const [segment] = extractExecutableCommandSegments(command);

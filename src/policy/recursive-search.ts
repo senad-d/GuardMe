@@ -3,7 +3,7 @@ import { basename, relative, resolve } from "node:path";
 
 import type { MergedGuardMePolicyConfig, SourcedGuardMePathRule } from "../config/merge-policy.ts";
 import type { ExecutableCommandSegment } from "./commands.ts";
-import { splitGrepArgs } from "./grep-args.ts";
+import { isGrepRecursiveFlag, splitGrepArgs } from "./grep-args.ts";
 import { isPathInside } from "./paths.ts";
 
 // Reads are open across the system, so a recursive content search rooted
@@ -29,23 +29,14 @@ export function recursiveSearchRoots(segments: readonly ExecutableCommandSegment
       continue;
     }
     const args = segment.argv.slice(1);
-    const endOfOptions = args.indexOf("--");
     const isRg = command === "rg";
-    const { operands, nonPathIndexes } = splitGrepArgs(args, isRg);
-    const flags = args.filter((_arg, index) => (endOfOptions < 0 || index < endOfOptions) && !nonPathIndexes.has(index));
-    if (!isRg && !flags.some(isGrepRecursiveFlag)) continue;
-    const includesHidden = !isRg || flags.some((arg) => RG_HIDDEN_FLAGS.has(arg));
+    const { operands, options } = splitGrepArgs(args, isRg);
+    if (!isRg && !options.some(isGrepRecursiveFlag)) continue;
+    const includesHidden = !isRg || options.some((arg) => RG_HIDDEN_FLAGS.has(arg));
     const paths = operands.length === 0 ? ["."] : operands.filter((operand) => operand !== "-");
     for (const raw of paths) roots.push({ raw, includesHidden });
   }
   return roots;
-}
-
-function isGrepRecursiveFlag(arg: string): boolean {
-  if (arg === "--recursive" || arg === "--dereference-recursive" || arg === "-d" || arg.startsWith("--directories=recurse")) {
-    return true;
-  }
-  return /^-[A-Za-z]+$/u.test(arg) && /[rR]/u.test(arg);
 }
 
 /** True when a path component strictly below root starts with a dot. */

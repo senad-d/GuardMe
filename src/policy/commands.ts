@@ -2,7 +2,7 @@ import { basename, dirname, join } from "node:path";
 
 import type { PolicyAction, RiskLevel } from "./action.ts";
 import { curlFileAccess } from "./curl.ts";
-import { credentialScanArgs, splitGrepArgs } from "./grep-args.ts";
+import { credentialScanArgs, isGrepRecursiveFlag, splitGrepArgs } from "./grep-args.ts";
 import { prepareShellHeredocs, type HeredocInput, type PreparedHeredocs } from "./heredocs.ts";
 import { containsCredentialKeyword, isProtectedEnvFileSegment } from "./sensitive-paths.ts";
 import { isAsciiDigit, isAsciiLetter, isShellIdentifier } from "./shell-identifiers.ts";
@@ -103,6 +103,7 @@ export interface ExecutableCommandSegment {
   readonly argv: readonly string[];
   readonly directExecutable: boolean;
   readonly programSource: ProgramSource;
+  readonly runnerInterpreter?: RunnerInterpreterInvocation;
   readonly programInspected: boolean;
 }
 
@@ -351,6 +352,7 @@ interface ProjectedSegment extends LexicalSegment {
   readonly innerCommand?: string;
   readonly directExecutable: boolean;
   readonly programSource: ProgramSource;
+  readonly runnerInterpreter: RunnerInterpreterInvocation | undefined;
   readonly originalText: string;
   readonly hasDocument: boolean;
   readonly uncertainExecutable: boolean;
@@ -414,7 +416,8 @@ function projectSegment(command: string, lexical: LexicalSegment, ranges: NonNul
   return {
     ...lexical, invocation, effectiveWords, argv, innerCommand: unwrapped.innerCommand,
     directExecutable: index === 0 && executable !== undefined && (!executable.dynamic || TEST_COMMANDS.has(executable.value)),
-    programSource: selectProgram(effectiveWords), originalText: command.slice(range ? range.start : first, range ? range.end : last),
+    programSource: selectProgram(effectiveWords), runnerInterpreter: selectRunnerInterpreter(effectiveWords),
+    originalText: command.slice(range ? range.start : first, range ? range.end : last),
     hasDocument: document,
     uncertainExecutable: Boolean(executable?.dynamic && !lookup && !TEST_COMMANDS.has(executable.value)),
   };
@@ -671,7 +674,7 @@ function executableSegmentFromClassification(
   const { originalText, invocation, effectiveWords, argv, programSource, directExecutable } = unit;
   const commandName = classified.commandName && classified.commandName !== "redirection" ? classified.commandName : basename(argv[0] ?? "").toLowerCase();
   const allowCandidates = segmentGrantCandidates(command, unit);
-  const matchCandidates = uniqueStrings([originalText, ...allowCandidates, ...effectiveCandidates(unit)]);
+  const matchCandidates = uniqueStrings([originalText, ...allowCandidates, ...effectiveCandidates(command, unit)]);
   const normalizedText = renderedInvocation(unit);
   return {
     originalText, normalizedText, commandName, sourceKind,
@@ -682,7 +685,7 @@ function executableSegmentFromClassification(
     classification: classificationWithoutPriority, matchCandidates, allowCandidates,
     wildcardOnlyCandidate: wildcardOnlyCandidate(command, unit, normalizedText),
     ...(redirectOnlyDanger ? { redirectOnlyDanger } : {}),
-    invocation, effectiveWords, argv, directExecutable, programSource, programInspected,
+    invocation, effectiveWords, argv, directExecutable, programSource, programInspected, runnerInterpreter: unit.runnerInterpreter,
   };
 }
 
@@ -1628,21 +1631,32 @@ function pathAccessesForAction(paths: readonly string[], action: PolicyAction): 
   return paths.map((rawPath) => ({ rawPath, action }));
 }
 
-function effectiveCandidates(unit: ProjectedSegment): readonly string[] {
-  const words = unit.invocation.words;
-  const values = wordValues(words.slice(leadingControlCount(words)));
+function effectiveCandidates(command: string, unit: ProjectedSegment): readonly string[] {
+  const invocationWords = unit.invocation.words;
+  const words = invocationWords.slice(leadingControlCount(invocationWords));
+  const values = wordValues(words);
   const candidates = [joinTokensAsRuleCommand(values), joinTokensAsRuleCommand(unit.argv)];
+  if (!unit.expandedFunction) candidates.push(sourceSpelling(command, words));
   let position = skipLeadingEnvAssignments(values, 0);
   while (position < values.length) {
-    const executable = values[position] ?? "";
-    const bare = basename(executable);
-    candidates.push(joinTokensAsRuleCommand(values.slice(position)));
-    if (bare !== executable) candidates.push(joinTokensAsRuleCommand([bare, ...values.slice(position + 1)]));
+    addEffectiveDenySpellings(candidates, values.slice(position), words.slice(position), unit.expandedFunction ? undefined : command);
     const next = indexAfterPrefix(values, position);
     if (next === undefined || next <= position) break;
     position = next;
   }
-  return candidates.filter((candidate): candidate is string => candidate !== undefined);
+  return candidates.filter((candidate): candidate is string => Boolean(candidate));
+}
+
+function addEffectiveDenySpellings(candidates: (string | undefined)[], values: readonly string[], words: readonly ShellWord[], command: string | undefined): void {
+  const executable = values[0] ?? "";
+  const bare = basename(executable);
+  candidates.push(joinTokensAsRuleCommand(values));
+  if (bare !== executable) candidates.push(joinTokensAsRuleCommand([bare, ...values.slice(1)]));
+  const firstWord = words[0];
+  if (command === undefined || !firstWord) return;
+  const spelling = sourceSpelling(command, words);
+  candidates.push(spelling);
+  if (bare !== executable) candidates.push(`${quoteCommandToken(bare)}${spelling.slice(firstWord.end - firstWord.start)}`);
 }
 
 function indexAfterPrefix(words: readonly string[], index: number): number | undefined {
@@ -1752,6 +1766,24 @@ function sourceSpelling(command: string, tokens: readonly ShellWord[]): string {
   return spelling.trim();
 }
 
+/** Collapse only horizontal gaps between lexemes, for deny comparisons only. */
+export function commandDenySeparatorSpelling(command: string): string {
+  if (!/ {2}|\t/u.test(command)) return command.trim();
+  const inputs: HeredocInput[] = [];
+  const prepared = prepareShellHeredocs(command, (doc) => inputs.push(doc));
+  if (prepared.error) return command.trim();
+  const lexed = lexShellCommand(command, { bodies: prepared.bodies, inputs });
+  if ("error" in lexed) return command.trim();
+  let spelling = "";
+  let end = 0;
+  for (const token of lexed.tokens) {
+    const gap = command.slice(end, token.start);
+    spelling += (/^[ \t]+$/u.test(gap) ? " " : gap) + command.slice(token.start, token.end);
+    end = token.end;
+  }
+  return (spelling + command.slice(end)).trim();
+}
+
 function normalizeCommandText(command: string): string {
   return command.trim();
 }
@@ -1812,10 +1844,6 @@ function rebaseNestedClassification(
   };
 }
 
-function distinctPathAccesses(accesses: readonly CommandPathAccess[]): readonly CommandPathAccess[] {
-  return [...new Map(accesses.map((access) => [JSON.stringify([access.rawPath, access.action, access.directoryChange, access.existenceOnly, access.unresolvedRedirect]), access])).values()];
-}
-
 function aggregateCommandClassification(
   rawCommand: string,
   selected: SegmentClassification,
@@ -1840,7 +1868,7 @@ function aggregateCommandClassification(
     actions,
     matchedPatterns,
     targetPaths,
-    pathAccesses: distinctPathAccesses(classifications.flatMap((classification) => classification.pathAccesses)),
+    pathAccesses: classifications.flatMap((classification) => classification.pathAccesses),
     credentialAccess: classifications.some((classification) => classification.credentialAccess),
   };
 }
@@ -2163,23 +2191,45 @@ type SelectedInspection =
   | { readonly kind: "error" | "review"; readonly reason: string }
   | { readonly kind: "shell" | "inline" | "stdin"; readonly text: string; readonly shell: boolean };
 
-function codeRunnerKind(executable: string): string {
-  const name = basename(executable).toLowerCase();
+function codeRunnerKind(name: string): string {
   if (STDIN_SHELLS.has(name)) return "shell";
   if (PYTHON_NAME.test(name)) return "python";
   return name === "nodejs" ? "node" : name;
 }
 
-export function selectProgram(words: readonly ShellWord[]): ProgramSource {
+function selectProgram(words: readonly ShellWord[]): ProgramSource {
   const executable = words[0];
   if (!executable) return { kind: "none" };
-  const kind = codeRunnerKind(executable.value);
-  if (kind === "shell") return selectShellProgram(words.slice(1));
+  const reader = basename(executable.value).toLowerCase();
+  const kind = codeRunnerKind(reader);
+  if (kind === "shell") return selectShellProgram(reader, words.slice(1));
   const options = RUNNER_OPTIONS.get(kind);
   return options ? selectInterpreterProgram(kind, words.slice(1), options) : { kind: "unrecognized" };
 }
 
+interface RunnerInterpreterInvocation {
+  readonly words: readonly ShellWord[];
+  readonly source: ProgramSource;
+}
+
+const SCRIPT_RUNNER_PREFIXES = [["uv", "run"], ["poetry", "run"], ["pipenv", "run"], ["pnpm", "exec"], ["npx"], ["pdm", "run"], ["hatch", "run"]] as const;
+const RUNNER_VALUE_OPTIONS = new Set(["--with", "--python", "--project", "--directory", "--package", "-p", "--env-file", "--group", "--extra"]);
+
+function selectRunnerInterpreter(tokens: readonly ShellWord[]): RunnerInterpreterInvocation | undefined {
+  const prefix = SCRIPT_RUNNER_PREFIXES.find((candidate) => candidate.every((word, index) => tokens[index]?.value === word));
+  if (!prefix) return undefined;
+  let index = prefix.length;
+  while (index < tokens.length && tokens[index]?.value.startsWith("-")) {
+    index += RUNNER_VALUE_OPTIONS.has(tokens[index]?.value ?? "") ? 2 : 1;
+  }
+  const words = tokens.slice(index);
+  const kind = codeRunnerKind(basename(words[0]?.value ?? "").toLowerCase());
+  const options = RUNNER_OPTIONS.get(kind);
+  return { words, source: options ? selectInterpreterProgram(kind, words.slice(1), options) : { kind: "unrecognized" } };
+}
+
 interface ShellReaderMode {
+  readonly reader: string;
   stdin: boolean;
   syntaxOnly: boolean;
   interactiveOrPlus: boolean;
@@ -2187,8 +2237,8 @@ interface ShellReaderMode {
 
 type ProgramOption = { readonly nextIndex: number } | { readonly source: ProgramSource };
 
-function selectShellProgram(args: readonly ShellWord[]): ProgramSource {
-  const mode: ShellReaderMode = { stdin: false, syntaxOnly: false, interactiveOrPlus: false };
+function selectShellProgram(reader: string, args: readonly ShellWord[]): ProgramSource {
+  const mode: ShellReaderMode = { reader, stdin: false, syntaxOnly: false, interactiveOrPlus: false };
   let index = 0;
   for (;;) {
     const option = shellProgramOption(args, index, mode);
@@ -2205,7 +2255,7 @@ function shellProgramOption(args: readonly ShellWord[], index: number, mode: She
   const noExec = mode.syntaxOnly && !mode.interactiveOrPlus;
   if (!word) return { source: shellPositional(undefined, mode.stdin, noExec) };
   if (word.dynamic) return { source: uncertainProgram() };
-  if (arg === "--") {
+  if (arg === "--" || (arg === "-" && mode.reader === "bash")) {
     const positional = args[index + 1];
     if (positional && !mode.stdin && !noExec && positional.value !== "-") return { source: requiredProgramWord("file", positional) };
     return { source: shellPositional(undefined, mode.stdin, noExec) };
@@ -2327,6 +2377,8 @@ function selectInspection(unit: ProjectedSegment, documents: readonly HeredocInp
   if (unit.uncertainExecutable) return { kind: "error", reason: DYNAMIC_EXECUTABLE_REASON };
   const source = unit.programSource;
   if (source.kind === "error") return source;
+  const runnerSource = unit.runnerInterpreter?.source;
+  if (runnerSource?.kind === "error") return runnerSource;
   if (source.kind === "stdin") return inspectStdin(unit, source.shell, documents);
   if (source.kind === "inline" || source.kind === "shell") {
     if (source.word.dynamic) return reviewProgram("The program operand may expand to bytes GuardMe cannot inspect.");
@@ -2950,12 +3002,8 @@ function grepPathOperands(args: readonly string[], recursiveByDefault = false): 
   if (split.operands.length > 0) {
     return uniqueStrings([...split.operands, ...split.optionFiles]);
   }
-  const searchesTree = recursiveByDefault || grepArgsAreRecursive(args);
+  const searchesTree = recursiveByDefault || split.options.some(isGrepRecursiveFlag);
   return uniqueStrings([...(searchesTree ? ["."] : []), ...split.optionFiles]);
-}
-
-function grepArgsAreRecursive(args: readonly string[]): boolean {
-  return args.some((arg) => arg === "--recursive" || hasShortOptionFlag(arg, "r"));
 }
 
 const FIND_GLOBAL_SYMLINK_OPTIONS = new Set(["-H", "-L", "-P"]);
@@ -3464,13 +3512,6 @@ function hasInlineLongOptionValue(arg: string, optionsWithValues: ReadonlySet<st
   return false;
 }
 
-function hasShortOptionFlag(arg: string, flag: string): boolean {
-  if (!arg.startsWith("-") || arg.startsWith("--") || arg.length <= 1) {
-    return false;
-  }
-  const flags = arg.slice(1);
-  return [...flags].every(isAsciiLetter) && flags.toLowerCase().includes(flag.toLowerCase());
-}
 
 function isAsciiOctalDigit(character: string): boolean {
   const codePoint = character.codePointAt(0);
