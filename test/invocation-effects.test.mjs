@@ -485,6 +485,24 @@ test("child invocations: R18 grep option-file effects use their own argument occ
   }
 });
 
+test("child invocations: R18 a head count cannot erase a separate known read", () => {
+  const cases = [
+    ['"$COUNT"', "'$COUNT'", "$COUNT", true],
+    ['"$COUNT"', "note.txt", "note.txt", true],
+    ["2", "'$COUNT'", "$COUNT", false],
+  ];
+  for (const option of ["-n", "--lines"]) {
+    for (const [count, filename, target, unresolved] of cases) {
+      const command = `nice head ${option} ${count} ${filename}`;
+      const result = classifyShellCommand(command);
+      assert.deepEqual(ownedEffects(result), [[1, 0, target, "read"]], command);
+      assert.deepEqual(result.targetPaths, [target], command);
+      assert.deepEqual([result.inspectionError, result.hardDenied, result.unresolvedChildren],
+        unresolved ? ["source", true, [{ segmentId: 1, kind: "arguments" }]] : [undefined, false, undefined], command);
+    }
+  }
+});
+
 test("child invocations: R18 a wrapped copy publishes both classified path actions", () => {
   const command = "nice cp in.txt out.txt";
   const [, child] = extractExecutableCommandSegments(command);

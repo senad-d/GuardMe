@@ -3530,6 +3530,11 @@ function hardDeniedDiskReason(commandName: string, args: readonly string[]): str
 function invocationPathOperands(commandName: string | undefined, args: readonly string[], words: readonly ShellWord[]): readonly PathOperand[] {
   if (!commandName) return [];
   if (GREP_COMMANDS.has(commandName)) return grepPathOperands(args, words, commandName === "rg");
+  if (commandName === "head") {
+    // Count arguments are not paths; keep the original word for each filename.
+    const first = firstNonOptionIndex(args, HEAD_COUNT_OPTIONS);
+    return first === undefined ? [] : words.slice(first).map((word) => ({ rawPath: word.value, word }));
+  }
   const paths = extractLikelyPathOperands(commandName, args);
   return paths ? paths.map((rawPath) => ({ rawPath })) : genericPathOperands(commandName, words);
 }
@@ -3549,11 +3554,6 @@ function extractLikelyPathOperands(commandName: string, args: readonly string[])
     }
     case "tee":
       return operands.filter((arg) => !arg.startsWith("-"));
-    case "head": {
-      // A computed line/byte count is not a path. Filenames after it still are.
-      const first = firstNonOptionIndex(operands, HEAD_COUNT_OPTIONS);
-      return first === undefined ? [] : operands.slice(first);
-    }
     case "sed":
       return sedPathOperands(operands);
     case "awk":
