@@ -457,6 +457,34 @@ test("child invocations: R65 equal-spelling copy operands retain the action of t
   }
 });
 
+test("child invocations: R18 a grep pattern cannot erase a separate known read", () => {
+  const cases = [
+    ['nice grep "$LABEL=note.txt" note.txt', true],
+    ['nice grep "$LABEL=other.txt" note.txt', true],
+    ["nice grep '$LABEL=note.txt' note.txt", false],
+    ['nice grep -r "$LABEL=."', true, "."],
+  ];
+  for (const [command, unresolved, target = "note.txt"] of cases) {
+    const result = classifyShellCommand(command);
+    assert.deepEqual(ownedEffects(result), [[1, 0, target, "read"]], command);
+    assert.deepEqual(result.targetPaths, [target], command);
+    assert.deepEqual([result.inspectionError, result.hardDenied, result.unresolvedChildren],
+      unresolved ? ["source", true, [{ segmentId: 1, kind: "arguments" }]] : [undefined, false, undefined], command);
+  }
+});
+
+test("child invocations: R18 grep option-file effects use their own argument occurrences", () => {
+  const literal = classifyShellCommand("nice grep --file=patterns.txt note.txt");
+  assert.deepEqual(ownedEffects(literal), [[1, 0, "note.txt", "read"], [1, 1, "patterns.txt", "read"]]);
+  assert.deepEqual([literal.inspectionError, literal.hardDenied], [undefined, false]);
+  for (const command of [`nice grep -f "$RULES" '$RULES'`, `nice grep --file="$RULES" '$RULES'`, `nice grep -f"$RULES" '$RULES'`]) {
+    const result = classifyShellCommand(command);
+    assert.deepEqual(ownedEffects(result), [[1, 0, "$RULES", "read"]], command);
+    assert.deepEqual([result.inspectionError, result.hardDenied, result.unresolvedChildren],
+      ["source", true, [{ segmentId: 1, kind: "arguments" }]], command);
+  }
+});
+
 test("child invocations: R18 a wrapped copy publishes both classified path actions", () => {
   const command = "nice cp in.txt out.txt";
   const [, child] = extractExecutableCommandSegments(command);

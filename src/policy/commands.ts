@@ -126,7 +126,8 @@ export interface ExecutableCommandSegment {
 
 interface PathOperand {
   readonly rawPath: string;
-  readonly word?: ShellWord;
+  /** Null for an implicit path; undefined for string-only operand projections. */
+  readonly word?: ShellWord | null;
 }
 
 type UnownedPathEffect = PathEffect & Pick<PathOperand, "word">;
@@ -1436,8 +1437,9 @@ function isUncertainChildWord(word: ShellWord): boolean {
 function knownChildOperandEffects(classified: UnownedClassification, words: readonly ShellWord[], uncertainWords: readonly ShellWord[]): UnownedClassification {
   const unresolved = new Set([...uncertainWords, ...words.filter(({ processSubstitution }) => processSubstitution)]);
   if (!unresolved.size) return classified;
-  const isKnown = (effect: PathOperand) => effect.word ? !unresolved.has(effect.word) :
-    ![...unresolved].some((word) => effectUsesWord(effect, word));
+  const isKnown = (effect: PathOperand) => effect.word === undefined
+    ? ![...unresolved].some((word) => effectUsesWord(effect, word))
+    : effect.word === null || !unresolved.has(effect.word);
   const pathAccesses = classified.pathAccesses.filter(isKnown);
   const operandPaths = new Set(classified.pathAccesses.map(({ rawPath }) => rawPath));
   const knownPaths = new Set(pathAccesses.map(({ rawPath }) => rawPath));
@@ -1457,7 +1459,7 @@ function unresolvedChildInputs(carrier: UnownedClassification, redirects: Unowne
 }
 
 function effectUsesWord(effect: PathOperand, word: ShellWord): boolean {
-  return effect.word ? effect.word === word : effect.rawPath === word.value || word.value.endsWith(`=${effect.rawPath}`);
+  return effect.word === undefined ? effect.rawPath === word.value || word.value.endsWith(`=${effect.rawPath}`) : effect.word === word;
 }
 
 function classifyInvocationCarrier(context: ExecutableSegmentClassificationContext, splitEnvironment: boolean): UnownedClassification {
@@ -1471,8 +1473,7 @@ function createSegmentClassificationContext(rawCommand: string, words: readonly 
   const [executable, ...argumentWords] = words;
   const commandName = executable?.value ? basename(executable.value).toLowerCase() : undefined;
   const args = wordValues(argumentWords);
-  const specializedPaths = extractLikelyPathOperands(commandName, args);
-  const operands = specializedPaths ? specializedPaths.map((rawPath) => ({ rawPath })) : genericPathOperands(commandName, argumentWords);
+  const operands = invocationPathOperands(commandName, args, argumentWords);
   const targetPaths = operands.map(({ rawPath }) => rawPath);
   const credentialAccess = targetPaths.some(isCredentialLikePath);
   const inspectedCode = "parts" in source && !source.shell ? source.parts.map(({ text }) => text) : [];
@@ -3526,14 +3527,15 @@ function hardDeniedDiskReason(commandName: string, args: readonly string[]): str
   return undefined;
 }
 
-function extractLikelyPathOperands(commandName: string | undefined, args: readonly string[]): readonly string[] | undefined {
-  if (!commandName) {
-    return [];
-  }
+function invocationPathOperands(commandName: string | undefined, args: readonly string[], words: readonly ShellWord[]): readonly PathOperand[] {
+  if (!commandName) return [];
+  if (GREP_COMMANDS.has(commandName)) return grepPathOperands(args, words, commandName === "rg");
+  const paths = extractLikelyPathOperands(commandName, args);
+  return paths ? paths.map((rawPath) => ({ rawPath })) : genericPathOperands(commandName, words);
+}
+
+function extractLikelyPathOperands(commandName: string, args: readonly string[]): readonly string[] | undefined {
   const operands = args;
-  if (GREP_COMMANDS.has(commandName)) {
-    return grepPathOperands(operands, commandName === "rg");
-  }
   if (TEST_COMMANDS.has(commandName)) {
     return testPathOperands(operands);
   }
@@ -3569,8 +3571,7 @@ function extractLikelyPathOperands(commandName: string | undefined, args: readon
   }
 }
 
-function genericPathOperands(commandName: string | undefined, args: readonly ShellWord[]): readonly PathOperand[] {
-  if (!commandName) return [];
+function genericPathOperands(commandName: string, args: readonly ShellWord[]): readonly PathOperand[] {
   if (
     READ_COMMANDS.has(commandName) ||
     ADDITIONAL_READ_COMMANDS.has(commandName) ||
@@ -3589,13 +3590,13 @@ function genericPathOperands(commandName: string | undefined, args: readonly She
 // `>& file` writes the file like `> file`; `>&2`, `2>&1` and `>&2-` only duplicate or move a descriptor.
 const HEAD_COUNT_OPTIONS = new Set(["-n", "--lines", "-c", "--bytes"]);
 
-function grepPathOperands(args: readonly string[], recursiveByDefault = false): readonly string[] {
+function grepPathOperands(args: readonly string[], words: readonly ShellWord[], recursiveByDefault: boolean): readonly PathOperand[] {
   const split = splitGrepArgs(args, recursiveByDefault);
-  if (split.operands.length > 0) {
-    return [...split.operands, ...split.optionFiles];
+  const paths: PathOperand[] = split.pathArguments.map(({ value, index }) => ({ rawPath: value, word: words[index] }));
+  if (split.operands.length === 0 && (recursiveByDefault || split.options.some(isGrepRecursiveFlag))) {
+    paths.unshift({ rawPath: ".", word: null });
   }
-  const searchesTree = recursiveByDefault || split.options.some(isGrepRecursiveFlag);
-  return [...(searchesTree ? ["."] : []), ...split.optionFiles];
+  return paths;
 }
 
 const FIND_GLOBAL_SYMLINK_OPTIONS = new Set(["-H", "-L", "-P"]);
