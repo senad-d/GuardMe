@@ -349,6 +349,10 @@ function shellProvenance(classified: ReturnType<typeof classifyShellCommand>, co
 }
 
 type EvaluatedCall = { readonly request: PolicyRequest; readonly commandClassification?: ReturnType<typeof classifyShellCommand> };
+interface ScriptApprovalCache {
+  readonly entries: Set<string> | undefined;
+  readonly wholeScript?: { readonly path: string; readonly invocation: string };
+}
 
 function ordinaryDecisionAfterReview(state: GuardMeSessionState, mapped: EvaluatedCall, packageDefaultsAfterInputReview = false): PolicyDecision {
   const { reviewMode: _mode, ...request } = mapped.request;
@@ -376,11 +380,11 @@ async function handleEvaluatedDecision(
   ctx: GuardedToolCallContext,
   mapped: EvaluatedCall,
   decision: PolicyDecision,
-  approvedSegments?: Set<string>,
+  approvals?: ScriptApprovalCache,
 ): Promise<ToolCallBlockResult | undefined> {
-  const blocked = await handleScriptCommandDecision(state, ctx, mapped.request, decision, approvedSegments);
+  const blocked = await handleScriptCommandDecision(state, ctx, mapped.request, decision, approvals);
   if (blocked || !isInspectionReview(decision)) return blocked;
-  return handleScriptCommandDecision(state, ctx, mapped.request, ordinaryDecisionAfterReview(state, mapped), approvedSegments);
+  return handleScriptCommandDecision(state, ctx, mapped.request, ordinaryDecisionAfterReview(state, mapped), approvals);
 }
 
 function isInspectionReview(decision: PolicyDecision): boolean {
@@ -703,7 +707,10 @@ async function evaluateShellScriptAsCommand(
       return nestedBlock;
     }
   }
-  const handled = await handleEvaluatedDecision(state, ctx, mapped, decision, approvedSegments);
+  const handled = await handleEvaluatedDecision(state, ctx, mapped, decision, {
+    entries: approvedSegments,
+    wholeScript: { path: read.path, invocation: script.invocation },
+  });
   return handled ? block(`GuardMe blocked local script ${script.rawPath} before execution.\n\n${handled.reason}`) : undefined;
 }
 
@@ -1034,11 +1041,12 @@ async function scriptLineBlock(
     return "skip";
   }
   const asked = askNowAfterAnApproval(state, derived, decision, source.approvedSegments);
-  let handled = await handleScriptCommandDecision(state, ctx, derived.request, asked, source.approvedSegments);
+  const approvals = { entries: source.approvedSegments };
+  let handled = await handleScriptCommandDecision(state, ctx, derived.request, asked, approvals);
   if (!handled && isInspectionReview(asked)) {
     // Fresh consent satisfies the input check, not any separate danger or path check.
     const ordinary = ordinaryDecisionAfterReview(state, derived, source.allowCommandDefaultDeny);
-    handled = await handleScriptCommandDecision(state, ctx, derived.request, ordinary, source.approvedSegments);
+    handled = await handleScriptCommandDecision(state, ctx, derived.request, ordinary, approvals);
   }
   return handled ? block(formatScriptContentBlockReason(source.sourceKind, source.sourcePath, command, handled.reason)) : undefined;
 }
@@ -1064,23 +1072,26 @@ function askNowAfterAnApproval(
   }, decision);
 }
 
-// The same segment from the same shell directory asks once per tool call:
-// `sh t.sh; sh t.sh` inspects t.sh twice but shows one dialog.
+// Repeated segments ask once per call; whole-script consent also binds the selected file and argv.
 async function handleScriptCommandDecision(
   state: GuardMeSessionState,
   ctx: GuardedToolCallContext,
   request: PolicyRequest,
   decision: PolicyDecision,
-  approvedSegments: Set<string> | undefined,
+  approvals?: ScriptApprovalCache,
 ): Promise<ToolCallBlockResult | undefined> {
-  const key = `${request.shellDirectory ?? request.cwd}\0${request.command ?? ""}`;
-  if (!isInspectionReview(decision) && decision.outcome === "needs-user-decision" && approvedSegments?.has(key)) {
-    return undefined;
+  if (!approvals?.entries || decision.outcome !== "needs-user-decision" || isInspectionReview(decision)) {
+    return handlePolicyDecision(state, ctx, request, decision);
   }
+  const { entries, wholeScript } = approvals;
+  const directory = request.shellDirectory ?? request.cwd;
+  const command = request.command ?? "";
+  const key = wholeScript
+    ? JSON.stringify(["whole-script", directory, wholeScript.path, wholeScript.invocation, command, decision.fingerprint])
+    : JSON.stringify(["segment", directory, command]);
+  if (entries.has(key)) return undefined;
   const handled = await handlePolicyDecision(state, ctx, request, decision);
-  if (!handled && !isInspectionReview(decision) && decision.outcome === "needs-user-decision") {
-    approvedSegments?.add(key);
-  }
+  if (!handled) entries.add(key);
   return handled;
 }
 

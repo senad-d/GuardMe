@@ -263,6 +263,17 @@ test("G2: the same segment twice in one tool call asks once", async () => {
   });
 });
 
+test("G2: whole-script approval distinguishes scripts and their full arguments", async () => {
+  const body = "frobnicate --check";
+  const cwd = await project("guardme-g2-invocation-", { "first.sh": body, "second.sh": body });
+  const command = "sh tests/first.sh one; sh tests/first.sh two; sh tests/second.sh one; sh tests/first.sh one";
+  await withGuard(cwd, async (run, dialogs) => {
+    assert.equal((await run(command))?.block, true, "first sighting is coached");
+    assert.equal(await run(command), undefined);
+    assert.equal(dialogs.length, 3);
+  });
+});
+
 test("substitution: an in-project script run as an argument passes, a substituted command name stays denied", async () => {
   const cwd = await project("guardme-subst-");
   assert.equal((await scriptSegment('test "$(./scripts/hello.sh)" = hello', cwd)).outcome, "allow");
@@ -528,7 +539,7 @@ board="$list/$event"
 dishes="$board/dishes"
 show 'POST /api/events: missing fields' -H "$json" --data '{"title":"Tea"}' "$list"
 show 'GET /api/events/{id}: wrong method' -X PUT "$board"
-claim=$(jq -cn --arg id '550e8400-e29b-41d4-a716-446655440000' --arg token '0000000000000000000000000000000000000000000' '{id:$id,name:"Soup",removeToken:$token}')
+claim=$(jq -cn --arg ownerLabel '0000000000000000000000000000000000000000000' --arg dishLabel '550e8400-e29b-41d4-a716-446655440000' '{id:$dishLabel,name:"Soup",removeToken:$ownerLabel}')
 show 'POST dishes: unknown category' -H "$json" --data "$(jq -c '.category="snacks"' <<< "$claim")" "$dishes"
 show 'POST dishes: concurrent a' -H "$json" --data "$claim" "$dishes" > "$scratch/side.log" 2>&1 &
 a=$!
@@ -548,17 +559,33 @@ test("potluck: a tester's start-call-stop script in the session scratch folder r
   });
 });
 
-test("potluck: unresolved jq child arguments hard-block without a dialog", async () => {
+test("potluck: a scratch script with unresolved jq input is refused without a dialog", async () => {
   const cwd = await project("guardme-potluck-unresolved-");
-  const command = String.raw`owner=$(printf '%043d' 0)
-dish='550e8400-e29b-41d4-a716-446655440000'
-claim=$(jq -cn --arg id "$dish" --arg token "$owner" '{id:$id,removeToken:$token}')`;
-  await withGuard(cwd, async (run, dialogs) => {
-    const result = await run(command);
-    assert.equal(result?.block, true);
-    assert.match(result.reason, /could not safely resolve a child command's arguments or destinations/u);
-    assert.deepEqual(dialogs, []);
+  const script = '#!/bin/sh\nrecord=$(jq -cn --arg label "$UNRESOLVED_LABEL" \'{label:$label}\')\n';
+  await withSessionTmpdir(async (sessionTmp) => {
+    await writeScript(join(sessionTmp, "record.sh"), script);
+    await withGuard(cwd, async (run, dialogs) => {
+      const result = await run('sh "$TMPDIR/record.sh"');
+      assert.equal(result?.block, true);
+      assert.match(result.reason, /could not safely resolve a child command's arguments or destinations/u);
+      assert.deepEqual(dialogs, []);
+    });
   });
+});
+
+test("an exact grant cannot allow an environment split without an executable", async () => {
+  const cwd = await project("guardme-env-split-");
+  for (const command of ["env --split-string= LABEL=checked", "env -S ''", "env -S 'LABEL=checked'"]) {
+    const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
+    assert.ok("request" in mapped);
+    const granted = mergePolicyConfigs([
+      sourcePolicyConfig("builtin", createBuiltInDefaultPolicy()),
+      sourcePolicyConfig("session", { ...createEmptyPolicyConfig(), allowCommands: [{ pattern: command }] }),
+    ]).config;
+    const decision = evaluatePolicyRequest({ policy: granted, ...mapped });
+    assert.deepEqual([decision.outcome, decision.hard], ["deny", true], command);
+    assert.match(decision.reason, /prints process environment variables/u);
+  }
 });
 
 test("an own script is judged like the typed command: a dangerous line still asks, once, and an outside delete is refused", async () => {

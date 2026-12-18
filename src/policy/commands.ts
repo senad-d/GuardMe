@@ -124,7 +124,13 @@ export interface ExecutableCommandSegment {
   readonly programInspected: boolean;
 }
 
-type UnownedClassification = Omit<CommandClassification, "pathAccesses"> & { readonly pathAccesses: readonly PathEffect[] };
+interface PathOperand {
+  readonly rawPath: string;
+  readonly word?: ShellWord;
+}
+
+type UnownedPathEffect = PathEffect & Pick<PathOperand, "word">;
+type UnownedClassification = Omit<CommandClassification, "pathAccesses"> & { readonly pathAccesses: readonly UnownedPathEffect[] };
 
 interface SegmentClassification extends CommandClassification {
   readonly priority: number;
@@ -211,7 +217,7 @@ interface ClassificationOptions {
   readonly requiresUserDecision: boolean;
   readonly credentialAccess?: boolean;
   readonly indirectFileReview?: string;
-  readonly pathAccesses?: readonly PathEffect[];
+  readonly pathAccesses?: readonly UnownedPathEffect[];
 }
 
 interface SegmentClassificationContext {
@@ -219,7 +225,7 @@ interface SegmentClassificationContext {
   readonly commandName?: string;
   readonly args: readonly string[];
   readonly inspectedCode: readonly string[];
-  readonly operandPaths: readonly string[];
+  readonly operands: readonly PathOperand[];
   readonly inputRedirectionTargets: readonly string[];
   readonly targetPaths: readonly string[];
   readonly credentialAccess: boolean;
@@ -382,6 +388,7 @@ export function segmentRunsCodeFromInput(segmentText: string, command: string): 
 interface ProjectedSegment extends LexicalSegment {
   readonly invocation: InvocationWords;
   readonly stdinRedirects?: readonly Redirect[];
+  readonly inheritedLiteralStdin?: boolean;
   readonly effectiveWords: readonly ShellWord[];
   readonly argv: readonly string[];
   readonly innerCommand?: EnvironmentSplit;
@@ -546,6 +553,7 @@ function leadingControlCount(words: readonly ShellLexeme[]): number {
 interface ShellAnalysis {
   readonly classification: CommandClassification;
   readonly segments: readonly ExecutableCommandSegment[];
+  readonly splitHasExecutable?: boolean;
 }
 
 interface InspectionWalk {
@@ -590,7 +598,9 @@ function analyzeShellCommand(command: string, depth: number, sourceKind: Command
     classes.push(withPriority({ ...inspectionError(command, "source", UNKNOWN_CHILD_REASON),
       unresolvedChildren: [{ segmentId: split.carrierId, kind: "arguments" }] }));
   }
-  return { classification: aggregateClassifications(command, classes), segments };
+  const splitHasExecutable = split !== undefined && !parsed.unresolvedTail && parsed.segments.some(
+    ({ argv, uncertainExecutable, selectionError }) => argv[0] && !uncertainExecutable && !selectionError);
+  return { classification: aggregateClassifications(command, classes), segments, splitHasExecutable };
 }
 
 function inspectLexicalUnits(parsed: ParsedShell, inspection: InvocationInspection, split: SplitInvocationInput | undefined): {
@@ -646,10 +656,11 @@ function analyzeInvocation(command: string, projected: ProjectedSegment, inspect
   const trap = trapCommandBody(unit.argv, inspection.names);
   const nested = inspectNestedProgram(unit, source, inspection, segmentId, trap);
   const wrapped = inspectExistingWrapper(command, unit, wrappers, inspection);
-  const startupReview = unit.hasDocument && (source.kind === "stdin" || childUsesDocument(nested, wrapped)) ? documentStartupReview(command, unit) : undefined;
+  const startupReview = invocationStartupReview(command, unit, source, [nested, ...wrapped]);
   const child = sourceKind !== "top-level" && sourceKind !== "pipeline";
   const pendingArguments = wrappers.unresolved || inspection.runtimeArguments === true || unit.selectionError !== undefined || unit.innerCommand?.dynamic === true;
   const invocation = classifyInvocation(unit, { source, startupReview, segmentId, child, pendingArguments,
+    splitsCommand: nested?.splitHasExecutable === true && unit.innerCommand?.dynamic === false,
     unresolvedWrapper: wrappers.unresolved ? wrappers.name : undefined,
     checkedSubstitutions: inspection.forwarded ? undefined : inspection.checkedSubstitutions });
   const carrierKind = unit.piped && sourceKind === "top-level" ? "pipeline" : sourceKind;
@@ -664,8 +675,14 @@ function analyzeInvocation(command: string, projected: ProjectedSegment, inspect
   return { classification: aggregateClassifications(unit.originalText, classifications), segments };
 }
 
-function childUsesDocument(nested: ShellAnalysis | undefined, wrapped: readonly ShellAnalysis[]): boolean {
-  return [nested, ...wrapped].some((analysis) => analysis?.segments.some(({ programSource, invocation }) => programSource.kind === "stdin" && invocation.stdin === "data"));
+function invocationStartupReview(command: string, unit: ProjectedSegment, source: SelectedInspection, children: readonly (ShellAnalysis | undefined)[]): string | undefined {
+  if ((unit.hasDocument || unit.inheritedLiteralStdin) && source.kind === "stdin") return documentStartupReview(command, unit);
+  if (unit.hasDocument && children.some(childUsesDocument)) return documentStartupReview(command, unit);
+  return undefined;
+}
+
+function childUsesDocument(analysis: ShellAnalysis | undefined): boolean {
+  return analysis?.segments.some(({ programSource, invocation }) => programSource.kind === "stdin" && invocation.stdin === "data") ?? false;
 }
 
 function withoutForwardedRunner(unit: ProjectedSegment, wrappers: WrapperSelection): ProjectedSegment {
@@ -716,7 +733,9 @@ function inspectForwardedInvocation(command: string, child: ForwardedChild, call
 function withInheritedStdin(unit: ProjectedSegment, stdinRedirects: readonly Redirect[], piped: boolean): ProjectedSegment {
   const binding = stdinBinding(stdinRedirects).kind;
   const stdin = binding === "document" || binding === "file" ? "data" : binding;
-  return { ...unit, piped: unit.piped || piped, invocation: { ...unit.invocation, stdin }, stdinRedirects };
+  // The receiving interpreter checks its startup prefix, but the original owner keeps the redirects.
+  const inheritedLiteralStdin = binding === "document" || binding === "here-string";
+  return { ...unit, piped: unit.piped || piped, invocation: { ...unit.invocation, stdin }, stdinRedirects, inheritedLiteralStdin };
 }
 
 function inspectNestedProgram(unit: ProjectedSegment, source: SelectedInspection, inspection: InvocationInspection, carrierId: number, trap: string | undefined): ShellAnalysis | undefined {
@@ -1332,17 +1351,15 @@ interface InvocationEffects {
   readonly child: boolean;
   readonly checkedSubstitutions?: ReadonlyMap<number, number>;
   readonly pendingArguments: boolean;
+  readonly splitsCommand: boolean;
   readonly unresolvedWrapper?: string;
 }
 
 function classifyInvocation(unit: ProjectedSegment, effects: InvocationEffects): InvocationClassification {
   const { source, startupReview, segmentId, child, pendingArguments } = effects;
   const rawCommand = unit.originalText;
-  const [executable, ...args] = unit.argv;
-  const context = createSegmentClassificationContext(rawCommand, executable, args, source);
-  const split = unit.innerCommand;
-  const splitsCommand = Boolean(split && (split.program.trim() || split.following.length));
-  const carrier = hasExecutableSegmentContext(context) ? classifyInvocationCarrier(context, splitsCommand) : noExecutableClassification(rawCommand);
+  const context = createSegmentClassificationContext(rawCommand, unit.effectiveWords, source);
+  const carrier = hasExecutableSegmentContext(context) ? classifyInvocationCarrier(context, effects.splitsCommand) : noExecutableClassification(rawCommand);
   const redirects = redirectClassification(unit, hasExecutableSegmentContext(context));
   const uncertainWords = child ? uncertainArguments(unit, source, carrier.pathAccesses, effects.checkedSubstitutions) : [];
   const childInputs = unresolvedChildInputs(carrier, child ? redirects : undefined, pendingArguments, uncertainWords);
@@ -1382,12 +1399,12 @@ function invocationReview(source: SelectedInspection, startupReview: string | un
 }
 
 function ownPathEffects(classified: UnownedClassification, segmentId: number, offset: number): CommandClassification {
-  const pathAccesses = classified.pathAccesses.map((access, index) => ({ ...access, segmentId, accessId: offset + index }));
+  const pathAccesses = classified.pathAccesses.map(({ word: _word, ...access }, index) => ({ ...access, segmentId, accessId: offset + index }));
   const actions = uniquePolicyActions([...classified.actions, ...pathAccesses.map(({ action }) => action)]);
   return { ...classified, actions, pathAccesses };
 }
 
-function uncertainArguments(unit: ProjectedSegment, source: SelectedInspection, paths: readonly PathEffect[], checked: ReadonlyMap<number, number> | undefined): readonly ShellWord[] {
+function uncertainArguments(unit: ProjectedSegment, source: SelectedInspection, paths: readonly UnownedPathEffect[], checked: ReadonlyMap<number, number> | undefined): readonly ShellWord[] {
   // An arithmetic carrier's synthetic operand is not an argument passed to an executable.
   if (unit.tokens.some(({ arithmeticCarrier }) => arithmeticCarrier)) return [];
   const reviewed = reviewedProgramWords(unit, source);
@@ -1406,10 +1423,10 @@ function reviewedProgramWords(unit: ProjectedSegment, source: SelectedInspection
   return runner?.kind === "inline" ? runner.words : [];
 }
 
-function isInspectedSubstitutionArgument(word: ShellLexeme, paths: readonly PathEffect[], checked: ReadonlyMap<number, number> | undefined): boolean {
+function isInspectedSubstitutionArgument(word: ShellLexeme, paths: readonly UnownedPathEffect[], checked: ReadonlyMap<number, number> | undefined): boolean {
   if (!checked || !word.substitutionSpans?.every(({ start, end }) => checked.get(start) === end)) return false;
   // Walking substituted commands does not establish a literal pathname for their output.
-  return !paths.some(({ rawPath }) => rawPath === word.value || word.value.endsWith(`=${rawPath}`));
+  return !paths.some((effect) => effectUsesWord(effect, word));
 }
 
 function isUncertainChildWord(word: ShellWord): boolean {
@@ -1417,25 +1434,30 @@ function isUncertainChildWord(word: ShellWord): boolean {
 }
 
 function knownChildOperandEffects(classified: UnownedClassification, words: readonly ShellWord[], uncertainWords: readonly ShellWord[]): UnownedClassification {
-  const unknown = new Set(uncertainWords.map(({ value }) => value));
-  const descriptors = new Set(words.filter(({ processSubstitution }) => processSubstitution).map(({ value }) => value));
-  if (!unknown.size && !descriptors.size) return classified;
-  const literals = new Set(words.filter(({ dynamic }) => !dynamic).map(({ value }) => value));
-  const isKnown = (path: string) => (!unknown.has(path) && !descriptors.has(path)) || literals.has(path);
-  return { ...classified, pathAccesses: classified.pathAccesses.filter(({ rawPath }) => isKnown(rawPath)),
-    targetPaths: classified.targetPaths.filter(isKnown) };
+  const unresolved = new Set([...uncertainWords, ...words.filter(({ processSubstitution }) => processSubstitution)]);
+  if (!unresolved.size) return classified;
+  const isKnown = (effect: PathOperand) => effect.word ? !unresolved.has(effect.word) :
+    ![...unresolved].some((word) => effectUsesWord(effect, word));
+  const pathAccesses = classified.pathAccesses.filter(isKnown);
+  const operandPaths = new Set(classified.pathAccesses.map(({ rawPath }) => rawPath));
+  const knownPaths = new Set(pathAccesses.map(({ rawPath }) => rawPath));
+  const targetPaths = classified.targetPaths.filter((rawPath) => knownPaths.has(rawPath) || (!operandPaths.has(rawPath) && isKnown({ rawPath })));
+  return { ...classified, pathAccesses, targetPaths };
 }
 
 function unresolvedChildInputs(carrier: UnownedClassification, redirects: UnownedClassification | undefined, pendingArguments: boolean, uncertainWords: readonly ShellWord[]): readonly ChildInputKind[] {
   const kinds = new Set<ChildInputKind>();
   if (pendingArguments) kinds.add("arguments");
   if (redirects?.pathAccesses.some(({ unresolvedRedirect }) => unresolvedRedirect)) kinds.add("destination");
-  for (const { value } of uncertainWords) {
-    const destination = carrier.pathAccesses.some(({ action, rawPath }) => action !== "read" && action !== "list" &&
-      (rawPath === value || value.endsWith(`=${rawPath}`)));
+  for (const word of uncertainWords) {
+    const destination = carrier.pathAccesses.some((effect) => effect.action !== "read" && effect.action !== "list" && effectUsesWord(effect, word));
     kinds.add(destination ? "destination" : "arguments");
   }
   return [...kinds];
+}
+
+function effectUsesWord(effect: PathOperand, word: ShellWord): boolean {
+  return effect.word ? effect.word === word : effect.rawPath === word.value || word.value.endsWith(`=${effect.rawPath}`);
 }
 
 function classifyInvocationCarrier(context: ExecutableSegmentClassificationContext, splitEnvironment: boolean): UnownedClassification {
@@ -1445,14 +1467,18 @@ function classifyInvocationCarrier(context: ExecutableSegmentClassificationConte
   return wrapper ?? classifyPostWrapperSegment(context) ?? genericShellClassification(context);
 }
 
-function createSegmentClassificationContext(rawCommand: string, executable: string | undefined, args: readonly string[], source: SelectedInspection): SegmentClassificationContext {
-  const commandName = executable ? basename(executable).toLowerCase() : undefined;
-  const operandPaths = extractLikelyPathOperands(commandName, args);
-  const credentialAccess = operandPaths.some(isCredentialLikePath);
+function createSegmentClassificationContext(rawCommand: string, words: readonly ShellWord[], source: SelectedInspection): SegmentClassificationContext {
+  const [executable, ...argumentWords] = words;
+  const commandName = executable?.value ? basename(executable.value).toLowerCase() : undefined;
+  const args = wordValues(argumentWords);
+  const specializedPaths = extractLikelyPathOperands(commandName, args);
+  const operands = specializedPaths ? specializedPaths.map((rawPath) => ({ rawPath })) : genericPathOperands(commandName, argumentWords);
+  const targetPaths = operands.map(({ rawPath }) => rawPath);
+  const credentialAccess = targetPaths.some(isCredentialLikePath);
   const inspectedCode = "parts" in source && !source.shell ? source.parts.map(({ text }) => text) : [];
   const literals = credentialScanArgs(commandName, args, isGrepCommand(commandName));
   return {
-    rawCommand, commandName, args, operandPaths, targetPaths: operandPaths, inputRedirectionTargets: [], credentialAccess, inspectedCode,
+    rawCommand, commandName, args, operands, targetPaths, inputRedirectionTargets: [], credentialAccess, inspectedCode,
     credentialLiteralAccess: !credentialAccess && (literals.some(containsCredentialLikeLiteral) || inspectedCode.some(containsCredentialLikeLiteral)),
     cloudCliLiteralAccess: inspectedCode.some(runsCloudCliLiteral),
     envDumpLiteralAccess: inspectedCode.some(containsEnvDumpLiteral),
@@ -1592,7 +1618,7 @@ function shellTestClassification(context: ExecutableSegmentClassificationContext
     reason: "Shell test inspects path existence or metadata.",
     matchedPatterns: [context.commandName],
     pathAccesses: [
-      ...context.operandPaths.map((rawPath) => ({ rawPath, action: "list" as const, existenceOnly: true })),
+      ...context.operands.map((operand) => ({ ...operand, action: "list" as const, existenceOnly: true })),
       ...pathAccessesForAction(context.inputRedirectionTargets, "read"),
     ],
     hardDenied: false,
@@ -1793,17 +1819,17 @@ function moveOrRenameClassification(context: ExecutableSegmentClassificationCont
 // destination to the front; that form keeps the conservative all-write view.
 function copyClassification(context: ExecutableSegmentClassificationContext): UnownedClassification {
   const reason = `${context.commandName} copies file operands.`;
-  const operands = context.operandPaths;
+  const { operands } = context;
   const destination = operands.at(-1);
   const targetDirectoryOption = context.args.some((arg) => arg === "-t" || arg.startsWith("--target-directory") || /^-[A-Za-z]*t/u.test(arg));
   if (targetDirectoryOption || destination === undefined || operands.length < 2) {
     return filesystemMutationClassification(context, "write", reason, [context.commandName]);
   }
-  const dangerous = context.credentialAccess || isOutsideishMutation([destination]);
+  const dangerous = context.credentialAccess || isOutsideishMutation([destination.rawPath]);
   return segmentClassification(context, {
     kind: "write",
     primaryAction: "write",
-    risk: context.credentialAccess ? "dangerous" : mutationRisk([destination]),
+    risk: context.credentialAccess ? "dangerous" : mutationRisk([destination.rawPath]),
     reason,
     matchedPatterns: [context.commandName],
     hardDenied: false,
@@ -1811,8 +1837,8 @@ function copyClassification(context: ExecutableSegmentClassificationContext): Un
     requiresUserDecision: dangerous,
     credentialAccess: context.credentialAccess,
     pathAccesses: [
-      ...pathAccessesForAction(operands.slice(0, -1), "read"),
-      ...pathAccessesForAction([destination], "write"),
+      ...operandEffects(operands.slice(0, -1), "read"),
+      { ...destination, action: "write" },
       ...pathAccessesForAction(context.inputRedirectionTargets, "read"),
     ],
   });
@@ -1953,7 +1979,7 @@ function segmentClassification(context: SegmentClassificationContext, options: S
   const {
     targetPaths = context.targetPaths,
     pathAccesses = [
-      ...pathAccessesForAction(context.operandPaths, options.primaryAction),
+      ...operandEffects(context.operands, options.primaryAction),
       ...pathAccessesForAction(context.inputRedirectionTargets, "read"),
     ],
     ...classificationOptions
@@ -1998,9 +2024,13 @@ function classification(options: ClassificationOptions): UnownedClassification {
 
 function directoryChangePathAccesses(context: ExecutableSegmentClassificationContext): readonly PathEffect[] {
   return [
-    ...context.operandPaths.map((rawPath) => ({ rawPath, action: "list" as const, directoryChange: true })),
+    ...context.operands.map((operand) => ({ ...operand, action: "list" as const, directoryChange: true })),
     ...pathAccessesForAction(context.inputRedirectionTargets, "read"),
   ];
+}
+
+function operandEffects(operands: readonly PathOperand[], action: PolicyAction): readonly UnownedPathEffect[] {
+  return operands.map((operand) => ({ ...operand, action }));
 }
 
 function pathAccessesForAction(paths: readonly string[], action: PolicyAction): readonly PathEffect[] {
@@ -3141,6 +3171,7 @@ function wrapperChildren(name: string, words: readonly ShellWord[], args: readon
   if (name === "xargs" || name === "parallel") return runtimeArgumentChild(name, words, args);
   if (name === "eval") return { children: args.length ? [{ program: args.join(" ") }] : [], unresolved: words.some(({ dynamic }) => dynamic) };
   if (name === "script") return scriptChild(words, args);
+  if (name === "watch") return watchChild(words, args);
   if (name === "npx" || name === "bunx") return packageRunnerChild(words, args);
   if (isPackageManager(name)) {
     const subcommand = packageManagerSubcommand(args);
@@ -3179,14 +3210,64 @@ function markRuntimePlaceholder(word: ShellWord, replacement: string): ShellWord
 
 function optionWrapperChild(name: string, words: readonly ShellWord[], args: readonly string[]): Omit<WrapperSelection, "name"> {
   const index = wrapperProgramIndex(name, args);
-  if (index !== undefined) {
-    if (name === "watch" && !args.slice(0, index).some((option) => option === "-x" || option === "--exec")) {
-      return { children: [{ program: args.slice(index).join(" ") }], unresolved: words.some(({ dynamic }) => dynamic) };
-    }
-    return forwardChild(words, index);
-  }
+  if (index !== undefined) return forwardChild(words, index);
   if (name === "unshare" && !args.some((arg) => UNSHARE_PRINT_OPTIONS.has(arg))) return { children: [{ program: "sh" }], unresolved: words.some(({ dynamic }) => dynamic) };
   return { children: [], unresolved: WRAPPER_OPTION_TABLES.has(name) && words.some(({ dynamic }) => dynamic) };
+}
+
+function watchChild(words: readonly ShellWord[], args: readonly string[]): Omit<WrapperSelection, "name"> {
+  const program = watchProgram(words);
+  if (!program || program === "unknown") return { children: [], unresolved: program === "unknown" };
+  if (program.direct) return forwardChild(words, program.index);
+  return { children: [{ program: args.slice(program.index).join(" ") }], unresolved: words.some(({ dynamic }) => dynamic) };
+}
+
+function watchProgram(words: readonly ShellWord[]): { readonly index: number; readonly direct: boolean } | "unknown" | undefined {
+  let direct = false;
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index]!;
+    if (word.dynamic) return "unknown";
+    if (word.value === "--") return index + 1 < words.length ? { index: index + 1, direct } : undefined;
+    if (!word.value.startsWith("-") || word.value === "-") return { index, direct };
+    const option = watchOption(word.value);
+    if (!option) return "unknown";
+    if (option.exits) return undefined;
+    direct ||= option.direct;
+    if (option.takesValue) {
+      const operand = words[++index];
+      if (!operand || operand.dynamic) return "unknown";
+    }
+  }
+  return undefined;
+}
+
+interface WatchOption {
+  readonly direct: boolean;
+  readonly takesValue?: boolean;
+  readonly exits?: boolean;
+}
+
+function watchOption(arg: string): WatchOption | undefined {
+  if (arg.startsWith("--")) return watchLongOption(arg);
+  const flags = arg.slice(1);
+  let direct = false;
+  for (const [index, flag] of [...flags].entries()) {
+    const attached = flags.slice(index + 1);
+    if (WATCH_SHORT_VALUE_OPTIONS.has(flag)) return { direct, takesValue: attached === "" };
+    if (!WATCH_SHORT_FLAGS.has(flag)) return undefined;
+    if (flag === "h" || flag === "V" || flag === "v") return { direct, exits: true };
+    // The optional differences operand can consume the rest of the group.
+    if (flag === "d" && attached) return attached === "permanent" ? { direct } : undefined;
+    direct ||= flag === "x";
+  }
+  return { direct };
+}
+
+function watchLongOption(arg: string): WatchOption | undefined {
+  if (WATCH_LONG_VALUE_OPTIONS.has(arg)) return { direct: false, takesValue: true };
+  if (hasInlineLongOptionValue(arg, WATCH_LONG_VALUE_OPTIONS) || arg === "--differences=permanent") return { direct: false };
+  if (WATCH_LONG_FLAGS.has(arg)) return { direct: arg === "--exec", exits: arg === "--help" || arg === "--version" };
+  return undefined;
 }
 
 function wrapperProgramIndex(name: string, args: readonly string[]): number | undefined {
@@ -3221,11 +3302,14 @@ const SUDO_DOAS_OPTIONS_WITH_VALUES = new Set(["-C", "-T", "-g", "-h", "-p", "-u
 const COMMAND_BUILTIN_OPTIONS_WITH_VALUES = new Set<string>();
 const ENV_OPTIONS_WITH_VALUES = new Set(["-C", "--chdir", "-u", "--unset"]);
 const TIMEOUT_OPTIONS_WITH_VALUES = new Set(["-s", "--signal", "-k", "--kill-after"]);
-const WATCH_OPTIONS_WITH_VALUES = new Set(["-n", "--interval"]);
+const WATCH_SHORT_VALUE_OPTIONS = new Set(["n", "q", "s"]);
+const WATCH_SHORT_FLAGS = new Set("bcdeghprtvVwx");
+const WATCH_LONG_VALUE_OPTIONS = new Set(["--interval", "--equexit", "--shots"]);
+const WATCH_LONG_FLAGS = new Set(["--beep", "--color", "--differences", "--errexit", "--chgexit", "--exec", "--help", "--precise", "--no-rerun", "--no-title", "--no-wrap", "--version"]);
 const UNSHARE_PRINT_OPTIONS = new Set(["-h", "--help", "-V", "--version"]);
 const STDIN_FORWARDING_WRAPPERS = new Set(["nice", "time", "timeout", "gtimeout", "unshare"]);
 const WRAPPER_OPTION_TABLES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  ["time", EMPTY_OPTIONS_WITH_VALUES], ["watch", WATCH_OPTIONS_WITH_VALUES], ["xvfb-run", XVFB_RUN_OPTIONS_WITH_VALUES],
+  ["time", EMPTY_OPTIONS_WITH_VALUES], ["xvfb-run", XVFB_RUN_OPTIONS_WITH_VALUES],
   ["unshare", UNSHARE_OPTIONS_WITH_VALUES], ["uvx", UVX_OPTIONS_WITH_VALUES],
 ]);
 const PACKAGE_MANAGER_SUBCOMMANDS = new Set(["exec", "x", "dlx"]);
@@ -3442,7 +3526,7 @@ function hardDeniedDiskReason(commandName: string, args: readonly string[]): str
   return undefined;
 }
 
-function extractLikelyPathOperands(commandName: string | undefined, args: readonly string[]): readonly string[] {
+function extractLikelyPathOperands(commandName: string | undefined, args: readonly string[]): readonly string[] | undefined {
   if (!commandName) {
     return [];
   }
@@ -3481,11 +3565,12 @@ function extractLikelyPathOperands(commandName: string | undefined, args: readon
       return uniqueStrings([...access.reads, ...access.writes]);
     }
     default:
-      return genericPathOperands(commandName, operands);
+      return undefined;
   }
 }
 
-function genericPathOperands(commandName: string, args: readonly string[]): readonly string[] {
+function genericPathOperands(commandName: string | undefined, args: readonly ShellWord[]): readonly PathOperand[] {
+  if (!commandName) return [];
   if (
     READ_COMMANDS.has(commandName) ||
     ADDITIONAL_READ_COMMANDS.has(commandName) ||
@@ -3496,7 +3581,7 @@ function genericPathOperands(commandName: string, args: readonly string[]): read
     METADATA_EDIT_COMMANDS.has(commandName) ||
     PATH_MUTATION_COMMANDS.has(commandName)
   ) {
-    return args.filter((arg) => !arg.startsWith("-") && !arg.includes("="));
+    return args.filter(({ value }) => !value.startsWith("-") && !value.includes("=")).map((word) => ({ rawPath: word.value, word }));
   }
   return [];
 }

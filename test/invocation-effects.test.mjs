@@ -388,6 +388,22 @@ test("child invocations: R18 forwarded stdin code is inspected without copying c
   }
 });
 
+test("child invocations: R18 a forwarded document checks the reader's startup prefix", () => {
+  for (const [prefix, mode] of [["LABEL=checked", undefined], ["APP_STARTUP=unverified", "once"]]) {
+    const command = `nice env ${prefix} sh -s <<< 'cat in.txt' > out.txt`;
+    const { events, result } = observe(command);
+    const reader = extractExecutableCommandSegments(command).find(({ commandName }) => commandName === "sh");
+    assert.deepEqual([result.review?.mode, reader?.classification.review?.mode, result.hardDenied], [mode, mode, false], result.reason);
+    assert.deepEqual(events, [["stdin", "cat in.txt\n"]]);
+    assert.deepEqual(ownedEffects(result), [[0, 0, "out.txt", "write"], [2, 0, "in.txt", "read"]]);
+  }
+});
+
+test("child invocations: R18 unsupported heredoc routing remains blocked", () => {
+  const { events, result } = observe("nice sh -s <<'DOC'\n: note\nDOC\n");
+  assert.deepEqual([result.inspectionError, result.hardDenied, events], ["syntax", true, []]);
+});
+
 test("child invocations: R18 split environment strings retain forwarded operands beside their program", () => {
   const command = "env -S 'cat first.txt' second.txt";
   const [, child] = extractExecutableCommandSegments(command);
@@ -395,6 +411,8 @@ test("child invocations: R18 split environment strings retain forwarded operands
   assert.deepEqual(ownedEffects(classifyShellCommand(command)), [[1, 0, "first.txt", "read"], [1, 1, "second.txt", "read"]]);
   const unknown = classifyShellCommand(`${command} "$MORE"`);
   assert.deepEqual([unknown.inspectionError, unknown.unresolvedChildren], ["source", [{ segmentId: 1, kind: "arguments" }]]);
+  const unknownProgram = classifyShellCommand('env --split-string= "$PROGRAM"');
+  assert.deepEqual([unknownProgram.hardDenied, unknownProgram.inspectionError], [true, "source"]);
 });
 
 test("child invocations: R18 a watch shell string retains the child access", () => {
@@ -402,6 +420,41 @@ test("child invocations: R18 a watch shell string retains the child access", () 
   const [, child] = extractExecutableCommandSegments(command);
   assert.deepEqual(child.argv, ["cat", "note.txt"]);
   assert.deepEqual(ownedEffects(classifyShellCommand(command)), [[1, 0, "note.txt", "read"]]);
+});
+
+test("child invocations: R18 watch groups select direct argv without rejoining words", () => {
+  for (const options of ["--exec", "-x", "-tx", "-xtn 2 --", "-tn2 -x", "--interval=2 -tx"]) {
+    const command = `watch ${options} python3 'script note.py' ''`;
+    const [, child] = extractExecutableCommandSegments(command);
+    assert.deepEqual(child?.argv, ["python3", "script note.py", ""], options);
+    assert.deepEqual(detectInterpreterScriptExecutions(command).map(({ rawPath, segmentId }) => [rawPath, segmentId]), [["script note.py", 1]], options);
+    assert.equal(classifyShellCommand(command).hardDenied, false, options);
+  }
+  for (const options of ["--exec", "-tx"]) {
+    assert.deepEqual(ownedEffects(classifyShellCommand(`watch ${options} cat 'note text.txt' > out.txt`)),
+      [[0, 0, "out.txt", "write"], [1, 0, "note text.txt", "read"]]);
+  }
+  assert.deepEqual(ownedEffects(classifyShellCommand("watch -tn 2 'cat note.txt'")), [[1, 0, "note.txt", "read"]]);
+});
+
+test("child invocations: R18 watch refuses an unverified execution mode", () => {
+  for (const options of ["-tZx", '-t "$MODE"', '-xn "$INTERVAL"']) {
+    const result = classifyShellCommand(`watch ${options} cat note.txt`);
+    assert.deepEqual([result.hardDenied, result.inspectionError], [true, "source"], options);
+  }
+});
+
+test("child invocations: R65 equal-spelling copy operands retain the action of the literal occurrence", () => {
+  const cases = [
+    [`nice cp "$ITEM" '$ITEM'`, "write", "arguments"],
+    [`nice cp '$ITEM' "$ITEM"`, "read", "destination"],
+  ];
+  for (const [command, knownAction, kind] of cases) {
+    const result = classifyShellCommand(command);
+    assert.deepEqual(ownedEffects(result), [[1, 0, "$ITEM", knownAction]], command);
+    assert.deepEqual(result.unresolvedChildren, [{ segmentId: 1, kind }], command);
+    assert.deepEqual([result.hardDenied, result.inspectionError], [true, "source"], command);
+  }
 });
 
 test("child invocations: R18 a wrapped copy publishes both classified path actions", () => {
