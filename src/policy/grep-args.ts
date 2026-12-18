@@ -2,11 +2,18 @@
 // as a path made search text such as `rg '\.env|token' src` look like a
 // credential file reference and hard-denied ordinary content searches.
 
+interface GrepPathArgument {
+  readonly value: string;
+  readonly index: number;
+}
+
 export interface GrepArgsSplit {
   /** Positional words after the search pattern (or all of them when the pattern came from -e/-f). */
   readonly operands: readonly string[];
   /** Files the tool reads through options such as -f or --ignore-file. */
   readonly optionFiles: readonly string[];
+  /** Positional and option-file paths, in that order, with their original argv indexes. */
+  readonly pathArguments: readonly GrepPathArgument[];
   /** Argument indexes that hold search text or exclusion globs, never files the tool opens. */
   readonly nonPathIndexes: ReadonlySet<number>;
   /** Actual option spellings, excluding separate values and attached short-option values. */
@@ -54,8 +61,8 @@ interface OptionValue {
 }
 
 export function splitGrepArgs(args: readonly string[], isRg: boolean): GrepArgsSplit {
-  const positionals: { readonly value: string; readonly index: number }[] = [];
-  const optionFiles: string[] = [];
+  const positionals: GrepPathArgument[] = [];
+  const optionFiles: GrepPathArgument[] = [];
   const nonPathIndexes = new Set<number>();
   const options: string[] = [];
   let explicitPattern = false;
@@ -86,9 +93,11 @@ export function splitGrepArgs(args: readonly string[], isRg: boolean): GrepArgsS
   if (!explicitPattern && positionals[0]) {
     nonPathIndexes.add(positionals[0].index);
   }
+  const operands = explicitPattern ? positionals : positionals.slice(1);
   return {
-    operands: (explicitPattern ? positionals : positionals.slice(1)).map((entry) => entry.value),
-    optionFiles,
+    operands: operands.map(({ value }) => value),
+    optionFiles: optionFiles.map(({ value }) => value),
+    pathArguments: [...operands, ...optionFiles],
     nonPathIndexes,
     options,
     explicitPattern,
@@ -108,19 +117,16 @@ export function isGrepRecursiveFlag(arg: string): boolean {
 }
 
 /** Returns true when the option supplied the search pattern. */
-function recordOptionValue(option: OptionValue, index: number, optionFiles: string[], nonPathIndexes: Set<number>): boolean {
+function recordOptionValue(option: OptionValue, index: number, optionFiles: GrepPathArgument[], nonPathIndexes: Set<number>): boolean {
   const valueIndex = option.valueIndex ?? index;
   if (PATTERN_OPTIONS.has(option.name)) {
     nonPathIndexes.add(valueIndex);
     return true;
   }
-  if (PATTERN_FILE_OPTIONS.has(option.name)) {
-    if (option.value !== undefined) optionFiles.push(option.value);
-    return true;
-  }
-  if (FILE_VALUE_OPTIONS.has(option.name) && option.value !== undefined) {
-    optionFiles.push(option.value);
-    return false;
+  const patternFile = PATTERN_FILE_OPTIONS.has(option.name);
+  if (patternFile || FILE_VALUE_OPTIONS.has(option.name)) {
+    if (option.value !== undefined) optionFiles.push({ value: option.value, index: valueIndex });
+    return patternFile;
   }
   if (EXCLUSION_OPTIONS.has(option.name) || (GLOB_OPTIONS.has(option.name) && option.value?.startsWith("!"))) {
     nonPathIndexes.add(valueIndex);

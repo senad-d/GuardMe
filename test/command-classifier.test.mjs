@@ -213,7 +213,7 @@ test("classifications preserve each path access through compounds and redirectio
     ["read line <> file", ["read:file", "write:file"]],
     ["read line 0<> file", ["read:file", "write:file"]],
     ["rm file < file", ["delete:file", "read:file"]],
-    ["cat file; rm file; cat file", ["delete:file", "read:file"]],
+    ["cat file; rm file; cat file", ["delete:file", "read:file", "read:file"]],
     ["sh -c 'cat file' > file", ["read:file", "write:file"]],
     ["env -S 'cat file' >> file", ["read:file", "write:file"]],
     ["sh -c 'sort' < file", ["read:file"]],
@@ -614,4 +614,65 @@ test("shell boundaries before code: R67.5 only operand words select search flags
   assert.equal(harmless("echo '>'"), true);
   assert.equal(harmless("echo '>' > out.txt"), false);
   assert.equal(harmless("echo '>' < in.txt"), false);
+});
+
+
+test("child invocations before code: R51 prefixed labelled exec keeps original and effective deny spellings", () => {
+  const command = "command exec -a ./label.sh < in.txt -- ./sample.sh \"two words\" '' -l";
+  const effective = './sample.sh "two words" "" -l';
+  const [segment] = extractExecutableCommandSegments(command);
+  assert.deepEqual(segment?.argv, ["./sample.sh", "two words", "", "-l"]);
+  assert.ok(segment.matchCandidates.includes(command));
+  assert.ok(segment.matchCandidates.includes(effective));
+  assert.ok(commandRuleMatchCandidates(command).includes(effective));
+  const candidates = [...segment.matchCandidates, ...segment.allowCandidates, ...commandSegmentRuleMatchCandidates(command)];
+  const labelRoots = new Set(["./label.sh", "label.sh"]);
+  assert.ok(candidates.every((candidate) => !labelRoots.has(candidate.split(" ")[0])));
+  assert.deepEqual(detectLocalScriptExecutions(command).map(({ rawPath }) => rawPath), ["./sample.sh"]);
+});
+
+function shellLayers(depth, leaf) {
+  let command = leaf;
+  for (let layer = 0; layer < depth; layer += 1) {
+    command = "sh -c '" + command.replaceAll("'", "'\\''") + "'";
+  }
+  return command;
+}
+
+test("child invocations before code: R13 complete leaves at depths 4 and 5 but not outstanding work at 6", () => {
+  const leaf = "cat leaf.txt";
+  const cases = [4, 5, 6].map((depth) => {
+    const command = shellLayers(depth, leaf);
+    const { inspectionError, hardDenied, targetPaths } = classifyShellCommand(command);
+    return [depth, inspectionError, hardDenied, commandRuleMatchCandidates(command).includes(leaf), targetPaths.includes("leaf.txt")];
+  });
+  const empty = shellLayers(5, "sh -c ''");
+  const emptyResult = classifyShellCommand(empty);
+  assert.deepEqual({ cases, empty: [emptyResult.inspectionError, emptyResult.hardDenied, emptyResult.pathAccesses] }, {
+    cases: [[4, undefined, false, true, true], [5, undefined, false, true, true], [6, "limit", true, false, false]],
+    empty: [undefined, false, []],
+  });
+});
+
+test("child invocations before code: R13 every descent reports outstanding work and limit wins mixed failures", () => {
+  const inner = [
+    ["command substitution", "printf '%s' $(cat leaf.txt)"],
+    ["process redirect", "cat < <(cat leaf.txt)"],
+    ["backtick substitution", "printf '%s' `cat leaf.txt`"],
+    ["shell program", "sh -c 'cat leaf.txt'"],
+    ["initial stdin", "sh -s <<< 'cat leaf.txt'"],
+    ["wrapper", "nice cat leaf.txt"],
+    ["split string", "env -S 'cat leaf.txt'"],
+    ["trap", "trap 'cat leaf.txt' EXIT"],
+  ];
+  const facts = (command) => {
+    const result = classifyShellCommand(command);
+    return [result.inspectionError, result.hardDenied, result.targetPaths.includes("leaf.txt")];
+  };
+  const cases = inner.map(([label, code]) => {
+    const inBudget = shellLayers(4, code);
+    const overBudget = shellLayers(5, code);
+    return [label, facts(inBudget), facts(overBudget + "; printf sibling"), facts("sh -s 0<&8; " + overBudget)];
+  });
+  assert.deepEqual(cases, inner.map(([label]) => [label, [undefined, false, true], ["limit", true, false], ["limit", true, false]]));
 });

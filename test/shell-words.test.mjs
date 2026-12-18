@@ -139,3 +139,46 @@ test(name("R66.merge", "combined output binds both output descriptors and does n
     assert.equal(segment.invocation.stdin, "unknown");
   }
 });
+
+
+test("child invocations before code: R51 exec options select the program and stop before its arguments", async () => {
+  const { execProgramIndex } = await wordRoles();
+  assert.equal(typeof execProgramIndex, "function", "the word-roles contract must expose execProgramIndex");
+  for (const [args, index] of [
+    [["sample", "-a", "forwarded"], 0],
+    [["-a", "label", "--", "sample", "-x"], 3],
+    [["-cl", "sample"], 1],
+    [["-cla", "label", "sample"], 2],
+    [["-clalabel", "sample"], 1],
+    [["-a", "", "sample"], 2],
+    [["-a", "-label", "sample"], 2],
+    [["--", "-sample"], 1],
+  ]) assert.equal(execProgramIndex(args), index, JSON.stringify(args));
+});
+
+test("child invocations before code: R51 distinguish exec with no program from malformed and dynamic boundaries", async () => {
+  const { execProgramIndex } = await wordRoles();
+  assert.equal(typeof execProgramIndex, "function", "the word-roles contract must expose execProgramIndex");
+  for (const args of [[], ["-cl"], ["-a", ""], ["-a", "--"], ["--"]]) {
+    assert.equal(execProgramIndex(args), undefined, JSON.stringify(args));
+  }
+  for (const args of [["-a"], ["-z", "sample"], ["--", ""], [""]]) {
+    assert.equal(execProgramIndex(args), "unknown", JSON.stringify(args));
+  }
+
+  const noProgram = "exec -cla '' -- > out.txt";
+  const classification = classifyShellCommand(noProgram);
+  assert.equal(classification.inspectionError, undefined);
+  assert.deepEqual(extractExecutableCommandSegments(noProgram), []);
+  assert.deepEqual(classification.pathAccesses.map(({ action, rawPath, segmentId, accessId }) =>
+    [action, rawPath, segmentId, accessId]), [["write", "out.txt", 0, 0]]);
+
+  for (const command of [
+    'exec "$OPTION" sample', 'exec -a "$LABEL" sample', 'exec -a$LABEL sample',
+    'command exec -a label -- "$PROGRAM"', 'exec -z sample', "exec -a", "exec -- ''",
+  ]) {
+    const result = classifyShellCommand(command);
+    assert.equal(result.hardDenied, true, command);
+    assert.ok(result.inspectionError, command);
+  }
+});

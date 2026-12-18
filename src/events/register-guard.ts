@@ -14,6 +14,7 @@ import {
   extractExecutableCommandSegments,
   resolveInitialShellProgram,
   runsCodeFromInput,
+  selectRuntimeFileInvocation,
   type ExecutableCommandSegment,
   type LocalScriptExecution,
   type PackageScriptExecution,
@@ -27,7 +28,7 @@ import {
   type InterpreterScriptExecution,
 } from "../policy/interpreter-scripts.ts";
 import { agreesWithPiPath, expandStableShellVariables, isPathInside, isProcessEnvironmentSearchRoot, normalizePolicyPath, pathTargetFromNormalizedPath, resolveScriptDirnameZero } from "../policy/paths.ts";
-import { nativeExecutableTokens, sessionScratchRoots, trackedRemovalTargets } from "../policy/shell-target-facts.ts";
+import { nativeExecutableTokens, runtimeFileOperands, sessionScratchRoots, trackedRemovalTargets } from "../policy/shell-target-facts.ts";
 import { analyzeScriptShellFacts, substituteResolvedVariables, type ScriptShellFacts } from "../policy/script-variables.ts";
 import { expandAssignedPathVariables } from "../policy/temp-variables.ts";
 import { isHiddenBelow, recursiveSearchRoots, type RecursiveSearchRoot } from "../policy/recursive-search.ts";
@@ -207,6 +208,9 @@ export async function evaluateGuardedToolCall(
     }
   }
 
+  if (event.toolName === "bash" && mapped.commandClassification?.uncheckedRuntimeOperands && isInspectionReview(decision)) {
+    return handleRuntimeFileReview(state, ctx, event, { ...mapped, commandClassification: mapped.commandClassification }, decision);
+  }
   const directBlock = await handleEvaluatedDecision(state, ctx, mapped, decision);
   if (directBlock) {
     return directBlock;
@@ -280,7 +284,7 @@ async function mapShellToolCallToPolicyRequest(
   const command = expandAssignedPathVariables(expandStableShellVariables(literalProgram ?? rawCommand, process.env, cwd), process.env, cwd);
   const original = originalCommand ?? rawCommand;
   // Waive review only for the operand resolved above, not for other input in the call.
-  const commandClassification = classifyShellWithProvenance(command, literalProgram ?? original);
+  const commandClassification = classifyShellWithProvenance(command, literalProgram ?? original, original);
   const provenance = shellProvenance(commandClassification, command, original);
   const targets = await shellCommandTargets(commandClassification, cwd, homeDir, shellDirectory);
   if ("error" in targets) {
@@ -313,6 +317,7 @@ async function mapShellToolCallToPolicyRequest(
 }
 
 function unresolvedShellPath(classified: ReturnType<typeof classifyShellCommand>, reason: string): ReturnType<typeof classifyShellCommand> {
+  if (classified.inspectionError === "limit") return classified;
   return { ...classified, kind: "hard-denied", risk: "hard-denied", hardDenied: true, dangerous: true, requiresUserDecision: false, reason, matchedPatterns: ["unresolved-shell-path"] };
 }
 
@@ -325,12 +330,19 @@ function resolveOuterShellScalar(name: string, loopVariable: boolean, cwd: strin
   return loopVariable && !Object.hasOwn(process.env, name) ? "" : undefined;
 }
 
-function classifyShellWithProvenance(command: string, original: string): ReturnType<typeof classifyShellCommand> {
+function classifyShellWithProvenance(command: string, original: string, submittedCommand = original): ReturnType<typeof classifyShellCommand> {
   const classified = classifyShellCommand(command);
+  if (classified.inspectionError === "limit") return classified;
+  const originalClassification = command === original ? classified : classifyShellCommand(original);
+  const submitted = submittedCommand === original ? originalClassification : classifyShellCommand(submittedCommand);
+  const exhausted = [originalClassification, submitted].find(({ inspectionError }) => inspectionError === "limit");
+  if (exhausted) {
+    return { ...classified, inspectionError: "limit", kind: "hard-denied", risk: "hard-denied", hardDenied: true,
+      dangerous: true, requiresUserDecision: false, reason: exhausted.reason, review: undefined };
+  }
   if (command === original || classified.hardDenied) return classified;
-  const submitted = classifyShellCommand(original);
-  if (submitted.inspectionError === "syntax") return { ...submitted, rawCommand: command };
-  return submitted.review ? { ...classified, review: submitted.review } : classified;
+  if (originalClassification.inspectionError === "syntax") return { ...originalClassification, rawCommand: command };
+  return originalClassification.review ? { ...classified, review: originalClassification.review } : classified;
 }
 
 function shellProvenance(classified: ReturnType<typeof classifyShellCommand>, command: string, original: string): Pick<PolicyRequest, "originalCommand" | "reviewMode"> {
@@ -341,6 +353,10 @@ function shellProvenance(classified: ReturnType<typeof classifyShellCommand>, co
 }
 
 type EvaluatedCall = { readonly request: PolicyRequest; readonly commandClassification?: ReturnType<typeof classifyShellCommand> };
+interface ScriptApprovalCache {
+  readonly entries: Set<string> | undefined;
+  readonly wholeScript?: { readonly path: string; readonly invocation: string };
+}
 
 function ordinaryDecisionAfterReview(state: GuardMeSessionState, mapped: EvaluatedCall, packageDefaultsAfterInputReview = false): PolicyDecision {
   const { reviewMode: _mode, ...request } = mapped.request;
@@ -363,10 +379,84 @@ function promptWithoutCoaching(options: EvaluatePolicyRequestOptions, decision: 
   return retried.outcome === "needs-user-decision" ? retried : decision;
 }
 
-async function handleEvaluatedDecision(state: GuardMeSessionState, ctx: GuardedToolCallContext, mapped: EvaluatedCall, decision: PolicyDecision): Promise<ToolCallBlockResult | undefined> {
-  const blocked = await handlePolicyDecision(state, ctx, mapped.request, decision);
+async function handleEvaluatedDecision(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  mapped: EvaluatedCall,
+  decision: PolicyDecision,
+  approvals?: ScriptApprovalCache,
+): Promise<ToolCallBlockResult | undefined> {
+  const blocked = await handleScriptCommandDecision(state, ctx, mapped.request, decision, approvals);
   if (blocked || !isInspectionReview(decision)) return blocked;
-  return handlePolicyDecision(state, ctx, mapped.request, ordinaryDecisionAfterReview(state, mapped));
+  return handleScriptCommandDecision(state, ctx, mapped.request, ordinaryDecisionAfterReview(state, mapped), approvals);
+}
+
+async function handleRuntimeFileReview(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  event: GuardedToolCallEvent,
+  mapped: ClassifiedShellRequest,
+  decision: PolicyDecision,
+): Promise<ToolCallBlockResult | undefined> {
+  const refused = await handlePolicyDecision(state, ctx, mapped.request, decision);
+  if (refused) return refused;
+
+  const input = event.input;
+  const submitted = mapped.request.command;
+  const bound = isRecord(input) && input.command === submitted ? await bindRuntimeFileCall(mapped, state.homeDir) : undefined;
+  if (!bound || !isRecord(input)) {
+    return handlePolicyDecision(state, ctx, mapped.request, ordinaryDecisionAfterReview(state, mapped));
+  }
+
+  // Keep the submitted carrier and its independent rules. Only the now-bound
+  // child can clear the runtime-operand gate, and the concrete argv is checked too.
+  const { uncheckedRuntimeOperands: _checked, ...classification } = mapped.commandClassification;
+  const original = ordinaryDecisionAfterReview(state, { ...mapped, commandClassification: classification });
+  const concrete = ordinaryDecisionAfterReview(state, bound);
+  const checks = [[bound.request, concrete], [mapped.request, original]] as const;
+  const denial = checks.find(([, check]) => check.outcome === "deny");
+  if (denial) return handlePolicyDecision(state, ctx, ...denial);
+  for (const [request, check] of checks) {
+    const blocked = await handlePolicyDecision(state, ctx, request, check);
+    if (blocked) return blocked;
+  }
+
+  // Do not re-enumerate the producer. Recheck the approved paths in case the
+  // separate ordinary policy prompt gave them time to resolve differently.
+  const rewritten = bound.request.command;
+  const refreshed = await mapShellToolCallToPolicyRequest({ toolName: "bash", input: { command: rewritten } }, mapped.request.cwd, state.homeDir, undefined);
+  if ("error" in refreshed || !agreesWithBoundRuntimeCall(state, bound, concrete, refreshed) ||
+    input.command !== submitted || ctx.cwd !== mapped.request.cwd) {
+    return block("GuardMe could not confirm the checked child operands still match this tool call. Retry with literal paths.");
+  }
+  input.command = rewritten;
+  return undefined;
+}
+
+function agreesWithBoundRuntimeCall(state: GuardMeSessionState, bound: ClassifiedShellRequest, approved: PolicyDecision, refreshed: ClassifiedShellRequest): boolean {
+  if (createPolicyFingerprint(refreshed.request) !== createPolicyFingerprint(bound.request)) return false;
+  if (refreshed.commandClassification.hardDenied || refreshed.commandClassification.review) return false;
+  const fresh = ordinaryDecisionAfterReview(state, refreshed);
+  return fresh.outcome === "allow" || (fresh.outcome === "needs-user-decision" && approved.outcome === "needs-user-decision" &&
+    fresh.fingerprint === approved.fingerprint);
+}
+
+async function bindRuntimeFileCall(mapped: ClassifiedShellRequest, homeDir: string | undefined): Promise<ClassifiedShellRequest | undefined> {
+  const { command, originalCommand, cwd, targets } = mapped.request;
+  if (!command || originalCommand || process.env.BASH_ENV || process.env.ENV) return undefined;
+  const selection = selectRuntimeFileInvocation(command);
+  if (!selection) return undefined;
+  const { source, child, action, piped, perFile } = selection;
+  if (source.kind === "find" && !targets.some((target) => target.kind === "path" && target.action === "list" &&
+    target.raw === source.root && target.isInsideProject)) return undefined;
+  const operands = await runtimeFileOperands(source, cwd);
+  if (!operands || (piped && operands.length === 0)) return undefined;
+  const calls = perFile ? operands.map((path) => [...child, path].join(" ")) : [[...child, ...operands].join(" ")];
+  const rewritten = operands.length === 0 ? "true" : calls.join(" ; ");
+  const bound = await mapShellToolCallToPolicyRequest({ toolName: "bash", input: { command: rewritten } }, cwd, homeDir, undefined);
+  if ("error" in bound || bound.request.command !== rewritten || bound.commandClassification.review) return undefined;
+  const checked = new Set(bound.request.targets.flatMap((target) => target.kind === "path" && target.action === action && target.canonicalPath ? [target.raw] : []));
+  return operands.every((path) => checked.has(path)) ? bound : undefined;
 }
 
 function isInspectionReview(decision: PolicyDecision): boolean {
@@ -689,7 +779,10 @@ async function evaluateShellScriptAsCommand(
       return nestedBlock;
     }
   }
-  const handled = await handleEvaluatedDecision(state, ctx, mapped, decision);
+  const handled = await handleEvaluatedDecision(state, ctx, mapped, decision, {
+    entries: approvedSegments,
+    wholeScript: { path: read.path, invocation: script.invocation },
+  });
   return handled ? block(`GuardMe blocked local script ${script.rawPath} before execution.\n\n${handled.reason}`) : undefined;
 }
 
@@ -780,7 +873,7 @@ async function inspectInterpreterScriptBeforeExecution(
   // `node --test test/*.test.mjs`: the shell expands the glob, so every match runs.
   const matches = await expandScriptGlob(execution.rawPath, request.cwd);
   if (matches.length > MAX_GLOB_SCRIPT_FILES) {
-    const script: LocalScriptExecution = { rawPath: execution.rawPath, invocation: execution.invocation, shellHint: false, via: "direct" };
+    const script: LocalScriptExecution = { segmentId: execution.segmentId, rawPath: execution.rawPath, invocation: execution.invocation, shellHint: false, via: "direct" };
     return uninspectableScriptBlock(state, ctx, request, script, execution.rawPath, `Script glob '${execution.rawPath}' matches more than ${MAX_GLOB_SCRIPT_FILES} files to inspect.`);
   }
   for (const rawPath of matches) {
@@ -814,7 +907,7 @@ async function inspectInterpreterScriptFile(
   execution: InterpreterScriptExecution,
 ): Promise<ToolCallBlockResult | undefined> {
   const rawPath = await resolveInterpreterScriptPath(execution, request.cwd);
-  const script: LocalScriptExecution = { rawPath, invocation: execution.invocation, shellHint: false, via: "direct" };
+  const script: LocalScriptExecution = { segmentId: execution.segmentId, rawPath, invocation: execution.invocation, shellHint: false, via: "direct" };
   const read = await readScriptForInspection(state, ctx, request, script);
   if ("block" in read) {
     return read.block;
@@ -1020,11 +1113,12 @@ async function scriptLineBlock(
     return "skip";
   }
   const asked = askNowAfterAnApproval(state, derived, decision, source.approvedSegments);
-  let handled = await handleScriptCommandDecision(state, ctx, derived.request, asked, source.approvedSegments);
+  const approvals = { entries: source.approvedSegments };
+  let handled = await handleScriptCommandDecision(state, ctx, derived.request, asked, approvals);
   if (!handled && isInspectionReview(asked)) {
     // Fresh consent satisfies the input check, not any separate danger or path check.
     const ordinary = ordinaryDecisionAfterReview(state, derived, source.allowCommandDefaultDeny);
-    handled = await handleScriptCommandDecision(state, ctx, derived.request, ordinary, source.approvedSegments);
+    handled = await handleScriptCommandDecision(state, ctx, derived.request, ordinary, approvals);
   }
   return handled ? block(formatScriptContentBlockReason(source.sourceKind, source.sourcePath, command, handled.reason)) : undefined;
 }
@@ -1050,23 +1144,26 @@ function askNowAfterAnApproval(
   }, decision);
 }
 
-// The same segment from the same shell directory asks once per tool call:
-// `sh t.sh; sh t.sh` inspects t.sh twice but shows one dialog.
+// Repeated segments ask once per call; whole-script consent also binds the selected file and argv.
 async function handleScriptCommandDecision(
   state: GuardMeSessionState,
   ctx: GuardedToolCallContext,
   request: PolicyRequest,
   decision: PolicyDecision,
-  approvedSegments: Set<string> | undefined,
+  approvals?: ScriptApprovalCache,
 ): Promise<ToolCallBlockResult | undefined> {
-  const key = `${request.shellDirectory ?? request.cwd}\0${request.command ?? ""}`;
-  if (!isInspectionReview(decision) && decision.outcome === "needs-user-decision" && approvedSegments?.has(key)) {
-    return undefined;
+  if (!approvals?.entries || decision.outcome !== "needs-user-decision" || isInspectionReview(decision)) {
+    return handlePolicyDecision(state, ctx, request, decision);
   }
+  const { entries, wholeScript } = approvals;
+  const directory = request.shellDirectory ?? request.cwd;
+  const command = request.command ?? "";
+  const key = wholeScript
+    ? JSON.stringify(["whole-script", directory, wholeScript.path, wholeScript.invocation, command, decision.fingerprint])
+    : JSON.stringify(["segment", directory, command]);
+  if (entries.has(key)) return undefined;
   const handled = await handlePolicyDecision(state, ctx, request, decision);
-  if (!handled && !isInspectionReview(decision) && decision.outcome === "needs-user-decision") {
-    approvedSegments?.add(key);
-  }
+  if (!handled) entries.add(key);
   return handled;
 }
 

@@ -77,8 +77,19 @@ export const ASK_BY_RETRY =
 export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): PolicyDecision {
   const { request } = options;
   const command = options.commandClassification ?? (request.command ? classifyShellCommand(request.command) : undefined);
-  const ordinary = evaluateOrdinaryPolicyRequest(options, command);
-  if (ordinary.outcome === "deny" || (!command?.review && request.reviewMode !== "once")) return ordinary;
+  // Do not let a transformed spelling or a supplied partial inventory hide exhaustion.
+  const submitted = command?.inspectionError !== "limit" && request.originalCommand && request.originalCommand !== request.command
+    ? classifyShellCommand(request.originalCommand) : undefined;
+  const ordinary = evaluateOrdinaryPolicyRequest(options, submitted?.inspectionError === "limit" ? submitted : command);
+  if (ordinary.outcome === "deny") return ordinary;
+  if (!command?.review && request.reviewMode !== "once") {
+    // After one-call consent the handler re-evaluates without the review flag.
+    // Consent and search roots cannot prove the identity of runtime file operands.
+    if (command?.uncheckedRuntimeOperands || submitted?.uncheckedRuntimeOperands) {
+      return denyDecision(request, "hard-denied", "GuardMe cannot authorize runtime file operands; pass checked paths literally before retrying.", [], true, "path-protected");
+    }
+    return ordinary;
+  }
   if (command?.review?.checksVisibleCode && ordinary.outcome !== "allow" && ordinary.matchedRules.some(({ category }) => category === "dangerousCommands")) {
     // One-call consent for unknown bytes must not replace a danger decision on visible program text.
     return denyDecision(request, ordinary.risk, `${ordinary.reason} Provide literal, inspectable program input for this command.`, ordinary.matchedRules, true);
@@ -88,21 +99,21 @@ export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): Po
 
 function evaluateOrdinaryPolicyRequest(options: EvaluatePolicyRequestOptions, command: CommandClassification | undefined): PolicyDecision {
   const { policy, request } = options;
-  const pathTargets = request.targets.filter((target): target is PathTarget => target.kind === "path");
-  const normalizedPaths = pathTargets.map((target) => withCommandAccessFlags(normalizedPathFromTarget(target, request.cwd), command));
-
   if (command?.hardDenied || command?.inspectionError) {
-    return denyDecision(request, "hard-denied", command.reason, [hardDenyMatchedRule(command)], true, request.reasonCode ?? "hard-denied-command");
+    // A visible deny can explain unresolved child inputs, but cannot soften the block or hide exhaustion.
+    const visibleDeny = command.inspectionError === "source" && command.unresolvedChildren?.length
+      ? firstMatchingCommandRuleForCandidates(policy.denyCommands, requestCommandDenyCandidates(request)) : undefined;
+    const rule = visibleDeny ? matchedRule(visibleDeny) : hardDenyMatchedRule(command);
+    return denyDecision(request, "hard-denied", visibleDeny?.reason ?? command.reason, [rule], true, request.reasonCode ?? "hard-denied-command");
   }
 
   if (command?.pathAccesses.some(({ unresolvedRedirect }) => unresolvedRedirect)) {
     return denyDecision(request, "hard-denied", UNRESOLVED_REDIRECT_REASON, [], true, "path-protected");
   }
 
-  const commandCandidates = uniqueStrings([
-    ...(request.command ? commandRuleMatchCandidates(request.command) : []),
-    ...(request.originalCommand && request.originalCommand !== request.command ? commandRuleMatchCandidates(request.originalCommand) : []),
-  ]);
+  const commandCandidates = requestCommandDenyCandidates(request);
+  const pathTargets = request.targets.filter((target): target is PathTarget => target.kind === "path");
+  const normalizedPaths = pathTargets.map((target) => withCommandAccessFlags(normalizedPathFromTarget(target, request.cwd), command));
   const identityDenial = processEnvironmentReadDenial(request, normalizedPaths, command, commandCandidates)
     ?? directoryChangeDenial(request, normalizedPaths, command);
   if (identityDenial) {
@@ -115,6 +126,13 @@ function evaluateOrdinaryPolicyRequest(options: EvaluatePolicyRequestOptions, co
   }
 
   return evaluatePathsAndSegments(options, command, normalizedPaths);
+}
+
+function requestCommandDenyCandidates(request: PolicyRequest): readonly string[] {
+  return uniqueStrings([
+    ...(request.command ? commandRuleMatchCandidates(request.command) : []),
+    ...(request.originalCommand && request.originalCommand !== request.command ? commandRuleMatchCandidates(request.originalCommand) : []),
+  ]);
 }
 
 function evaluatePathsAndSegments(options: EvaluatePolicyRequestOptions, command: CommandClassification | undefined, normalizedPaths: readonly NormalizedPolicyPath[]): PolicyDecision {
