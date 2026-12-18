@@ -2037,6 +2037,30 @@ test("child invocations: R18 string children keep unresolved non-path arguments 
   assert.deepEqual([routed.inspectionError, routed.review?.mode], [undefined, "once"]);
 });
 
+test("child invocations: R18 a visible rule explains a hard unresolved-child denial without masking a limit", () => {
+  const command = 'nice printf "%s" "$NOTE"';
+  const reason = "Synthetic child command restriction";
+  const denyCommands = [{ pattern: "printf *", reason }];
+  const decision = boundaryDecision(command, { denyCommands, allowCommands: [exactCommand(command)] });
+  assert.deepEqual(decisionFlags(decision), hardBlock);
+  assert.equal(decision.reason, reason);
+  assert.equal(decision.matchedRules[0]?.category, "denyCommands");
+  assert.equal(isAgentAutomaticApprovalEligible(decision), false);
+
+  const exhausted = `${command}; ${"nice ".repeat(6)}printf note`;
+  const limit = boundaryDecision(exhausted, { denyCommands, allowCommands: [exactCommand(exhausted)] });
+  assert.deepEqual(decisionFlags(limit), hardBlock);
+  assert.match(limit.reason, /inspection limit/u);
+});
+
+test("child invocations: R18 a complete literal trap leaves authorization to its inspected callback", () => {
+  const command = "trap 'printf note' EXIT";
+  const allowCommands = [exactCommand("printf note")];
+  assert.equal(boundaryDecision(command, { allowCommands }).outcome, "allow");
+  assert.notEqual(boundaryDecision(command, { allowCommands }, { requiresExactCommandAllow: true }).outcome, "allow");
+  assert.notEqual(boundaryDecision('trap "$NOTE" EXIT', { allowCommands }).outcome, "allow");
+});
+
 test("child invocations: R13 a complete supplied projection cannot hide submitted exhaustion", () => {
   const command = "> note.txt";
   const originalCommand = `${"nice ".repeat(6)}cat leaf.txt`;

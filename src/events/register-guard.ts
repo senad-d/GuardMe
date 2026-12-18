@@ -371,10 +371,16 @@ function promptWithoutCoaching(options: EvaluatePolicyRequestOptions, decision: 
   return retried.outcome === "needs-user-decision" ? retried : decision;
 }
 
-async function handleEvaluatedDecision(state: GuardMeSessionState, ctx: GuardedToolCallContext, mapped: EvaluatedCall, decision: PolicyDecision): Promise<ToolCallBlockResult | undefined> {
-  const blocked = await handlePolicyDecision(state, ctx, mapped.request, decision);
+async function handleEvaluatedDecision(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  mapped: EvaluatedCall,
+  decision: PolicyDecision,
+  approvedSegments?: Set<string>,
+): Promise<ToolCallBlockResult | undefined> {
+  const blocked = await handleScriptCommandDecision(state, ctx, mapped.request, decision, approvedSegments);
   if (blocked || !isInspectionReview(decision)) return blocked;
-  return handlePolicyDecision(state, ctx, mapped.request, ordinaryDecisionAfterReview(state, mapped));
+  return handleScriptCommandDecision(state, ctx, mapped.request, ordinaryDecisionAfterReview(state, mapped), approvedSegments);
 }
 
 function isInspectionReview(decision: PolicyDecision): boolean {
@@ -697,7 +703,7 @@ async function evaluateShellScriptAsCommand(
       return nestedBlock;
     }
   }
-  const handled = await handleEvaluatedDecision(state, ctx, mapped, decision);
+  const handled = await handleEvaluatedDecision(state, ctx, mapped, decision, approvedSegments);
   return handled ? block(`GuardMe blocked local script ${script.rawPath} before execution.\n\n${handled.reason}`) : undefined;
 }
 

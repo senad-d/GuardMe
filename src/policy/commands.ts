@@ -643,7 +643,8 @@ function analyzeInvocation(command: string, projected: ProjectedSegment, inspect
   const wrappers = selectWrapperChildren(projected);
   const unit = withoutForwardedRunner(projected, wrappers);
   const source = selectInspection(unit, inspection.documents);
-  const nested = inspectNestedProgram(unit, source, inspection, segmentId);
+  const trap = trapCommandBody(unit.argv, inspection.names);
+  const nested = inspectNestedProgram(unit, source, inspection, segmentId, trap);
   const wrapped = inspectExistingWrapper(command, unit, wrappers, inspection);
   const startupReview = unit.hasDocument && (source.kind === "stdin" || childUsesDocument(nested, wrapped)) ? documentStartupReview(command, unit) : undefined;
   const child = sourceKind !== "top-level" && sourceKind !== "pipeline";
@@ -651,7 +652,10 @@ function analyzeInvocation(command: string, projected: ProjectedSegment, inspect
   const invocation = classifyInvocation(unit, { source, startupReview, segmentId, child, pendingArguments,
     checkedSubstitutions: inspection.forwarded ? undefined : inspection.checkedSubstitutions });
   const carrierKind = unit.piped && sourceKind === "top-level" ? "pipeline" : sourceKind;
-  const inspected = invocationProgramInspected(source, nested);
+  // Keep the trap owner for rule matching; only a proven shell builtin can rely on its checked callback.
+  const literalTrap = trap !== undefined && !inspection.forwarded && unit.directExecutable &&
+    unit.argv[0] === "trap" && unit.effectiveWords.every(({ dynamic }) => !dynamic);
+  const inspected = invocationProgramInspected(source, nested, literalTrap);
   const segments = unit.argv.length ? [executableSegmentFromClassification(invocation, unit, command, carrierKind, inspected, segmentId)] : [];
   if (nested) segments.push(...nested.segments);
   for (const child of wrapped) segments.push(...child.segments);
@@ -670,9 +674,10 @@ function withoutForwardedRunner(unit: ProjectedSegment, wrappers: WrapperSelecti
   return forwarded ? { ...unit, runnerInterpreter: undefined } : unit;
 }
 
-function invocationProgramInspected(source: SelectedInspection, nested: ShellAnalysis | undefined): boolean {
-  if (!("parts" in source) || source.reviewReason) return false;
-  return !source.shell || Boolean(nested && !nested.classification.inspectionError);
+function invocationProgramInspected(source: SelectedInspection, nested: ShellAnalysis | undefined, literalTrap: boolean): boolean {
+  const shellInspected = Boolean(nested && !nested.classification.inspectionError);
+  if (literalTrap) return shellInspected;
+  return "parts" in source && !source.reviewReason && (!source.shell || shellInspected);
 }
 
 function inspectExistingWrapper(command: string, unit: ProjectedSegment, wrappers: WrapperSelection, inspection: InvocationInspection): readonly ShellAnalysis[] {
@@ -713,14 +718,14 @@ function withInheritedStdin(unit: ProjectedSegment, stdinRedirects: readonly Red
   return { ...unit, piped: unit.piped || piped, invocation: { ...unit.invocation, stdin }, stdinRedirects };
 }
 
-function inspectNestedProgram(unit: ProjectedSegment, source: SelectedInspection, inspection: InvocationInspection, carrierId: number): ShellAnalysis | undefined {
-  const { names, depth, onInspect, walk } = inspection;
+function inspectNestedProgram(unit: ProjectedSegment, source: SelectedInspection, inspection: InvocationInspection, carrierId: number, trap: string | undefined): ShellAnalysis | undefined {
+  const { depth, onInspect, walk } = inspection;
   const shellPart = selectedShellPart(source);
   // Code that contains only a scalar placeholder has no literal command to classify.
   const dynamicPlaceholder = shellPart?.dynamic && SCALAR_PROGRAM_PLACEHOLDER.test(shellPart.text.trim());
   if (dynamicPlaceholder && depth < MAX_SHELL_INSPECTION_DEPTH) return undefined;
   const split = unit.innerCommand;
-  const program = shellPart?.text ?? split?.program ?? trapCommandBody(unit.argv, names);
+  const program = shellPart?.text ?? split?.program ?? trap;
   if (program === undefined || depth < MAX_SHELL_INSPECTION_DEPTH) reportInspectedSource(source, onInspect);
   if (program === undefined) return undefined;
   const inspect = shellPart?.dynamic || split?.dynamic ? undefined : onInspect;
@@ -907,10 +912,8 @@ function trapCommandBody(tokens: readonly string[], definedFunctions: ReadonlySe
   if (argument === undefined || argument === "-" || argument === "") {
     return "";
   }
-  if (argument.startsWith("-")) {
-    // trap -l / trap -p only print.
-    return "";
-  }
+  if (argument === "-l" || argument === "-p") return "";
+  if (argument.startsWith("-")) return undefined;
   if (SHELL_FUNCTION_NAME.test(argument)) {
     return definedFunctions.has(argument) ? "" : undefined;
   }
@@ -1356,7 +1359,10 @@ function classifyInvocation(unit: ProjectedSegment, effects: InvocationEffects):
 
 function childSourceDenial(classified: CommandClassification, source: SelectedInspection, children: readonly ChildInputKind[], segmentId: number): CommandClassification | undefined {
   if (source.kind !== "error" && !children.length) return undefined;
-  const reason = source.kind === "error" ? source.reason : UNKNOWN_CHILD_REASON;
+  let reason = source.kind === "error" ? source.reason : UNKNOWN_CHILD_REASON;
+  if (source.kind !== "error" && classified.dangerous && !classified.hardDenied) {
+    reason = `${reason} Visible command: ${classified.reason}`;
+  }
   return {
     ...classified, kind: "hard-denied", risk: "hard-denied", hardDenied: true, dangerous: true, requiresUserDecision: false,
     reason: classified.hardDenied ? classified.reason : reason, inspectionError: "source",

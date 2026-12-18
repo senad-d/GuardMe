@@ -92,17 +92,18 @@ export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): Po
 function evaluateOrdinaryPolicyRequest(options: EvaluatePolicyRequestOptions, command: CommandClassification | undefined): PolicyDecision {
   const { policy, request } = options;
   if (command?.hardDenied || command?.inspectionError) {
-    return denyDecision(request, "hard-denied", command.reason, [hardDenyMatchedRule(command)], true, request.reasonCode ?? "hard-denied-command");
+    // A visible deny can explain unresolved child inputs, but cannot soften the block or hide exhaustion.
+    const visibleDeny = command.inspectionError === "source" && command.unresolvedChildren?.length
+      ? firstMatchingCommandRuleForCandidates(policy.denyCommands, requestCommandDenyCandidates(request)) : undefined;
+    const rule = visibleDeny ? matchedRule(visibleDeny) : hardDenyMatchedRule(command);
+    return denyDecision(request, "hard-denied", visibleDeny?.reason ?? command.reason, [rule], true, request.reasonCode ?? "hard-denied-command");
   }
 
   if (command?.pathAccesses.some(({ unresolvedRedirect }) => unresolvedRedirect)) {
     return denyDecision(request, "hard-denied", UNRESOLVED_REDIRECT_REASON, [], true, "path-protected");
   }
 
-  const commandCandidates = uniqueStrings([
-    ...(request.command ? commandRuleMatchCandidates(request.command) : []),
-    ...(request.originalCommand && request.originalCommand !== request.command ? commandRuleMatchCandidates(request.originalCommand) : []),
-  ]);
+  const commandCandidates = requestCommandDenyCandidates(request);
   const pathTargets = request.targets.filter((target): target is PathTarget => target.kind === "path");
   const normalizedPaths = pathTargets.map((target) => withCommandAccessFlags(normalizedPathFromTarget(target, request.cwd), command));
   const identityDenial = processEnvironmentReadDenial(request, normalizedPaths, command, commandCandidates)
@@ -117,6 +118,13 @@ function evaluateOrdinaryPolicyRequest(options: EvaluatePolicyRequestOptions, co
   }
 
   return evaluatePathsAndSegments(options, command, normalizedPaths);
+}
+
+function requestCommandDenyCandidates(request: PolicyRequest): readonly string[] {
+  return uniqueStrings([
+    ...(request.command ? commandRuleMatchCandidates(request.command) : []),
+    ...(request.originalCommand && request.originalCommand !== request.command ? commandRuleMatchCandidates(request.originalCommand) : []),
+  ]);
 }
 
 function evaluatePathsAndSegments(options: EvaluatePolicyRequestOptions, command: CommandClassification | undefined, normalizedPaths: readonly NormalizedPolicyPath[]): PolicyDecision {

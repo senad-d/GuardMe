@@ -528,7 +528,7 @@ board="$list/$event"
 dishes="$board/dishes"
 show 'POST /api/events: missing fields' -H "$json" --data '{"title":"Tea"}' "$list"
 show 'GET /api/events/{id}: wrong method' -X PUT "$board"
-claim=$(jq -cn --arg id "$dish" --arg token "$owner" '{id:$id,name:"Soup",removeToken:$token}')
+claim=$(jq -cn --arg id '550e8400-e29b-41d4-a716-446655440000' --arg token '0000000000000000000000000000000000000000000' '{id:$id,name:"Soup",removeToken:$token}')
 show 'POST dishes: unknown category' -H "$json" --data "$(jq -c '.category="snacks"' <<< "$claim")" "$dishes"
 show 'POST dishes: concurrent a' -H "$json" --data "$claim" "$dishes" > "$scratch/side.log" 2>&1 &
 a=$!
@@ -545,6 +545,19 @@ test("potluck: a tester's start-call-stop script in the session scratch folder r
       assert.equal(result, undefined, result?.reason);
       assert.deepEqual(dialogs, []);
     });
+  });
+});
+
+test("potluck: unresolved jq child arguments hard-block without a dialog", async () => {
+  const cwd = await project("guardme-potluck-unresolved-");
+  const command = String.raw`owner=$(printf '%043d' 0)
+dish='550e8400-e29b-41d4-a716-446655440000'
+claim=$(jq -cn --arg id "$dish" --arg token "$owner" '{id:$id,removeToken:$token}')`;
+  await withGuard(cwd, async (run, dialogs) => {
+    const result = await run(command);
+    assert.equal(result?.block, true);
+    assert.match(result.reason, /could not safely resolve a child command's arguments or destinations/u);
+    assert.deepEqual(dialogs, []);
   });
 });
 
