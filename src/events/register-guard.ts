@@ -446,12 +446,13 @@ async function bindRuntimeFileCall(mapped: ClassifiedShellRequest, homeDir: stri
   if (!command || originalCommand || process.env.BASH_ENV || process.env.ENV) return undefined;
   const selection = selectRuntimeFileInvocation(command);
   if (!selection) return undefined;
-  const { source, child, action, piped } = selection;
+  const { source, child, action, piped, perFile } = selection;
   if (source.kind === "find" && !targets.some((target) => target.kind === "path" && target.action === "list" &&
     target.raw === source.root && target.isInsideProject)) return undefined;
   const operands = await runtimeFileOperands(source, cwd);
   if (!operands || (piped && operands.length === 0)) return undefined;
-  const rewritten = operands.length === 0 ? "true" : [...child, ...operands].join(" ");
+  const calls = perFile ? operands.map((path) => [...child, path].join(" ")) : [[...child, ...operands].join(" ")];
+  const rewritten = operands.length === 0 ? "true" : calls.join(" ; ");
   const bound = await mapShellToolCallToPolicyRequest({ toolName: "bash", input: { command: rewritten } }, cwd, homeDir, undefined);
   if ("error" in bound || bound.request.command !== rewritten || bound.commandClassification.review) return undefined;
   const checked = new Set(bound.request.targets.flatMap((target) => target.kind === "path" && target.action === action && target.canonicalPath ? [target.raw] : []));

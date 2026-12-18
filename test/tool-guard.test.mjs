@@ -2024,6 +2024,40 @@ test("R18 find/xargs: ordinary reads and deletes receive only the checked file o
   }
 });
 
+test("R18 find/xargs: per-file, unfiltered, NUL-separated and filtered forms run on checked operands after consent", { skip: process.platform === "win32" }, async (t) => {
+  const { ctx, cwd, call } = await boundaryGuard(t, { environment: { GUARDME_APPROVAL_MODE: "list" } });
+  await mkdir(join(cwd, "src"));
+  await writeFile(join(cwd, "src", "a.ts"), "foo\n");
+  await writeFile(join(cwd, "src", "b.ts"), "foo\n");
+  ctx.hasUI = true;
+  ctx.ui.select = async () => "Allow once";
+  const cases = [
+    [String.raw`find src -name "*.ts" -exec grep -l foo {} \;`, [["grep", "-l", "foo", "src/a.ts"], ["grep", "-l", "foo", "src/b.ts"]]],
+    ["find src -exec grep -l foo {} +", [["grep", "-l", "foo", "src", "src/a.ts", "src/b.ts"]]],
+    ['find src -name "*.ts" -print0 | xargs -0 grep -n foo', [["grep", "-n", "foo", "src/a.ts", "src/b.ts"]]],
+    ["find src -type f | xargs -n 1 wc -l", [["wc", "-l", "src/a.ts"], ["wc", "-l", "src/b.ts"]]],
+    [String.raw`find src -maxdepth 1 -type f -name "*.ts" -exec head -n 5 {} \;`, [["head", "-n", "5", "src/a.ts"], ["head", "-n", "5", "src/b.ts"]]],
+  ];
+  for (const [command, argvs] of cases) {
+    beginGuardMeAgentTurn();
+    assert.equal((await call(command))?.block, true, command);
+    const event = boundaryShell(command);
+    const result = await evaluateGuardedToolCall(event, ctx);
+    assert.equal(result, undefined, result?.reason);
+    const ran = extractExecutableCommandSegments(event.input.command).map(({ argv }) => argv);
+    // find lists names in directory order.
+    const words = (list) => list.map((argv) => [...argv].sort().join(" ")).sort();
+    assert.deepEqual(words(ran), words(argvs), command);
+  }
+  for (const command of ['find src -name "*.ts" -exec sed -i s/a/b/ {} +', "find src -type f -delete -exec cat {} +", "find src -type f -print0 | xargs grep -l foo"]) {
+    beginGuardMeAgentTurn();
+    assert.equal((await call(command))?.block, true, command);
+    const event = boundaryShell(command);
+    assert.equal((await evaluateGuardedToolCall(event, ctx))?.block, true, command);
+    assert.equal(event.input.command, command);
+  }
+});
+
 test("R18 find/xargs: consent authorizes fixed reads, not unchecked or protected runtime file operands", async (t) => {
   const root = outsideRoot("guardme-runtime-operands-");
   const open = JSON.stringify(join(root, "project", "open.txt"));

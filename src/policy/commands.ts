@@ -1048,11 +1048,12 @@ export function tokenizeShellCommand(command: string): readonly string[] {
 }
 
 export interface RuntimeFileInvocation {
-  readonly source: { readonly kind: "find"; readonly root: string; readonly predicate: "-name" | "-type"; readonly operand: string }
-    | { readonly kind: "git" };
+  readonly source: { readonly kind: "find"; readonly root: string; readonly tests: readonly string[] } | { readonly kind: "git" };
   readonly piped: boolean;
+  // One child per file (`-exec ... {} \;`, `xargs -n 1`) instead of one child for all files.
+  readonly perFile: boolean;
   readonly child: readonly string[];
-  readonly action: "read" | "delete";
+  readonly action: "read" | "list" | "delete";
 }
 
 /** Select only complete literal invocations whose filename producer we can snapshot. */
@@ -1065,11 +1066,36 @@ export function selectRuntimeFileInvocation(command: string): RuntimeFileInvocat
   const argv = wordValues(lexed.tokens);
   if (pipe !== -1) {
     if (argv[pipe + 1] !== "xargs") return undefined;
-    return literalRuntimeFileInvocation(argv.slice(0, pipe), argv.slice(pipe + 2), true);
+    const xargs = runtimeXargsOptions(argv.slice(pipe + 2));
+    if (!xargs) return undefined;
+    // NUL-separated names need xargs -0, and xargs -0 needs NUL-separated names.
+    const producer = argv.slice(0, pipe);
+    const print0 = producer.at(-1) === "-print0";
+    if (print0 !== xargs.nul) return undefined;
+    return literalRuntimeFileInvocation(print0 ? producer.slice(0, -1) : producer, xargs.child, true, xargs.perFile);
   }
   const exec = argv.indexOf("-exec");
-  if (exec === -1 || argv.at(-2) !== "{}" || argv.at(-1) !== "+") return undefined;
-  return literalRuntimeFileInvocation(argv.slice(0, exec), argv.slice(exec + 1, -2), false);
+  const terminator = argv.at(-1);
+  if (exec === -1 || argv.at(-2) !== "{}" || (terminator !== "+" && terminator !== ";")) return undefined;
+  return literalRuntimeFileInvocation(argv.slice(0, exec), argv.slice(exec + 1, -2), false, terminator === ";");
+}
+
+function runtimeXargsOptions(args: readonly string[]): { readonly nul: boolean; readonly perFile: boolean; readonly child: readonly string[] } | undefined {
+  let nul = false;
+  let perFile = false;
+  let index = 0;
+  for (; index < args.length && args[index]!.startsWith("-"); index += 1) {
+    const option = args[index]!;
+    if (option === "-r" || option === "--no-run-if-empty") continue;
+    const flags = /^-(0?)(?:n(\d*))?$/u.exec(option);
+    if (!flags || option === "-") return undefined;
+    nul ||= flags[1] === "0";
+    if (flags[2] === undefined) continue;
+    const count = flags[2] === "" ? args[++index] : flags[2];
+    if (!count || !/^\d+$/u.test(count) || Number(count) === 0) return undefined;
+    perFile = Number(count) === 1;
+  }
+  return { nul, perFile, child: args.slice(index) };
 }
 
 function isLiteralRuntimeFileWord(command: string, word: ShellLexeme): boolean {
@@ -1077,26 +1103,62 @@ function isLiteralRuntimeFileWord(command: string, word: ShellLexeme): boolean {
   return !word.dynamic || (word.value === "{}" && isLiteralRuntimeTemplate(command, word));
 }
 
-function literalRuntimeFileInvocation(producer: readonly string[], child: readonly string[], piped: boolean): RuntimeFileInvocation | undefined {
+// Read-only children and the options they may carry: none takes a file or program argument.
+const RUNTIME_READ_CHILDREN: ReadonlyMap<string, RegExp> = new Map([
+  ["cat", /^-[nbsAE]+$/u],
+  ["head", /^-(?:n?\d+|[nc])$|^\d+$/u],
+  ["tail", /^-(?:n?\d+|[nc])$|^\d+$/u],
+  ["wc", /^-[lwcm]+$/u],
+  ["ls", /^-[laAhdtrS1]+$/u],
+  ["file", /^-[bL]+$/u],
+  ["sha256sum", /^-b$/u],
+  ["md5sum", /^-b$/u],
+]);
+const GREP_FLAGS = /^-[lLnHhcivwxFEoqs]+$/u;
+const GREP_PATTERN = /^[\w.][\w.-]*$/u;
+
+function literalRuntimeFileInvocation(producer: readonly string[], child: readonly string[], piped: boolean, perFile: boolean): RuntimeFileInvocation | undefined {
   const source = runtimeFileSource(producer, piped);
   if (!source) return undefined;
-  const [name, flag, pattern] = child;
-  const read = (name === "cat" && child.length === 1) ||
-    (name === "wc" && flag === "-l" && child.length === 2) ||
-    (name === "grep" && flag === "-l" && child.length === 3 && pattern && /^[\w.][\w.-]*$/u.test(pattern));
-  if (read) return { source, piped, child, action: "read" };
-  if (!piped && name === "rm" && child.length === 1) return { source, piped, child, action: "delete" };
+  const [name, ...args] = child;
+  if (!name) return undefined;
+  const options = RUNTIME_READ_CHILDREN.get(name);
+  if (options && args.every((arg) => options.test(arg))) return { source, piped, perFile, child, action: name === "ls" ? "list" : "read" };
+  const pattern = args.findIndex((arg) => !GREP_FLAGS.test(arg));
+  if (name === "grep" && pattern === args.length - 1 && GREP_PATTERN.test(args[pattern]!)) return { source, piped, perFile, child, action: "read" };
+  if (!piped && name === "rm" && args.every((arg) => arg === "-f")) return { source, piped, perFile, child, action: "delete" };
   return undefined;
 }
 
+// find tests that only select names; actions (-exec, -delete, -fprint, ...) never reach the producer.
+const FIND_FLAG_TESTS: ReadonlySet<string> = new Set(["!", "-not", "-a", "-and", "-o", "-or", "-empty"]);
+const FIND_VALUE_TESTS: ReadonlyMap<string, RegExp> = new Map([
+  ["-name", /^[\w.*?-]+$/u],
+  ["-iname", /^[\w.*?-]+$/u],
+  ["-path", /^[\w.*?/-]+$/u],
+  ["-ipath", /^[\w.*?/-]+$/u],
+  ["-type", /^[fdl]$/u],
+  ["-maxdepth", /^\d+$/u],
+  ["-mindepth", /^\d+$/u],
+  ["-mtime", /^[+-]?\d+$/u],
+  ["-mmin", /^[+-]?\d+$/u],
+  ["-size", /^[+-]?\d+[ckMG]?$/u],
+  ["-newer", /^[\w.][\w./-]*$/u],
+]);
+
 function runtimeFileSource(argv: readonly string[], piped: boolean): RuntimeFileInvocation["source"] | undefined {
-  const [name, root, predicate, operand] = argv;
+  const [name, root, ...tests] = argv;
   if (piped && name === "git" && root === "ls-files" && argv.length === 2) return { kind: "git" };
-  if (name !== "find" || argv.length !== 4 || !root || !/^[\w.][\w./-]*$/u.test(root) || root.split("/").includes("..")) return undefined;
-  if ((predicate === "-type" && operand === "f") || (predicate === "-name" && operand && /^[\w.*?-]+$/u.test(operand))) {
-    return { kind: "find", root, predicate, operand };
+  if (name !== "find" || !root || !/^[\w.][\w./-]*$/u.test(root) || root.split("/").includes("..")) return undefined;
+  for (let index = 0; index < tests.length; index += 1) {
+    const test = tests[index]!;
+    if (FIND_FLAG_TESTS.has(test)) continue;
+    const value = FIND_VALUE_TESTS.get(test);
+    const operand = tests[index + 1];
+    if (!value || !operand || !value.test(operand) || operand.split("/").includes("..")) return undefined;
+    index += 1;
   }
-  return undefined;
+  return { kind: "find", root, tests };
 }
 
 const COMMAND_LOOKUP_TOKEN = /^\$\(\s*command\s+-v\s+([\w.+-]+)\s*\)$/u;

@@ -61,7 +61,7 @@ export async function runtimeFileOperands(source: RuntimeFileInvocation["source"
   if (process.platform === "win32") return undefined;
   const executable = source.kind === "find" ? "/usr/bin/find" : GIT_EXECUTABLE;
   const args = source.kind === "find"
-    ? [source.root, source.predicate, source.operand, "-print0"]
+    ? [source.root, ...source.tests, "-print0"]
     : ["-c", "core.fsmonitor=false", "ls-files", "-z"];
   const output = await new Promise<string | undefined>((resolveOutput) => {
     execFile(executable, args, { cwd, timeout: FILE_PROBE_TIMEOUT_MS, maxBuffer: MAX_RUNTIME_FILE_OUTPUT }, (error, stdout) => {
