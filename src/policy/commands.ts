@@ -650,6 +650,7 @@ function analyzeInvocation(command: string, projected: ProjectedSegment, inspect
   const child = sourceKind !== "top-level" && sourceKind !== "pipeline";
   const pendingArguments = wrappers.unresolved || inspection.runtimeArguments === true || unit.selectionError !== undefined || unit.innerCommand?.dynamic === true;
   const invocation = classifyInvocation(unit, { source, startupReview, segmentId, child, pendingArguments,
+    unresolvedWrapper: wrappers.unresolved ? wrappers.name : undefined,
     checkedSubstitutions: inspection.forwarded ? undefined : inspection.checkedSubstitutions });
   const carrierKind = unit.piped && sourceKind === "top-level" ? "pipeline" : sourceKind;
   // Keep the trap owner for rule matching; only a proven shell builtin can rely on its checked callback.
@@ -1331,6 +1332,7 @@ interface InvocationEffects {
   readonly child: boolean;
   readonly checkedSubstitutions?: ReadonlyMap<number, number>;
   readonly pendingArguments: boolean;
+  readonly unresolvedWrapper?: string;
 }
 
 function classifyInvocation(unit: ProjectedSegment, effects: InvocationEffects): InvocationClassification {
@@ -1347,7 +1349,7 @@ function classifyInvocation(unit: ProjectedSegment, effects: InvocationEffects):
   const known = child ? knownChildOperandEffects(carrier, unit.effectiveWords, uncertainWords) : carrier;
   const owned = ownPathEffects(known, segmentId, 0);
   const classified = redirects ? aggregateClassifications(rawCommand, [withPriority(owned), withPriority(ownPathEffects(redirects, segmentId, owned.pathAccesses.length))]) : owned;
-  const denial = childSourceDenial(classified, source, childInputs, segmentId);
+  const denial = childSourceDenial(classified, childInputs, effects);
   if (denial) return { classification: withPriority(denial) };
   const review = invocationReview(source, startupReview, classified.hardDenied);
   const redirectOnlyDanger = redirects?.dangerous && !carrier.dangerous && !carrier.requiresUserDecision && !classified.hardDenied;
@@ -1357,9 +1359,11 @@ function classifyInvocation(unit: ProjectedSegment, effects: InvocationEffects):
   };
 }
 
-function childSourceDenial(classified: CommandClassification, source: SelectedInspection, children: readonly ChildInputKind[], segmentId: number): CommandClassification | undefined {
+function childSourceDenial(classified: CommandClassification, children: readonly ChildInputKind[], effects: InvocationEffects): CommandClassification | undefined {
+  const { source, segmentId, unresolvedWrapper } = effects;
   if (source.kind !== "error" && !children.length) return undefined;
   let reason = source.kind === "error" ? source.reason : UNKNOWN_CHILD_REASON;
+  if (source.kind !== "error" && unresolvedWrapper) reason = `Command wrapper '${unresolvedWrapper}': ${reason}`;
   if (source.kind !== "error" && classified.dangerous && !classified.hardDenied) {
     reason = `${reason} Visible command: ${classified.reason}`;
   }
