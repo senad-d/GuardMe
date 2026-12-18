@@ -3535,6 +3535,9 @@ function invocationPathOperands(commandName: string | undefined, args: readonly 
     const first = firstNonOptionIndex(args, HEAD_COUNT_OPTIONS);
     return first === undefined ? [] : words.slice(first).map((word) => ({ rawPath: word.value, word }));
   }
+  if (commandName === "tee") {
+    return words.filter(({ value }) => !value.startsWith("-")).map((word) => ({ rawPath: word.value, word }));
+  }
   const paths = extractLikelyPathOperands(commandName, args);
   return paths ? paths.map((rawPath) => ({ rawPath })) : genericPathOperands(commandName, words);
 }
@@ -3552,8 +3555,6 @@ function extractLikelyPathOperands(commandName: string, args: readonly string[])
       const directories = operands.filter((arg) => !arg.startsWith("-"));
       return directories.length > 0 ? directories : ["~"];
     }
-    case "tee":
-      return operands.filter((arg) => !arg.startsWith("-"));
     case "sed":
       return sedPathOperands(operands);
     case "awk":

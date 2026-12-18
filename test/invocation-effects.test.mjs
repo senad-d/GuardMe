@@ -503,6 +503,21 @@ test("child invocations: R18 a head count cannot erase a separate known read", (
   }
 });
 
+test("child invocations: R18 an unresolved tee destination cannot erase a separate known write", () => {
+  const cases = [
+    ['nice tee "$LABEL=note.txt" note.txt', ["note.txt"], true],
+    ['nice tee "$LABEL=other.txt" note.txt', ["note.txt"], true],
+    ["nice tee -a label=note.txt note.txt", ["label=note.txt", "note.txt"], false],
+  ];
+  for (const [command, paths, unresolved] of cases) {
+    const result = classifyShellCommand(command);
+    assert.deepEqual(ownedEffects(result), paths.map((path, index) => [1, index, path, "write"]), command);
+    assert.deepEqual(result.targetPaths, paths, command);
+    assert.deepEqual([result.inspectionError, result.hardDenied, result.unresolvedChildren],
+      unresolved ? ["source", true, [{ segmentId: 1, kind: "destination" }]] : [undefined, false, undefined], command);
+  }
+});
+
 test("child invocations: R18 a wrapped copy publishes both classified path actions", () => {
   const command = "nice cp in.txt out.txt";
   const [, child] = extractExecutableCommandSegments(command);
