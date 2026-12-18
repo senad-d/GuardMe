@@ -3,7 +3,7 @@ import { open, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 
 import type { PolicyAction, TrackedPath } from "./action.ts";
-import { type CommandClassification, extractExecutableCommandSegments, nativeExecutableCandidate } from "./commands.ts";
+import { type CommandClassification, type RuntimeFileInvocation, extractExecutableCommandSegments, nativeExecutableCandidate } from "./commands.ts";
 import { isPathInside, toPosixPath } from "./paths.ts";
 
 // Filesystem and git facts the synchronous policy evaluation cannot gather
@@ -13,7 +13,9 @@ const REMOVAL_ACTIONS: ReadonlySet<PolicyAction> = new Set(["delete", "move", "r
 const UNRESOLVED_PATH = /[$`*?[\]{}]/u;
 // Never resolve this policy probe through an agent-controlled PATH.
 const GIT_EXECUTABLE = process.platform === "win32" ? String.raw`C:\Program Files\Git\cmd\git.exe` : "/usr/bin/git";
-const GIT_TIMEOUT_MS = 3000;
+const FILE_PROBE_TIMEOUT_MS = 3000;
+const MAX_RUNTIME_FILE_OUTPUT = 32 * 1024;
+const MAX_RUNTIME_FILES = 512;
 const MAX_TRACKED_LOOKUPS = 16;
 // ELF, Mach-O (32/64-bit, both byte orders), universal Mach-O and PE.
 const NATIVE_MAGIC: ReadonlySet<string> = new Set(["7f454c46", "feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe"]);
@@ -47,11 +49,34 @@ async function trackedPathFact(raw: string, cwd: string): Promise<TrackedPath | 
 
 export async function gitLsFiles(cwd: string, relativePath: string): Promise<readonly string[]> {
   const output = await new Promise<string>((resolveOutput) => {
-    execFile(GIT_EXECUTABLE, ["ls-files", "-z", "--", `:(literal)${relativePath}`], { cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (error, stdout) => {
+    execFile(GIT_EXECUTABLE, ["ls-files", "-z", "--", `:(literal)${relativePath}`], { cwd, timeout: FILE_PROBE_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (error, stdout) => {
       resolveOutput(error && !stdout ? "" : String(stdout));
     });
   });
   return output.split("\0").filter(Boolean);
+}
+
+/** Snapshot only the known metadata producer, never the submitted shell or child. */
+export async function runtimeFileOperands(source: RuntimeFileInvocation["source"], cwd: string): Promise<readonly string[] | undefined> {
+  if (process.platform === "win32") return undefined;
+  const executable = source.kind === "find" ? "/usr/bin/find" : GIT_EXECUTABLE;
+  const args = source.kind === "find"
+    ? [source.root, source.predicate, source.operand, "-print0"]
+    : ["-c", "core.fsmonitor=false", "ls-files", "-z"];
+  const output = await new Promise<string | undefined>((resolveOutput) => {
+    execFile(executable, args, { cwd, timeout: FILE_PROBE_TIMEOUT_MS, maxBuffer: MAX_RUNTIME_FILE_OUTPUT }, (error, stdout) => {
+      resolveOutput(error ? undefined : stdout);
+    });
+  });
+  if (output === "") return [];
+  if (!output?.endsWith("\0")) return undefined;
+  const paths = output.slice(0, -1).split("\0");
+  // Refuse rather than reinterpret xargs quoting, option-like names, shell patterns
+  // or filenames the ordinary operand classifier might treat as non-paths.
+  if (paths.length > MAX_RUNTIME_FILES || paths.some((path) => !/^(?!-)[\w./-]+$/u.test(path) || isAbsolute(path) || path.split("/").includes(".."))) {
+    return undefined;
+  }
+  return paths;
 }
 
 /**

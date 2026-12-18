@@ -361,7 +361,103 @@ test("child invocations: R18 every find exec clause retains its own known operan
   ]);
   assert.deepEqual(children.map(({ normalizedText }) => normalizedText), ["cat first.txt", "cat second.txt"]);
   assert.deepEqual(result.unresolvedChildren, [1, 2].map((segmentId) => ({ segmentId, kind: "arguments" })));
-  assert.deepEqual(ownedEffects(result).slice(1), [[1, 0, "first.txt", "read"], [2, 0, "second.txt", "read"]]);
+  assert.deepEqual(ownedEffects(result).slice(1), [
+    [1, 0, "first.txt", "read"], [1, 1, ".", "read"],
+    [2, 0, "second.txt", "read"], [2, 1, ".", "read"],
+  ]);
+});
+
+test("R18 find/xargs: known find roots scope read-only child effects without resolving matches", () => {
+  const cases = [
+    ["-exec", "grep -l foo", "+"],
+    ["-exec", "wc -l", "+"],
+    ["-daystart -mtime 0 -exec", "wc -l", "+"],
+    ["-noleaf -exec", "wc -l", "+"],
+    ["-execdir", "cat", String.raw`\;`],
+    ["-ok", "ls", String.raw`\;`],
+    ["-exec", "echo", "+"],
+    ["-exec", "head -n 2", "+"],
+    ["-exec", "cat known.txt", "+"],
+    ["-exec", "grep -l foo known.txt", "+"],
+  ];
+  for (const [option, command, terminator] of cases) {
+    const raw = `find src ${option} ${command} {} ${terminator}`;
+    const direct = classifyShellCommand(command + " src");
+    const child = extractExecutableCommandSegments(raw).find(({ sourceKind }) => sourceKind === "find-exec");
+    assert.ok(child, raw);
+    assert.deepEqual([child.classification.kind, child.risk, child.action, child.targetPaths],
+      [direct.kind, direct.risk, direct.primaryAction, direct.targetPaths], raw);
+    assert.deepEqual(effects(child.classification), effects(direct), raw);
+    assert.equal(child.argv.at(-1), "{}", raw);
+    const wrapped = classifyShellCommand(raw);
+    assert.deepEqual(wrapped.unresolvedChildren, [{ segmentId: child.segmentId, kind: "arguments" }], raw);
+    assert.deepEqual([wrapped.inspectionError, wrapped.hardDenied, wrapped.review?.mode], [undefined, false, "once"], raw);
+    assert.deepEqual(ownedEffects(wrapped).filter(([segmentId]) => segmentId === child.segmentId), ownedEffects(child.classification), raw);
+  }
+});
+
+test("R18 find/xargs: a nested find retains a known delete alongside a reviewed runtime destination", () => {
+  const command = "nice find dist -exec rm fixed.map {} +";
+  const result = classifyShellCommand(command);
+  const child = extractExecutableCommandSegments(command).find(({ commandName }) => commandName === "rm");
+  assert.ok(child);
+  assert.deepEqual(ownedEffects(result).filter(([segmentId]) => segmentId === child.segmentId), [[child.segmentId, 0, "fixed.map", "delete"]]);
+  assert.deepEqual(result.unresolvedChildren, [{ segmentId: child.segmentId, kind: "destination" }]);
+  assert.deepEqual([result.inspectionError, result.hardDenied, result.review?.mode], [undefined, false, "once"]);
+});
+
+test("R18 find/xargs: stdin-preserving GNU options retain the wc child and its known read", () => {
+  const commands = [
+    "ls src | xargs --show-limits wc -l known.txt",
+    "find src -type f -print0 | xargs -0n1 wc -l known.txt",
+    "find src -type f -print0 | xargs -0n 1 wc -l known.txt",
+  ];
+  for (const command of commands) {
+    const child = extractExecutableCommandSegments(command).find(({ sourceKind }) => sourceKind === "wrapper");
+    assert.deepEqual(child?.argv, ["wc", "-l", "known.txt"], command);
+    const result = classifyShellCommand(command);
+    assert.deepEqual(ownedEffects(result).filter(([segmentId]) => segmentId === child.segmentId), [[child.segmentId, 0, "known.txt", "read"]], command);
+    assert.deepEqual([result.inspectionError, result.hardDenied, result.review?.mode], [undefined, false, "once"], command);
+  }
+});
+
+test("R18 find/xargs: other unproven child sources still hard-deny", () => {
+  for (const command of ["find src -exec cat {}", 'xargs cat "$FILE"', "xargs --arg-file=items.txt cat"]) {
+    const result = classifyShellCommand(command);
+    assert.deepEqual([result.inspectionError, result.hardDenied, result.review], ["source", true, undefined], command);
+  }
+});
+
+test("R18 find/xargs: find predicate operands are not child action boundaries", () => {
+  const command = "find src -name -exec -exec cat known.txt {} +";
+  const children = extractExecutableCommandSegments(command).filter(({ sourceKind }) => sourceKind === "find-exec");
+  assert.deepEqual(children.map(({ argv }) => argv), [["cat", "known.txt", "{}"]]);
+  assert.deepEqual(effects(children[0].classification), ["read:known.txt", "read:src"]);
+  assert.equal(classifyShellCommand(command).review?.mode, "once");
+  assert.equal(classifyShellCommand("find src -unknown label -exec cat {} +").inspectionError, "source");
+});
+
+test("R18 find/xargs: an append needs a fixed program across wrappers", () => {
+  for (const command of ["xargs python3", "xargs nice python3", "xargs nice", "xargs -I{} python3 -c {}"]) {
+    const result = classifyShellCommand(command);
+    assert.deepEqual([result.inspectionError, result.hardDenied, result.review], ["source", true, undefined], command);
+  }
+  const command = "xargs nice python3 sample.py";
+  const child = extractExecutableCommandSegments(command).find(({ commandName }) => commandName === "python3");
+  assert.equal(child?.programSource.kind, "file");
+  const result = classifyShellCommand(command);
+  assert.deepEqual([result.inspectionError, result.hardDenied, result.review?.mode], [undefined, false, "once"]);
+});
+
+test("R18 find/xargs: a one-item appended cp destination keeps the fixed source read", () => {
+  for (const command of ["xargs -r -n 1 cp -- known.txt", "xargs -I{} cp -- known.txt {}"]) {
+    const result = classifyShellCommand(command);
+    const child = extractExecutableCommandSegments(command).find(({ commandName }) => commandName === "cp");
+    assert.ok(child, command);
+    assert.deepEqual(ownedEffects(result).filter(([segmentId]) => segmentId === child.segmentId), [[child.segmentId, 0, "known.txt", "read"]], command);
+    assert.ok(result.unresolvedChildren.some(({ kind, segmentId }) => kind === "destination" && segmentId === child.segmentId), command);
+    assert.deepEqual([result.inspectionError, result.hardDenied, result.review?.mode], [undefined, false, "once"], command);
+  }
 });
 
 test("child invocations: R18 a projected package runner emits its child's program source once", () => {
@@ -600,7 +696,9 @@ test("child invocations before code: R18 retain unknown arguments and destinatio
   });
   const literal = classifyShellCommand("nice cp known.txt open.txt; cat sibling.txt");
   assert.deepEqual({ unknown, literal: [literal.inspectionError, literal.hardDenied, effects(literal)] }, {
-    unknown: cases.map(([, , kind]) => [kind, "source", true, true, true, true]),
+    unknown: cases.map(([, , kind]) => kind === "arguments"
+      ? [kind, undefined, false, true, true, true]
+      : [kind, "source", true, true, true, true]),
     literal: [undefined, false, ["read:known.txt", "read:sibling.txt", "write:open.txt"]],
   });
 });

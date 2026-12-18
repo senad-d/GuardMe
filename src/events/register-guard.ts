@@ -14,6 +14,7 @@ import {
   extractExecutableCommandSegments,
   resolveInitialShellProgram,
   runsCodeFromInput,
+  selectRuntimeFileInvocation,
   type ExecutableCommandSegment,
   type LocalScriptExecution,
   type PackageScriptExecution,
@@ -27,7 +28,7 @@ import {
   type InterpreterScriptExecution,
 } from "../policy/interpreter-scripts.ts";
 import { agreesWithPiPath, expandStableShellVariables, isPathInside, isProcessEnvironmentSearchRoot, normalizePolicyPath, pathTargetFromNormalizedPath, resolveScriptDirnameZero } from "../policy/paths.ts";
-import { nativeExecutableTokens, sessionScratchRoots, trackedRemovalTargets } from "../policy/shell-target-facts.ts";
+import { nativeExecutableTokens, runtimeFileOperands, sessionScratchRoots, trackedRemovalTargets } from "../policy/shell-target-facts.ts";
 import { analyzeScriptShellFacts, substituteResolvedVariables, type ScriptShellFacts } from "../policy/script-variables.ts";
 import { expandAssignedPathVariables } from "../policy/temp-variables.ts";
 import { isHiddenBelow, recursiveSearchRoots, type RecursiveSearchRoot } from "../policy/recursive-search.ts";
@@ -207,6 +208,9 @@ export async function evaluateGuardedToolCall(
     }
   }
 
+  if (event.toolName === "bash" && mapped.commandClassification?.uncheckedRuntimeOperands && isInspectionReview(decision)) {
+    return handleRuntimeFileReview(state, ctx, event, { ...mapped, commandClassification: mapped.commandClassification }, decision);
+  }
   const directBlock = await handleEvaluatedDecision(state, ctx, mapped, decision);
   if (directBlock) {
     return directBlock;
@@ -385,6 +389,73 @@ async function handleEvaluatedDecision(
   const blocked = await handleScriptCommandDecision(state, ctx, mapped.request, decision, approvals);
   if (blocked || !isInspectionReview(decision)) return blocked;
   return handleScriptCommandDecision(state, ctx, mapped.request, ordinaryDecisionAfterReview(state, mapped), approvals);
+}
+
+async function handleRuntimeFileReview(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  event: GuardedToolCallEvent,
+  mapped: ClassifiedShellRequest,
+  decision: PolicyDecision,
+): Promise<ToolCallBlockResult | undefined> {
+  const refused = await handlePolicyDecision(state, ctx, mapped.request, decision);
+  if (refused) return refused;
+
+  const input = event.input;
+  const submitted = mapped.request.command;
+  const bound = isRecord(input) && input.command === submitted ? await bindRuntimeFileCall(mapped, state.homeDir) : undefined;
+  if (!bound || !isRecord(input)) {
+    return handlePolicyDecision(state, ctx, mapped.request, ordinaryDecisionAfterReview(state, mapped));
+  }
+
+  // Keep the submitted carrier and its independent rules. Only the now-bound
+  // child can clear the runtime-operand gate, and the concrete argv is checked too.
+  const { uncheckedRuntimeOperands: _checked, ...classification } = mapped.commandClassification;
+  const original = ordinaryDecisionAfterReview(state, { ...mapped, commandClassification: classification });
+  const concrete = ordinaryDecisionAfterReview(state, bound);
+  const checks = [[bound.request, concrete], [mapped.request, original]] as const;
+  const denial = checks.find(([, check]) => check.outcome === "deny");
+  if (denial) return handlePolicyDecision(state, ctx, ...denial);
+  for (const [request, check] of checks) {
+    const blocked = await handlePolicyDecision(state, ctx, request, check);
+    if (blocked) return blocked;
+  }
+
+  // Do not re-enumerate the producer. Recheck the approved paths in case the
+  // separate ordinary policy prompt gave them time to resolve differently.
+  const rewritten = bound.request.command;
+  const refreshed = await mapShellToolCallToPolicyRequest({ toolName: "bash", input: { command: rewritten } }, mapped.request.cwd, state.homeDir, undefined);
+  if ("error" in refreshed || !agreesWithBoundRuntimeCall(state, bound, concrete, refreshed) ||
+    input.command !== submitted || ctx.cwd !== mapped.request.cwd) {
+    return block("GuardMe could not confirm the checked child operands still match this tool call. Retry with literal paths.");
+  }
+  input.command = rewritten;
+  return undefined;
+}
+
+function agreesWithBoundRuntimeCall(state: GuardMeSessionState, bound: ClassifiedShellRequest, approved: PolicyDecision, refreshed: ClassifiedShellRequest): boolean {
+  if (createPolicyFingerprint(refreshed.request) !== createPolicyFingerprint(bound.request)) return false;
+  if (refreshed.commandClassification.hardDenied || refreshed.commandClassification.review) return false;
+  const fresh = ordinaryDecisionAfterReview(state, refreshed);
+  return fresh.outcome === "allow" || (fresh.outcome === "needs-user-decision" && approved.outcome === "needs-user-decision" &&
+    fresh.fingerprint === approved.fingerprint);
+}
+
+async function bindRuntimeFileCall(mapped: ClassifiedShellRequest, homeDir: string | undefined): Promise<ClassifiedShellRequest | undefined> {
+  const { command, originalCommand, cwd, targets } = mapped.request;
+  if (!command || originalCommand || process.env.BASH_ENV || process.env.ENV) return undefined;
+  const selection = selectRuntimeFileInvocation(command);
+  if (!selection) return undefined;
+  const { source, child, action, piped } = selection;
+  if (source.kind === "find" && !targets.some((target) => target.kind === "path" && target.action === "list" &&
+    target.raw === source.root && target.isInsideProject)) return undefined;
+  const operands = await runtimeFileOperands(source, cwd);
+  if (!operands || (piped && operands.length === 0)) return undefined;
+  const rewritten = operands.length === 0 ? "true" : [...child, ...operands].join(" ");
+  const bound = await mapShellToolCallToPolicyRequest({ toolName: "bash", input: { command: rewritten } }, cwd, homeDir, undefined);
+  if ("error" in bound || bound.request.command !== rewritten || bound.commandClassification.review) return undefined;
+  const checked = new Set(bound.request.targets.flatMap((target) => target.kind === "path" && target.action === action && target.canonicalPath ? [target.raw] : []));
+  return operands.every((path) => checked.has(path)) ? bound : undefined;
 }
 
 function isInspectionReview(decision: PolicyDecision): boolean {

@@ -1,4 +1,4 @@
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 
 import type { PolicyAction, RiskLevel } from "./action.ts";
 import { curlFileAccess } from "./curl.ts";
@@ -62,6 +62,8 @@ export interface CommandClassification {
   readonly indirectFileReview?: string;
   readonly review?: { readonly mode: "once"; readonly reason: string; readonly checksVisibleCode?: true };
   readonly inspectionError?: InspectionError;
+  /** Consent cannot authorize possible file effects of unbound runtime operands. */
+  readonly uncheckedRuntimeOperands?: true;
   readonly unresolvedChildren?: readonly { readonly segmentId: number; readonly kind: ChildInputKind }[];
 }
 
@@ -146,7 +148,11 @@ interface ShellSubcommand {
   readonly syntax: "command substitution" | "process substitution" | "backtick substitution";
 }
 
-type ProgramWord = ShellWord & { readonly singleWord?: true };
+// Only deliberately substituted operands carry this provenance. Ordinary shell
+// expansion and unselected program words still use the hard inspection gates.
+type RuntimeOperand = "stdin" | { readonly findRoots: readonly string[] };
+type RuntimeArguments = "append" | "append-one" | "replacement" | "unresolved";
+type ProgramWord = ShellWord & { readonly singleWord?: true; readonly runtimeOperand?: RuntimeOperand };
 type SubstitutionSpan = Pick<ShellSubcommand, "start" | "end">;
 type ShellLexeme = ProgramWord & {
   readonly syntax?: true;
@@ -230,6 +236,7 @@ interface SegmentClassificationContext {
   readonly inputRedirectionTargets: readonly string[];
   readonly targetPaths: readonly string[];
   readonly credentialAccess: boolean;
+  readonly runtimeCopyDestination: boolean;
   readonly credentialLiteralAccess: boolean;
   readonly cloudCliLiteralAccess: boolean;
   readonly envDumpLiteralAccess: boolean;
@@ -477,7 +484,8 @@ function projectSegment(command: string, lexical: LexicalSegment, ranges: NonNul
   const index = unwrapped.index ?? words.length;
   let effectiveWords = words.slice(index);
   const executable = effectiveWords[0];
-  const lookup = executable?.dynamic ? COMMAND_LOOKUP_TOKEN.exec(executable.value)?.[1] : undefined;
+  const runtimeExecutable = words.some(({ runtimeOperand }, position) => position <= index && runtimeOperand !== undefined);
+  const lookup = executable?.dynamic && !runtimeExecutable ? COMMAND_LOOKUP_TOKEN.exec(executable.value)?.[1] : undefined;
   const homeExecutable = executable && isLiteralHomeExecutable(command, executable);
   if (lookup && executable) effectiveWords = [{ ...executable, value: lookup }, ...effectiveWords.slice(1)];
   const argv = wordValues(effectiveWords);
@@ -489,7 +497,7 @@ function projectSegment(command: string, lexical: LexicalSegment, ranges: NonNul
     programSource: selectProgram(effectiveWords), runnerInterpreter: selectRunnerInterpreter(effectiveWords),
     originalText: command.slice(originalStart, range ? range.end : last), originalStart,
     hasDocument: document,
-    uncertainExecutable: Boolean(executable?.dynamic && !lookup && !homeExecutable && !TEST_COMMANDS.has(executable.value)),
+    uncertainExecutable: runtimeExecutable || Boolean(executable?.dynamic && !lookup && !homeExecutable && !TEST_COMMANDS.has(executable.value)),
   };
 }
 
@@ -564,6 +572,7 @@ interface InspectionWalk {
 const MAX_SHELL_INSPECTION_DEPTH = 5;
 const INSPECTION_LIMIT_REASON = "GuardMe could not inspect all nested shell work within its inspection limit.";
 const UNKNOWN_CHILD_REASON = "GuardMe could not safely resolve a child command's arguments or destinations.";
+const RUNTIME_CHILD_REVIEW = "GuardMe requires one-call approval for child arguments or destinations supplied at runtime.";
 
 interface SplitInvocationInput {
   readonly carrierId: number;
@@ -644,23 +653,27 @@ interface InvocationInspection {
   readonly walk: InspectionWalk;
   readonly onInspect?: SourceInspector;
   readonly checkedSubstitutions: ReadonlyMap<number, number>;
-  readonly runtimeArguments?: true;
+  readonly runtimeArguments?: RuntimeArguments;
   readonly forwarded?: true;
 }
 
 function analyzeInvocation(command: string, projected: ProjectedSegment, inspection: InvocationInspection): ShellAnalysis {
   const { walk, sourceKind } = inspection;
   const segmentId = walk.nextSegmentId++;
-  const wrappers = selectWrapperChildren(projected);
+  const wrappers = selectWrapperChildren(command, projected);
   const unit = withoutForwardedRunner(projected, wrappers);
-  const source = selectInspection(unit, inspection.documents);
+  const { runtimeArguments } = inspection;
+  const appends = runtimeArguments === "append" || runtimeArguments === "append-one";
+  const source = runtimeProgramUnbound(command, unit, wrappers, appends)
+    ? { kind: "error" as const, reason: "GuardMe could not safely select a program with runtime child arguments." }
+    : selectInspection(unit, inspection.documents);
   const trap = trapCommandBody(unit.argv, inspection.names);
   const nested = inspectNestedProgram(unit, source, inspection, segmentId, trap);
   const wrapped = inspectExistingWrapper(command, unit, wrappers, inspection);
   const startupReview = invocationStartupReview(command, unit, source, [nested, ...wrapped]);
   const child = sourceKind !== "top-level" && sourceKind !== "pipeline";
-  const pendingArguments = wrappers.unresolved || inspection.runtimeArguments === true || unit.selectionError !== undefined || unit.innerCommand?.dynamic === true;
-  const invocation = classifyInvocation(unit, { source, startupReview, segmentId, child, pendingArguments,
+  const pendingArguments = wrappers.unresolved || runtimeArguments === "unresolved" || unit.selectionError !== undefined || unit.innerCommand?.dynamic === true;
+  const invocation = classifyInvocation(command, unit, { source, startupReview, segmentId, child, pendingArguments, runtimeArguments,
     splitsCommand: nested?.splitHasExecutable === true && unit.innerCommand?.dynamic === false,
     unresolvedWrapper: wrappers.unresolved ? wrappers.name : undefined,
     checkedSubstitutions: inspection.forwarded ? undefined : inspection.checkedSubstitutions });
@@ -674,6 +687,37 @@ function analyzeInvocation(command: string, projected: ProjectedSegment, inspect
   for (const child of wrapped) segments.push(...child.segments);
   const classifications = [invocation.classification, ...(nested ? [withPriority(nested.classification)] : []), ...wrapped.map(({ classification }) => withPriority(classification))];
   return { classification: aggregateClassifications(unit.originalText, classifications), segments };
+}
+
+function runtimeProgramUnbound(command: string, unit: ProjectedSegment, wrappers: WrapperSelection, appends: boolean): boolean {
+  const [name, ...args] = unit.argv;
+  const source = unit.programSource;
+  const runnerSource = unit.runnerInterpreter?.source;
+  const programSources = runnerSource ? [source, runnerSource] : [source];
+  if (programSources.some(usesRuntimeProgramWord)) return true;
+  const runtimeWords = unit.effectiveWords.filter((word: ProgramWord) => word.runtimeOperand !== undefined);
+  if (runtimeWords.length && programSources.some(hasUnboundProgramSource)) return true;
+  if (isPackageManager(wrappers.name)) {
+    const script = packageScriptName(wrappers.name, args);
+    if (script && runtimeWords.some((word) => word.value === script)) return true;
+  }
+  if (!appends) return false;
+  if (!name || unit.innerCommand || programSources.some(hasUnboundProgramSource) ||
+    wrappers.children.some((child) => "program" in child || child.runtimeArguments !== undefined)) return true;
+  if (wrappers.children.length) return false; // The same append is checked by the forwarded child.
+  const words = unit.effectiveWords.slice(1);
+  const probe = { value: "argument", start: 0, end: 0, role: "word" as const, dynamic: true };
+  if (isPackageManager(wrappers.name) && !packageScriptName(wrappers.name, args)) return true;
+  return wrapperChildren(command, wrappers.name, [...words, probe], [...args, probe.value]).children.length > 0;
+}
+
+function hasUnboundProgramSource(source: ProgramSource): boolean {
+  return source.kind === "stdin" || source.kind === "other" || source.kind === "review";
+}
+
+function usesRuntimeProgramWord(source: ProgramSource): boolean {
+  if (source.kind === "file" || source.kind === "shell") return (source.word as ProgramWord).runtimeOperand !== undefined;
+  return source.kind === "inline" && source.words.some((word: ProgramWord) => word.runtimeOperand !== undefined);
 }
 
 function invocationStartupReview(command: string, unit: ProjectedSegment, source: SelectedInspection, children: readonly (ShellAnalysis | undefined)[]): string | undefined {
@@ -719,7 +763,9 @@ function inspectExistingWrapper(command: string, unit: ProjectedSegment, wrapper
 }
 
 function inspectForwardedInvocation(command: string, child: ForwardedChild, caller: ProjectedSegment, inspection: InvocationInspection): ShellAnalysis {
-  const { words, runtimeArguments } = child;
+  const { words } = child;
+  const inherited = inspection.runtimeArguments === "append" || inspection.runtimeArguments === "append-one" ? inspection.runtimeArguments : undefined;
+  const runtimeArguments = child.runtimeArguments ?? inherited;
   if (inspection.depth > MAX_SHELL_INSPECTION_DEPTH) {
     return { classification: inspectionError(caller.originalText, "limit", INSPECTION_LIMIT_REASON), segments: [] };
   }
@@ -999,6 +1045,58 @@ export function tokenizeShellCommand(command: string): readonly string[] {
   // The string API remains compatible for existing structural consumers.
   const legacy = lexShellCommand(heredocs.command, {});
   return "error" in legacy ? [] : wordValues(legacy.tokens);
+}
+
+export interface RuntimeFileInvocation {
+  readonly source: { readonly kind: "find"; readonly root: string; readonly predicate: "-name" | "-type"; readonly operand: string }
+    | { readonly kind: "git" };
+  readonly piped: boolean;
+  readonly child: readonly string[];
+  readonly action: "read" | "delete";
+}
+
+/** Select only complete literal invocations whose filename producer we can snapshot. */
+export function selectRuntimeFileInvocation(command: string): RuntimeFileInvocation | undefined {
+  if (!/^[	 -~]+$/u.test(command)) return undefined;
+  const lexed = lexShellCommand(command, {});
+  if ("error" in lexed) return undefined;
+  const pipe = lexed.tokens.findIndex(({ syntax, value }) => syntax && value === "|");
+  if (!lexed.tokens.every((word, index) => index === pipe || isLiteralRuntimeFileWord(command, word))) return undefined;
+  const argv = wordValues(lexed.tokens);
+  if (pipe !== -1) {
+    if (argv[pipe + 1] !== "xargs") return undefined;
+    return literalRuntimeFileInvocation(argv.slice(0, pipe), argv.slice(pipe + 2), true);
+  }
+  const exec = argv.indexOf("-exec");
+  if (exec === -1 || argv.at(-2) !== "{}" || argv.at(-1) !== "+") return undefined;
+  return literalRuntimeFileInvocation(argv.slice(0, exec), argv.slice(exec + 1, -2), false);
+}
+
+function isLiteralRuntimeFileWord(command: string, word: ShellLexeme): boolean {
+  if (word.role !== "word" || word.syntax || word.processSubstitution) return false;
+  return !word.dynamic || (word.value === "{}" && isLiteralRuntimeTemplate(command, word));
+}
+
+function literalRuntimeFileInvocation(producer: readonly string[], child: readonly string[], piped: boolean): RuntimeFileInvocation | undefined {
+  const source = runtimeFileSource(producer, piped);
+  if (!source) return undefined;
+  const [name, flag, pattern] = child;
+  const read = (name === "cat" && child.length === 1) ||
+    (name === "wc" && flag === "-l" && child.length === 2) ||
+    (name === "grep" && flag === "-l" && child.length === 3 && pattern && /^[\w.][\w.-]*$/u.test(pattern));
+  if (read) return { source, piped, child, action: "read" };
+  if (!piped && name === "rm" && child.length === 1) return { source, piped, child, action: "delete" };
+  return undefined;
+}
+
+function runtimeFileSource(argv: readonly string[], piped: boolean): RuntimeFileInvocation["source"] | undefined {
+  const [name, root, predicate, operand] = argv;
+  if (piped && name === "git" && root === "ls-files" && argv.length === 2) return { kind: "git" };
+  if (name !== "find" || argv.length !== 4 || !root || !/^[\w.][\w./-]*$/u.test(root) || root.split("/").includes("..")) return undefined;
+  if ((predicate === "-type" && operand === "f") || (predicate === "-name" && operand && /^[\w.*?-]+$/u.test(operand))) {
+    return { kind: "find", root, predicate, operand };
+  }
+  return undefined;
 }
 
 const COMMAND_LOOKUP_TOKEN = /^\$\(\s*command\s+-v\s+([\w.+-]+)\s*\)$/u;
@@ -1352,34 +1450,54 @@ interface InvocationEffects {
   readonly child: boolean;
   readonly checkedSubstitutions?: ReadonlyMap<number, number>;
   readonly pendingArguments: boolean;
+  readonly runtimeArguments?: RuntimeArguments;
   readonly splitsCommand: boolean;
   readonly unresolvedWrapper?: string;
 }
 
-function classifyInvocation(unit: ProjectedSegment, effects: InvocationEffects): InvocationClassification {
-  const { source, startupReview, segmentId, child, pendingArguments } = effects;
+function classifyInvocation(command: string, unit: ProjectedSegment, effects: InvocationEffects): InvocationClassification {
+  const { source, startupReview, segmentId, child, runtimeArguments } = effects;
   const rawCommand = unit.originalText;
-  const context = createSegmentClassificationContext(rawCommand, unit.effectiveWords, source);
+  const copyDestination = runtimeArguments === "append-one" && unit.argv[0] === "cp" && unit.argv[1] === "--" &&
+    unit.argv.length === 3 && !unit.effectiveWords[2]?.dynamic;
+  const context = createSegmentClassificationContext(rawCommand, unit.effectiveWords, source, copyDestination);
   const carrier = hasExecutableSegmentContext(context) ? classifyInvocationCarrier(context, effects.splitsCommand) : noExecutableClassification(rawCommand);
   const redirects = redirectClassification(unit, hasExecutableSegmentContext(context));
-  const uncertainWords = child ? uncertainArguments(unit, source, carrier.pathAccesses, effects.checkedSubstitutions) : [];
-  const childInputs = unresolvedChildInputs(carrier, child ? redirects : undefined, pendingArguments, uncertainWords);
+  const uncertainWords = child ? uncertainArguments(command, unit, source, carrier.pathAccesses, effects.checkedSubstitutions) : [];
+  const { kinds, blocksInspection } = unresolvedChildInputs(carrier, child ? redirects : undefined, effects, uncertainWords, copyDestination);
   const known = child ? knownChildOperandEffects(carrier, unit.effectiveWords, uncertainWords) : carrier;
-  const owned = ownPathEffects(known, segmentId, 0);
+  const owned = ownPathEffects(withFindReadScope(known, carrier, uncertainWords), segmentId, 0);
   const classified = redirects ? aggregateClassifications(rawCommand, [withPriority(owned), withPriority(ownPathEffects(redirects, segmentId, owned.pathAccesses.length))]) : owned;
-  const denial = childSourceDenial(classified, childInputs, effects);
+  const runtimeOperands = (runtimeArguments !== undefined && runtimeArguments !== "unresolved") || uncertainWords.some(({ runtimeOperand }) => runtimeOperand !== undefined);
+  const uncheckedRuntimeOperands = runtimeOperands && !runtimeOperandsAreOnlyData(unit, runtimeArguments);
+  const withInputs = kinds.length ? { ...classified, unresolvedChildren: kinds.map((kind) => ({ segmentId, kind })),
+    ...(uncheckedRuntimeOperands ? { uncheckedRuntimeOperands: true as const } : {}) } : classified;
+  const denial = childSourceDenial(withInputs, blocksInspection, effects);
   if (denial) return { classification: withPriority(denial) };
-  const review = invocationReview(source, startupReview, classified.hardDenied);
+  const reviewReason = startupReview ?? (kinds.length ? RUNTIME_CHILD_REVIEW : undefined);
+  const review = invocationReview(source, reviewReason, classified.hardDenied);
   const redirectOnlyDanger = redirects?.dangerous && !carrier.dangerous && !carrier.requiresUserDecision && !classified.hardDenied;
   return {
-    classification: withPriority(review ? { ...classified, review } : classified),
+    classification: withPriority(review ? { ...withInputs, review } : withInputs),
     ...(redirectOnlyDanger ? { redirectOnlyDanger: true } : {}),
   };
 }
 
-function childSourceDenial(classified: CommandClassification, children: readonly ChildInputKind[], effects: InvocationEffects): CommandClassification | undefined {
-  const { source, segmentId, unresolvedWrapper } = effects;
-  if (source.kind !== "error" && !children.length) return undefined;
+function runtimeOperandsAreOnlyData(unit: ProjectedSegment, runtimeArguments: RuntimeArguments | undefined): boolean {
+  if (!unit.directExecutable) return false;
+  if (unit.argv[0] === "echo") return true;
+  // In this fixed grep form, -e consumes exactly one pattern regardless of its
+  // bytes. -- ends option parsing, and an absolute literal file keeps the same
+  // identity even for wrappers that change working directory.
+  const [name, list, patternFlag, , terminator, path] = unit.argv;
+  if (runtimeArguments === "append" || runtimeArguments === "append-one" || unit.argv.length !== 6) return false;
+  if (name !== "grep" || list !== "-l" || patternFlag !== "-e" || terminator !== "--" || !path || !isAbsolute(path)) return false;
+  return unit.effectiveWords.every((word: ProgramWord, index) => index === 3 ? word.runtimeOperand !== undefined : !word.dynamic);
+}
+
+function childSourceDenial(classified: CommandClassification, blocksInspection: boolean, effects: InvocationEffects): CommandClassification | undefined {
+  const { source, unresolvedWrapper } = effects;
+  if (source.kind !== "error" && !blocksInspection) return undefined;
   let reason = source.kind === "error" ? source.reason : UNKNOWN_CHILD_REASON;
   if (source.kind !== "error" && unresolvedWrapper) reason = `Command wrapper '${unresolvedWrapper}': ${reason}`;
   if (source.kind !== "error" && classified.dangerous && !classified.hardDenied) {
@@ -1388,7 +1506,6 @@ function childSourceDenial(classified: CommandClassification, children: readonly
   return {
     ...classified, kind: "hard-denied", risk: "hard-denied", hardDenied: true, dangerous: true, requiresUserDecision: false,
     reason: classified.hardDenied ? classified.reason : reason, inspectionError: "source",
-    ...(children.length ? { unresolvedChildren: children.map((kind) => ({ segmentId, kind })) } : {}),
   };
 }
 
@@ -1405,11 +1522,15 @@ function ownPathEffects(classified: UnownedClassification, segmentId: number, of
   return { ...classified, actions, pathAccesses };
 }
 
-function uncertainArguments(unit: ProjectedSegment, source: SelectedInspection, paths: readonly UnownedPathEffect[], checked: ReadonlyMap<number, number> | undefined): readonly ShellWord[] {
+function uncertainArguments(command: string, unit: ProjectedSegment, source: SelectedInspection,
+  paths: readonly UnownedPathEffect[], checked: ReadonlyMap<number, number> | undefined): readonly ProgramWord[] {
   // An arithmetic carrier's synthetic operand is not an argument passed to an executable.
   if (unit.tokens.some(({ arithmeticCarrier }) => arithmeticCarrier)) return [];
+  const name = basename(unit.argv[0] ?? "").toLowerCase();
+  const templateCarrier = name === "find" || name === "xargs";
   const reviewed = reviewedProgramWords(unit, source);
   return unit.effectiveWords.filter((word: ShellLexeme) => isUncertainChildWord(word) &&
+    !(templateCarrier && isLiteralRuntimeTemplate(command, word)) &&
     !reviewed.some(({ start, end }) => start === word.start && end === word.end) &&
     !isInspectedSubstitutionArgument(word, paths, checked));
 }
@@ -1430,8 +1551,8 @@ function isInspectedSubstitutionArgument(word: ShellLexeme, paths: readonly Unow
   return !paths.some((effect) => effectUsesWord(effect, word));
 }
 
-function isUncertainChildWord(word: ShellWord): boolean {
-  return word.dynamic && !word.processSubstitution && !isLiteralHomePath(word.value);
+function isUncertainChildWord(word: ProgramWord): boolean {
+  return word.runtimeOperand !== undefined || (word.dynamic && !word.processSubstitution && !isLiteralHomePath(word.value));
 }
 
 function knownChildOperandEffects(classified: UnownedClassification, words: readonly ShellWord[], uncertainWords: readonly ShellWord[]): UnownedClassification {
@@ -1447,15 +1568,35 @@ function knownChildOperandEffects(classified: UnownedClassification, words: read
   return { ...classified, pathAccesses, targetPaths };
 }
 
-function unresolvedChildInputs(carrier: UnownedClassification, redirects: UnownedClassification | undefined, pendingArguments: boolean, uncertainWords: readonly ShellWord[]): readonly ChildInputKind[] {
+function withFindReadScope(known: UnownedClassification, carrier: UnownedClassification, uncertainWords: readonly ProgramWord[]): UnownedClassification {
+  // Record the known read/list scope of find matches alongside literal operands.
+  // Do not invent a matched filename or a mutation target.
+  const action = carrier.primaryAction;
+  if (uncertainWords.length === 0 || (carrier.kind !== "read" && carrier.commandName !== "ls") ||
+    (action !== "read" && action !== "list")) return known;
+  const paths = uncertainWords.flatMap((word) => {
+    const origin = word.runtimeOperand;
+    if (!origin || origin === "stdin" || !carrier.pathAccesses.some((effect) => effectUsesWord(effect, word))) return [];
+    return origin.findRoots;
+  });
+  if (!paths.length) return known;
+  return { ...known, targetPaths: [...known.targetPaths, ...paths], pathAccesses: [...known.pathAccesses, ...pathAccessesForAction(paths, action)] };
+}
+
+function unresolvedChildInputs(carrier: UnownedClassification, redirects: UnownedClassification | undefined,
+  { pendingArguments, runtimeArguments }: InvocationEffects, uncertainWords: readonly ProgramWord[], copyDestination: boolean): {
+  readonly kinds: readonly ChildInputKind[]; readonly blocksInspection: boolean;
+} {
   const kinds = new Set<ChildInputKind>();
-  if (pendingArguments) kinds.add("arguments");
-  if (redirects?.pathAccesses.some(({ unresolvedRedirect }) => unresolvedRedirect)) kinds.add("destination");
+  if (pendingArguments || (runtimeArguments !== undefined && !copyDestination)) kinds.add("arguments");
+  if (copyDestination) kinds.add("destination");
+  const unresolvedRedirect = redirects?.pathAccesses.some(({ unresolvedRedirect }) => unresolvedRedirect) ?? false;
+  if (unresolvedRedirect) kinds.add("destination");
   for (const word of uncertainWords) {
     const destination = carrier.pathAccesses.some((effect) => effect.action !== "read" && effect.action !== "list" && effectUsesWord(effect, word));
     kinds.add(destination ? "destination" : "arguments");
   }
-  return [...kinds];
+  return { kinds: [...kinds], blocksInspection: pendingArguments || unresolvedRedirect || uncertainWords.some(({ runtimeOperand }) => !runtimeOperand) };
 }
 
 function effectUsesWord(effect: PathOperand, word: ShellWord): boolean {
@@ -1469,7 +1610,7 @@ function classifyInvocationCarrier(context: ExecutableSegmentClassificationConte
   return wrapper ?? classifyPostWrapperSegment(context) ?? genericShellClassification(context);
 }
 
-function createSegmentClassificationContext(rawCommand: string, words: readonly ShellWord[], source: SelectedInspection): SegmentClassificationContext {
+function createSegmentClassificationContext(rawCommand: string, words: readonly ShellWord[], source: SelectedInspection, runtimeCopyDestination: boolean): SegmentClassificationContext {
   const [executable, ...argumentWords] = words;
   const commandName = executable?.value ? basename(executable.value).toLowerCase() : undefined;
   const args = wordValues(argumentWords);
@@ -1479,7 +1620,7 @@ function createSegmentClassificationContext(rawCommand: string, words: readonly 
   const inspectedCode = "parts" in source && !source.shell ? source.parts.map(({ text }) => text) : [];
   const literals = credentialScanArgs(commandName, args, isGrepCommand(commandName));
   return {
-    rawCommand, commandName, args, operands, targetPaths, inputRedirectionTargets: [], credentialAccess, inspectedCode,
+    rawCommand, commandName, args, operands, targetPaths, inputRedirectionTargets: [], credentialAccess, inspectedCode, runtimeCopyDestination,
     credentialLiteralAccess: !credentialAccess && (literals.some(containsCredentialLikeLiteral) || inspectedCode.some(containsCredentialLikeLiteral)),
     cloudCliLiteralAccess: inspectedCode.some(runsCloudCliLiteral),
     envDumpLiteralAccess: inspectedCode.some(containsEnvDumpLiteral),
@@ -1820,17 +1961,18 @@ function moveOrRenameClassification(context: ExecutableSegmentClassificationCont
 // destination to the front; that form keeps the conservative all-write view.
 function copyClassification(context: ExecutableSegmentClassificationContext): UnownedClassification {
   const reason = `${context.commandName} copies file operands.`;
-  const { operands } = context;
-  const destination = operands.at(-1);
+  const { operands, runtimeCopyDestination } = context;
+  const destination = runtimeCopyDestination ? undefined : operands.at(-1);
   const targetDirectoryOption = context.args.some((arg) => arg === "-t" || arg.startsWith("--target-directory") || /^-[A-Za-z]*t/u.test(arg));
-  if (targetDirectoryOption || destination === undefined || operands.length < 2) {
+  if (!runtimeCopyDestination && (targetDirectoryOption || destination === undefined || operands.length < 2)) {
     return filesystemMutationClassification(context, "write", reason, [context.commandName]);
   }
-  const dangerous = context.credentialAccess || isOutsideishMutation([destination.rawPath]);
+  const destinations = destination ? [destination.rawPath] : [];
+  const dangerous = context.credentialAccess || isOutsideishMutation(destinations);
   return segmentClassification(context, {
     kind: "write",
     primaryAction: "write",
-    risk: context.credentialAccess ? "dangerous" : mutationRisk([destination.rawPath]),
+    risk: context.credentialAccess ? "dangerous" : mutationRisk(destinations),
     reason,
     matchedPatterns: [context.commandName],
     hardDenied: false,
@@ -1838,8 +1980,8 @@ function copyClassification(context: ExecutableSegmentClassificationContext): Un
     requiresUserDecision: dangerous,
     credentialAccess: context.credentialAccess,
     pathAccesses: [
-      ...operandEffects(operands.slice(0, -1), "read"),
-      { ...destination, action: "write" },
+      ...operandEffects(destination ? operands.slice(0, -1) : operands, "read"),
+      ...(destination ? [{ ...destination, action: "write" as const }] : []),
       ...pathAccessesForAction(context.inputRedirectionTargets, "read"),
     ],
   });
@@ -2340,6 +2482,7 @@ function aggregateCommandClassification(
     ...(review ? { review } : {}),
     ...(error?.inspectionError ? { inspectionError: error.inspectionError } : {}),
     ...(unresolvedChildren.length ? { unresolvedChildren } : {}),
+    ...(classifications.some(({ uncheckedRuntimeOperands }) => uncheckedRuntimeOperands) ? { uncheckedRuntimeOperands: true as const } : {}),
     ...(hardDenied ? { hardDenied, kind: "hard-denied", risk: "hard-denied", requiresUserDecision: false } : {}),
     reason: error?.inspectionError === "limit" ? error.reason : base.reason,
     dangerous: hardDenied || classifications.some((item) => item.dangerous),
@@ -3149,7 +3292,7 @@ function unshareBoundaryClassification(rawCommand: string, commandName: string, 
   });
 }
 
-type ForwardedChild = { readonly words: readonly ShellWord[]; readonly runtimeArguments?: true };
+type ForwardedChild = { readonly words: readonly ShellWord[]; readonly runtimeArguments?: RuntimeArguments };
 type WrapperChild = ForwardedChild | { readonly program: string };
 
 type WrapperSelection = {
@@ -3158,18 +3301,18 @@ type WrapperSelection = {
   readonly unresolved: boolean;
 };
 
-function selectWrapperChildren(unit: ProjectedSegment): WrapperSelection {
+function selectWrapperChildren(command: string, unit: ProjectedSegment): WrapperSelection {
   const [executable, ...words] = unit.effectiveWords;
   const name = basename(executable?.value ?? "").toLowerCase();
   if (unit.uncertainExecutable) return { name, children: [], unresolved: false };
-  const selection = wrapperChildren(name, words, wordValues(words));
+  const selection = wrapperChildren(command, name, words, wordValues(words));
   const children = selection.children.filter((child) => !("words" in child) || child.words.length > 0);
   return { name, children, unresolved: selection.unresolved || children.length !== selection.children.length };
 }
 
-function wrapperChildren(name: string, words: readonly ShellWord[], args: readonly string[]): Omit<WrapperSelection, "name"> {
-  if (name === "find") return findExecChildren(words);
-  if (name === "xargs" || name === "parallel") return runtimeArgumentChild(name, words, args);
+function wrapperChildren(command: string, name: string, words: readonly ShellWord[], args: readonly string[]): Omit<WrapperSelection, "name"> {
+  if (name === "find") return findExecChildren(command, words);
+  if (name === "xargs" || name === "parallel") return runtimeArgumentChild(command, name, words, args);
   if (name === "eval") return { children: args.length ? [{ program: args.join(" ") }] : [], unresolved: words.some(({ dynamic }) => dynamic) };
   if (name === "script") return scriptChild(words, args);
   if (name === "watch") return watchChild(words, args);
@@ -3183,30 +3326,80 @@ function wrapperChildren(name: string, words: readonly ShellWord[], args: readon
   return optionWrapperChild(name, words, args);
 }
 
-function runtimeArgumentChild(name: string, words: readonly ShellWord[], args: readonly string[]): Omit<WrapperSelection, "name"> {
+function runtimeArgumentChild(command: string, name: string, words: readonly ShellWord[], args: readonly string[]): Omit<WrapperSelection, "name"> {
   if (args[0] === "--help" || args[0] === "--version") return { children: [], unresolved: false };
-  const index = firstNonOptionIndex(args, WRAPPER_OPTIONS_WITH_VALUES);
+  const index = firstNonOptionIndex(args, name === "xargs" ? XARGS_OPTIONS_WITH_VALUES : WRAPPER_OPTIONS_WITH_VALUES);
   if (index === undefined) return { children: [], unresolved: true };
   const options = args.slice(0, index);
   const replacement = name === "xargs" ? xargsReplacement(options) : "{}";
   const consumed = words.slice(0, index);
-  const selected = words.slice(index).map((word) => markRuntimePlaceholder(word, replacement));
-  return { children: [{ words: selected, runtimeArguments: true }], unresolved: consumed.some(({ dynamic }) => dynamic) };
+  const runtimeArguments = name === "xargs" ? xargsRuntimeArguments(options, replacement) : "unresolved";
+  const stdin = runtimeArguments !== "unresolved";
+  const selected = words.slice(index).map((word) => markRuntimePlaceholder(command, word, replacement, stdin ? "stdin" : undefined));
+  const unresolved = consumed.some((word) => word.dynamic && !(stdin && isLiteralRuntimeTemplate(command, word)));
+  return { children: [{ words: selected, runtimeArguments }], unresolved };
 }
 
 function xargsReplacement(options: readonly string[]): string {
-  for (const [index, option] of options.entries()) {
-    if (option === "-I") return options[index + 1] ?? "{}";
-    if (option === "--replace" || option === "-i") return "{}";
-    if (option.startsWith("--replace=")) return option.slice("--replace=".length);
-    if (option.startsWith("-I") || option.startsWith("-i")) return option.slice(2);
+  let replacement = "";
+  for (let index = 0; index < options.length; index += 1) {
+    const option = options[index] ?? "";
+    if (option === "-I") {
+      replacement = options[index + 1] ?? "{}";
+    } else if (option === "--replace" || option === "-i") {
+      replacement = "{}";
+    } else if (option.startsWith("--replace=")) {
+      replacement = option.slice("--replace=".length);
+    } else if (option.startsWith("-I") || option.startsWith("-i")) {
+      replacement = option.slice(2);
+    }
+    if (XARGS_OPTIONS_WITH_VALUES.has(option)) index += 1;
   }
-  return "";
+  return replacement;
 }
 
-function markRuntimePlaceholder(word: ShellWord, replacement: string): ShellWord {
-  const unresolved: ProgramWord = { ...word, dynamic: true, singleWord: undefined };
-  return replacement && word.value.includes(replacement) ? unresolved : word;
+const XARGS_STDIN_FLAGS = new Set(["--null", "--no-run-if-empty", "--verbose", "--interactive", "--exit", "--replace", "--eof", "--show-limits"]);
+
+function xargsRuntimeArguments(options: readonly string[], replacement: string): RuntimeArguments {
+  // Only the explicit nonempty, one-item batch establishes a single append.
+  let maxArgs: string | undefined;
+  let nonempty = false;
+  for (let index = 0; index < options.length; index += 1) {
+    const option = options[index] ?? "";
+    if (option === "-r" || option === "--no-run-if-empty") nonempty = true;
+    if (XARGS_OPTIONS_WITH_VALUES.has(option)) {
+      const operand = options[index + 1] ?? "";
+      if (option === XARGS_NUL_BATCH_OPTION && !/^\d+$/u.test(operand)) return "unresolved";
+      if (option === "-n" || option === XARGS_NUL_BATCH_OPTION || option === "--max-args") maxArgs = operand;
+      if (option === "-L" || option === "--max-lines") maxArgs = undefined;
+      index += 1;
+      continue;
+    }
+    if (option.startsWith("--max-args=")) maxArgs = option.slice("--max-args=".length);
+    else if (/^-(?:0)?n\d+$/u.test(option)) maxArgs = option.slice(option.indexOf("n") + 1);
+    else if (/^-(?:[Ll]|-max-lines=)/u.test(option)) maxArgs = undefined;
+    if (option === "--" || XARGS_STDIN_FLAGS.has(option) || hasInlineLongOptionValue(option, XARGS_OPTIONS_WITH_VALUES) ||
+      option.startsWith("--replace=") || option.startsWith("--eof=") || /^-[0rtpx]+$/u.test(option) || /^-[eil].*$/u.test(option) ||
+      /^-[IEnLsPd].+/u.test(option) || /^-0n\d+$/u.test(option)) continue;
+    return "unresolved";
+  }
+  if (replacement) return "replacement";
+  return nonempty && maxArgs === "1" ? "append-one" : "append";
+}
+
+function isLiteralRuntimeTemplate(command: string, word: ProgramWord): boolean {
+  if (word.runtimeOperand !== undefined) return false;
+  if (!word.dynamic) return true;
+  // The lexer conservatively marks braces dynamic. A raw empty brace pair in
+  // a simple template is literal to the shell, but not to find or xargs.
+  const submitted = command.slice(word.start, word.end);
+  return submitted === word.value && submitted.includes("{}") && /^[\w./=:+,-]*$/u.test(submitted.replaceAll("{}", ""));
+}
+
+function markRuntimePlaceholder(command: string, word: ProgramWord, replacement: string, origin?: RuntimeOperand): ProgramWord {
+  if (!replacement || !word.value.includes(replacement)) return word;
+  const runtimeOperand = word.runtimeOperand ?? (isLiteralRuntimeTemplate(command, word) ? origin : undefined);
+  return { ...word, dynamic: true, singleWord: undefined, runtimeOperand };
 }
 
 function optionWrapperChild(name: string, words: readonly ShellWord[], args: readonly string[]): Omit<WrapperSelection, "name"> {
@@ -3299,6 +3492,8 @@ const UNSHARE_OPTIONS_WITH_VALUES = new Set(["-S", "--setuid", "-G", "--setgid",
 const UNSHARE_RISKY_OPTION = /^(?:-[A-Za-z]*[Rw]|--(?:root|wd)(?:=|$)|--(?:mount|uts|ipc|net|pid|user|cgroup|time)=)/u;
 const UVX_OPTIONS_WITH_VALUES = new Set(["--from", "--with", "--with-editable", "--with-requirements", "--python", "-p", "--index", "--index-url", "--extra-index-url", "--default-index", "--cache-dir", "--directory", "--project", "--config-file"]);
 const WRAPPER_OPTIONS_WITH_VALUES = new Set(["-I", "-E", "-n", "-L", "-s", "-P", "-d", "--max-args", "--max-lines", "--max-chars", "--max-procs", "--delimiter"]);
+const XARGS_NUL_BATCH_OPTION = "-0n";
+const XARGS_OPTIONS_WITH_VALUES = new Set([...WRAPPER_OPTIONS_WITH_VALUES, XARGS_NUL_BATCH_OPTION]);
 const SUDO_DOAS_OPTIONS_WITH_VALUES = new Set(["-C", "-T", "-g", "-h", "-p", "-u", "--chdir", "--close-from", "--command-timeout", "--group", "--host", "--prompt", "--user"]);
 const COMMAND_BUILTIN_OPTIONS_WITH_VALUES = new Set<string>();
 const ENV_OPTIONS_WITH_VALUES = new Set(["-C", "--chdir", "-u", "--unset"]);
@@ -3385,24 +3580,60 @@ function skipPrefixWrapper(commandName: string, tokens: readonly string[], start
   return index;
 }
 
-function findExecChildren(words: readonly ShellWord[]): Omit<WrapperSelection, "name"> {
+const FIND_PREDICATES_WITH_VALUE = new Set([
+  "-amin", "-anewer", "-atime", "-cmin", "-cnewer", "-ctime", "-fls", "-fprint", "-fprint0", "-fstype",
+  "-gid", "-group", "-ilname", "-iname", "-inum", "-ipath", "-iregex", "-iwholename", "-links", "-lname",
+  "-maxdepth", "-mindepth", "-mmin", "-mtime", "-name", "-newer", "-path", "-perm", "-printf", "-regex",
+  "-regextype", "-samefile", "-size", "-type", "-uid", "-used", "-user", "-wholename", "-xtype",
+]);
+const FIND_PREDICATES_WITHOUT_VALUE = new Set([
+  "-a", "-and", "-daystart", "-delete", "-depth", "-empty", "-executable", "-false", "-follow", "-ignore_readdir_race", "-mount",
+  "-noignore_readdir_race", "-nogroup", "-noleaf", "-not", "-nouser", "-o", "-or", "-print", "-print0", "-prune", "-quit",
+  "-readable", "-true", "-writable", "-xdev", "-ls",
+]);
+
+function findPredicateArity(value: string): number | undefined {
+  if (value === "-fprintf") return 2;
+  if (FIND_PREDICATES_WITH_VALUE.has(value) || /^-newer[acmBt][acmBt]$/u.test(value)) return 1;
+  if (FIND_PREDICATES_WITHOUT_VALUE.has(value) || isFindExpressionToken(value)) return 0;
+  return undefined;
+}
+
+function findExecChildren(command: string, words: readonly ProgramWord[]): Omit<WrapperSelection, "name"> {
   const children: ForwardedChild[] = [];
-  let unresolved = false;
-  for (let index = 0; index < words.length; index += 1) {
+  if (!words.some(({ value }) => FIND_EXEC_OPTIONS.has(value))) return { children, unresolved: false };
+  const roots = findPathOperands(words);
+  const lastRoot = roots.at(-1)?.word;
+  const findRoots = roots.filter(({ word }) => !word?.dynamic).map(({ rawPath }) => rawPath);
+  let unresolved = roots.some(({ word }) => Boolean(word?.dynamic));
+  const start = lastRoot ? words.indexOf(lastRoot) + 1 : findExpressionWithoutPaths(words);
+  for (let index = start; index < words.length; index += 1) {
     const option = words[index];
-    if (!option || option.dynamic || !FIND_EXEC_OPTIONS.has(option.value)) continue;
+    if (!option || option.dynamic) return { children, unresolved: true };
+    if (!FIND_EXEC_OPTIONS.has(option.value)) {
+      const arity = findPredicateArity(option.value);
+      if (arity === undefined || index + arity >= words.length) return { children, unresolved: true };
+      if (words.slice(index + 1, index + arity + 1).some((word) => word.dynamic && !word.singleWord)) unresolved = true;
+      index += arity;
+      continue;
+    }
     const args: ShellWord[] = [];
     index += 1;
     while (index < words.length) {
       const word = words[index];
       if (!word || isFindExecTerminator(word, args.at(-1))) break;
-      args.push(markRuntimePlaceholder(word, "{}"));
+      args.push(markRuntimePlaceholder(command, word, "{}", { findRoots: word.value === "{}" ? findRoots : [] }));
       index += 1;
     }
     if (!args.length || args[0]?.value.includes("{}")) unresolved = true;
-    else children.push({ words: args, ...(index >= words.length ? { runtimeArguments: true } : {}) });
+    else children.push({ words: args, ...(index >= words.length ? { runtimeArguments: "unresolved" } : {}) });
   }
   return { children, unresolved };
+}
+
+function findExpressionWithoutPaths(words: readonly ShellWord[]): number {
+  const start = words.findIndex(({ value }) => value !== "--" && !FIND_GLOBAL_SYMLINK_OPTIONS.has(value));
+  return start < 0 ? words.length : start;
 }
 
 function isFindExecTerminator(word: ShellWord, previous: ShellWord | undefined): boolean {
@@ -3530,6 +3761,7 @@ function hardDeniedDiskReason(commandName: string, args: readonly string[]): str
 function invocationPathOperands(commandName: string | undefined, args: readonly string[], words: readonly ShellWord[]): readonly PathOperand[] {
   if (!commandName) return [];
   if (GREP_COMMANDS.has(commandName)) return grepPathOperands(args, words, commandName === "rg");
+  if (commandName === "find") return findPathOperands(words);
   if (commandName === "head") {
     // Count arguments are not paths; keep the original word for each filename.
     const first = firstNonOptionIndex(args, HEAD_COUNT_OPTIONS);
@@ -3548,8 +3780,6 @@ function extractLikelyPathOperands(commandName: string, args: readonly string[])
     return testPathOperands(operands);
   }
   switch (commandName) {
-    case "find":
-      return findPathOperands(operands);
     case "cd": {
       // A bare cd or cd - still requires a path check.
       const directories = operands.filter((arg) => !arg.startsWith("-"));
@@ -3602,10 +3832,11 @@ function grepPathOperands(args: readonly string[], words: readonly ShellWord[], 
 
 const FIND_GLOBAL_SYMLINK_OPTIONS = new Set(["-H", "-L", "-P"]);
 
-function findPathOperands(args: readonly string[]): readonly string[] {
-  const paths: string[] = [];
+function findPathOperands(words: readonly ShellWord[]): readonly PathOperand[] {
+  const paths: PathOperand[] = [];
   let afterDoubleDash = false;
-  for (const arg of args) {
+  for (const word of words) {
+    const arg = word.value;
     if (!afterDoubleDash && paths.length === 0 && FIND_GLOBAL_SYMLINK_OPTIONS.has(arg)) {
       continue;
     }
@@ -3619,9 +3850,9 @@ function findPathOperands(args: readonly string[]): readonly string[] {
     if (afterDoubleDash && paths.length > 0 && arg.startsWith("-")) {
       break;
     }
-    paths.push(arg);
+    paths.push({ rawPath: arg, word });
   }
-  return paths.length > 0 ? paths : ["."];
+  return paths.length > 0 ? paths : [{ rawPath: ".", word: null }];
 }
 
 function findFollowsSymlinks(args: readonly string[]): boolean {

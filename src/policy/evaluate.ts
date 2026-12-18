@@ -81,7 +81,15 @@ export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): Po
   const submitted = command?.inspectionError !== "limit" && request.originalCommand && request.originalCommand !== request.command
     ? classifyShellCommand(request.originalCommand) : undefined;
   const ordinary = evaluateOrdinaryPolicyRequest(options, submitted?.inspectionError === "limit" ? submitted : command);
-  if (ordinary.outcome === "deny" || (!command?.review && request.reviewMode !== "once")) return ordinary;
+  if (ordinary.outcome === "deny") return ordinary;
+  if (!command?.review && request.reviewMode !== "once") {
+    // After one-call consent the handler re-evaluates without the review flag.
+    // Consent and search roots cannot prove the identity of runtime file operands.
+    if (command?.uncheckedRuntimeOperands || submitted?.uncheckedRuntimeOperands) {
+      return denyDecision(request, "hard-denied", "GuardMe cannot authorize runtime file operands; pass checked paths literally before retrying.", [], true, "path-protected");
+    }
+    return ordinary;
+  }
   if (command?.review?.checksVisibleCode && ordinary.outcome !== "allow" && ordinary.matchedRules.some(({ category }) => category === "dangerousCommands")) {
     // One-call consent for unknown bytes must not replace a danger decision on visible program text.
     return denyDecision(request, ordinary.risk, `${ordinary.reason} Provide literal, inspectable program input for this command.`, ordinary.matchedRules, true);

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1944,8 +1945,195 @@ test("child invocations before code: R18 mocked Bash blocks only restricted chil
   assert.deepEqual(results, cases.map(([tool, path, action, reason]) => [tool, path, [action], reason ? true : undefined, reason ? true : undefined]));
   for (const raw of unknown) {
     const mapped = await mapToolCallToPolicyRequest(boundaryShell(raw), cwd, home);
-    assert.deepEqual([mapped.commandClassification?.inspectionError, (await call(raw))?.block], ["source", true], raw);
+    if (raw === unknown[0]) {
+      assert.deepEqual([mapped.commandClassification?.inspectionError, mapped.commandClassification?.review?.mode, (await call(raw))?.block],
+        [undefined, "once", true], raw);
+    } else {
+      assert.deepEqual([mapped.commandClassification?.inspectionError, (await call(raw))?.block], ["source", true], raw);
+    }
   }
+});
+
+test("R18 find/xargs: runtime operands reach a one-call dialog under default policy", async (t) => {
+  const commands = [
+    'find src -name "*.ts" -exec grep -l foo {} +',
+    'find . -type f -exec wc -l {} +',
+    'find dist -name "*.map" -exec rm {} +',
+    'find src -type f | xargs grep -l foo',
+    'git ls-files | xargs wc -l',
+    'ls src | xargs -I{} echo {}',
+    'ls src | xargs --show-limits wc -l known.txt',
+  ];
+  const { ctx, cwd, call } = await boundaryGuard(t, { environment: { GUARDME_APPROVAL_MODE: "list" } });
+  await mkdir(join(cwd, "src"));
+  await writeFile(join(cwd, "src", "allowed.ts"), "foo\n");
+  await writeFile(join(cwd, "src", "other.txt"), "foo\n");
+  ctx.hasUI = true;
+  const prompts = [];
+  let choice = process.platform === "win32" ? "Deny once" : "Allow once";
+  ctx.ui.select = async (_, options) => {
+    prompts.push(options);
+    return choice;
+  };
+  for (const command of commands) {
+    beginGuardMeAgentTurn();
+    const before = prompts.length;
+    assert.equal((await call(command))?.block, true, command);
+    assert.equal(prompts.length, before, command);
+    const event = boundaryShell(command);
+    const result = await evaluateGuardedToolCall(event, ctx);
+    assert.deepEqual(prompts.slice(before).map((options) => new Set(options)), [new Set(["Allow once", "Deny once"])], result?.reason ?? command);
+    if (choice === "Allow once") {
+      assert.equal(result, undefined, result?.reason);
+      assert.deepEqual(extractExecutableCommandSegments(event.input.command).map(({ argv }) => argv), [["grep", "-l", "foo", "src/allowed.ts"]]);
+      choice = "Deny once";
+    } else {
+      assert.equal(result?.block, true, command);
+      assert.equal(event.input.command, command);
+    }
+  }
+});
+
+test("R18 find/xargs: ordinary reads and deletes receive only the checked file operands", { skip: process.platform === "win32" }, async (t) => {
+  const { ctx, cwd, call } = await boundaryGuard(t, { environment: { GUARDME_APPROVAL_MODE: "list" } });
+  await mkdir(join(cwd, "src"));
+  await mkdir(join(cwd, "dist"));
+  await writeFile(join(cwd, "src", "note.txt"), "foo\n");
+  await writeFile(join(cwd, "dist", "bundle.map"), "synthetic map\n");
+  // The index is in this synthetic workspace, not the project under development.
+  execFileSync("/usr/bin/git", ["init", "-q"], { cwd });
+  execFileSync("/usr/bin/git", ["-c", "core.fsmonitor=false", "add", "src/note.txt"], { cwd });
+  ctx.hasUI = true;
+  ctx.ui.select = async () => "Allow once";
+  const cases = [
+    ["find . -type f -exec wc -l {} +", ["wc", "-l"], "./src/note.txt", "read"],
+    ["find dist -name '*.map' -exec rm {} +", ["rm"], "dist/bundle.map", "delete"],
+    ["find src -type f | xargs grep -l foo", ["grep", "-l", "foo"], "src/note.txt", "read"],
+    ["git ls-files | xargs wc -l", ["wc", "-l"], "src/note.txt", "read"],
+  ];
+  for (const [command, child, path, action] of cases) {
+    beginGuardMeAgentTurn();
+    assert.equal((await call(command))?.block, true, command);
+    const event = boundaryShell(command);
+    const result = await evaluateGuardedToolCall(event, ctx);
+    assert.equal(result, undefined, result?.reason);
+    const [segment, ...rest] = extractExecutableCommandSegments(event.input.command);
+    assert.deepEqual(rest, [], command);
+    assert.deepEqual(segment.argv.slice(0, child.length), child, command);
+    assert.ok(segment.classification.pathAccesses.some(({ rawPath, action: actual }) => rawPath === path && actual === action), command);
+  }
+});
+
+test("R18 find/xargs: consent authorizes fixed reads, not unchecked or protected runtime file operands", async (t) => {
+  const root = outsideRoot("guardme-runtime-operands-");
+  const open = JSON.stringify(join(root, "project", "open.txt"));
+  const fixedReads = [
+    String.raw`find src -exec grep -l -e {} -- ${open} \;`,
+    `ls src | xargs -I{} grep -l -e {} -- ${open}`,
+  ];
+  const protectedReads = ["find src -name held.txt -exec cat {} +", "find src -type f | xargs cat"];
+  const uncheckedRead = "printf '%s' src/held.txt | xargs cat";
+  const literal = "cat src/held.txt";
+  const localPolicy = boundaryGuardPolicy({ allow: [...fixedReads, ...protectedReads, uncheckedRead, literal] }) +
+    'zeroAccessPaths:\n  - pattern: "src/held.txt"\n    reason: "Synthetic hard read restriction"\n';
+  const { ctx, cwd, call } = await boundaryGuard(t, { root, localPolicy, environment: { GUARDME_APPROVAL_MODE: "list" } });
+  await mkdir(join(cwd, "src"));
+  await writeFile(join(cwd, "src", "held.txt"), "synthetic protected file\n");
+  ctx.hasUI = true;
+  let prompts = 0;
+  ctx.ui.select = async (_, options) => {
+    prompts += 1;
+    assert.deepEqual(new Set(options), new Set(["Allow once", "Deny once"]));
+    return "Allow once";
+  };
+  assert.match((await call(literal))?.reason ?? "", /Synthetic hard read restriction/u);
+  assert.equal(prompts, 0);
+  for (const command of [...fixedReads, ...protectedReads, uncheckedRead]) {
+    beginGuardMeAgentTurn();
+    const before = prompts;
+    assert.equal((await call(command))?.block, true, command);
+    assert.equal(prompts, before, command);
+    const event = boundaryShell(command);
+    const result = await evaluateGuardedToolCall(event, ctx);
+    assert.equal(prompts, before + 1, command);
+    if (protectedReads.includes(command) && process.platform !== "win32") {
+      assert.match(result?.reason ?? "", /Synthetic hard read restriction/u, command);
+    } else if (command === uncheckedRead || protectedReads.includes(command)) {
+      assert.match(result?.reason ?? "", /cannot authorize runtime file operands/u, command);
+    } else {
+      assert.equal(result, undefined, command);
+    }
+    assert.equal(event.input.command, command);
+  }
+});
+
+test("R18 find/xargs: an operand that changes identity during ordinary approval is not released", { skip: process.platform === "win32" }, async (t) => {
+  const command = "find src -type f | xargs wc -l";
+  const localPolicy = 'version: 1\ndangerousCommands:\n  - pattern: "wc -l src/note.txt"\n';
+  const { ctx, cwd, call } = await boundaryGuard(t, { localPolicy, environment: { GUARDME_APPROVAL_MODE: "list" } });
+  await mkdir(join(cwd, "src"));
+  const target = join(cwd, "src", "note.txt");
+  await writeFile(target, "first\n");
+  const alternate = join(cwd, "other.txt");
+  await writeFile(alternate, "second\n");
+  ctx.hasUI = true;
+  let prompts = 0;
+  ctx.ui.select = async () => {
+    prompts += 1;
+    if (prompts === 2) {
+      await rm(target);
+      await symlink(alternate, target);
+    }
+    return "Allow once";
+  };
+  assert.equal((await call(command))?.block, true);
+  const event = boundaryShell(command);
+  assert.match((await evaluateGuardedToolCall(event, ctx))?.reason ?? "", /checked child operands still match/u);
+  assert.equal(prompts, 2);
+  assert.equal(event.input.command, command);
+});
+
+test("R18 find/xargs: a grant and approval cannot select an unbound interpreter program", async (t) => {
+  const commands = ["xargs python3", "xargs nice python3"];
+  const fixed = "xargs nice sh -c 'echo ready'";
+  const { ctx, call } = await boundaryGuard(t, {
+    localPolicy: boundaryGuardPolicy({ allow: [...commands, fixed] }),
+    environment: { GUARDME_APPROVAL_MODE: "list" },
+  });
+  ctx.hasUI = true;
+  let prompts = 0;
+  ctx.ui.select = async () => { prompts += 1; return "Deny once"; };
+  for (const command of commands) {
+    assert.match((await call(command))?.reason ?? "", /could not safely select a program/u);
+    assert.equal((await call(command))?.block, true);
+  }
+  assert.equal(prompts, 0);
+  assert.equal((await call(fixed))?.block, true);
+  assert.equal((await call(fixed))?.block, true);
+  assert.equal(prompts, 1);
+});
+
+test("R18 find/xargs: an independently hard-denied child never prompts even with an exact grant", async (t) => {
+  const commands = ["ls src | xargs printenv", "find src -name -exec -exec printenv {} +"];
+  for (const command of commands) {
+    const result = classifyShellCommand(command);
+    assert.deepEqual([result.hardDenied, result.review], [true, undefined], command);
+  }
+  const { ctx, call } = await boundaryGuard(t, {
+    localPolicy: boundaryGuardPolicy({ allow: commands }),
+    environment: { GUARDME_APPROVAL_MODE: "list" },
+  });
+  ctx.hasUI = true;
+  let prompts = 0;
+  ctx.ui.select = async () => { prompts += 1; return "Allow once"; };
+  for (const command of commands) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const block = await call(command);
+      assert.equal(block?.block, true, command);
+      assert.match(block.reason, /prints (?:process )?environment variables/u, command);
+    }
+  }
+  assert.equal(prompts, 0);
 });
 
 test("child invocations before code: R13 mocked Bash checks complete leaves and never prompts for a limit", async (t) => {
