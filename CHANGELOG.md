@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.4 - Unreleased
+
+- GuardMe’s npm package keeps the extension and user guides without shipping internal working plans.
+- GuardMe checks that file destinations agree with the tool’s path handling and blocks protected process environment reads before approvals.
+- GuardMe preserves shell argument and redirect boundaries, checks program sources and requires one-call consent for uninspected input.
+- GuardMe checks the selected exec program, retains nested command effects and blocks incomplete shell inspection before grants.
+
 ## 0.7.3 - Unreleased
 
 - Configured tool aliases recognize `filePath` and `newFilePath`. Aliases with no path are checked against the project root.
