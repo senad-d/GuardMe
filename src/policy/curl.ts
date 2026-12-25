@@ -48,7 +48,6 @@ const SHORT_OPTIONS: Readonly<Record<string, string>> = {
 const DERIVED_OUTPUT_OPTIONS = new Set(["--remote-name", "--remote-name-all", "--remote-header-name"]);
 const IMPLICIT_INPUT_OPTIONS = new Set(["--netrc", "--netrc-optional"]);
 
-/** Inspect explicit local I/O only. Network policy belongs to a separate layer. */
 export function curlFileAccess(args: readonly string[]): CurlFileAccess {
   const state: CurlScanState = { reads: [], writes: [], outputs: [] };
   let afterOptions = false;
@@ -68,6 +67,24 @@ export function curlFileAccess(args: readonly string[]): CurlFileAccess {
     addCurlPath(state.writes, state.outputDirectory && !isAbsolute(output) ? join(state.outputDirectory, output) : output, state);
   }
   return { reads: [...new Set(state.reads)], writes: [...new Set(state.writes)], ...(state.reviewReason ? { reviewReason: state.reviewReason } : {}) };
+}
+
+export function curlShowsRequest(args: readonly string[]): boolean {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index] ?? "";
+    if (arg === "--") return false;
+    if (arg.startsWith("--")) {
+      const option = arg.split("=")[0] ?? "";
+      if (option === "--verbose" || option === "--trace" || option === "--trace-ascii") return true;
+      if (Object.hasOwn(LONG_OPTIONS, option) && !arg.includes("=")) index += 1;
+    } else if (arg.startsWith("-")) {
+      const flags = [...arg.slice(1)];
+      const value = flags.findIndex((flag) => Object.hasOwn(SHORT_OPTIONS, flag));
+      if ((value < 0 ? flags : flags.slice(0, value)).includes("v")) return true;
+      if (value === flags.length - 1) index += 1;
+    }
+  }
+  return false;
 }
 
 function scanLongOption(arg: string, next: string | undefined, state: CurlScanState): number {

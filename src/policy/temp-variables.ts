@@ -3,14 +3,6 @@ import { isAbsolute, join, normalize } from "node:path";
 import { tokenizeShellCommand } from "./commands.ts";
 import { prepareShellHeredocs } from "./heredocs.ts";
 
-// Agents create scratch space with `d=$(mktemp -d /tmp/x.XXXXXX)` and then
-// write, read and clean up "$d". An unresolved "$d" counts as an outside-project
-// path, so every such command was blocked. This pass rewrites "$d" to the
-// mktemp template path (X's included) when the shell is sure to have assigned
-// it, so the normal temp-directory allowPaths decide. A name assigned a plain
-// absolute path (`log=/tmp/run/server.log`, or `s="$TMPDIR/s"` once $TMPDIR
-// is expanded) is rewritten the same way.
-
 interface Span {
   readonly start: number;
   readonly end: number;
@@ -31,15 +23,11 @@ export interface MktempVariableEnvironment {
   readonly TMPDIR?: string;
 }
 
-// Absolute, no quotes, spaces or expansions: safe to write back into command text.
 const SAFE_PATH_VALUE = /^\/[\w@%+=:,./-]*$/u;
-// `d=$(mktemp)` and `d="$(mktemp)"` are both one token.
 const SUBSTITUTION_ASSIGNMENT_TOKEN = /^([A-Za-z_]\w*)=\$\((.*)\)$/su;
 const LITERAL_ASSIGNMENT_TOKEN = /^([A-Za-z_]\w*)=(\/.*)$/su;
-// What follows `name=` in the command text for each kind of assignment.
 const MKTEMP_VALUE_START = String.raw`"?\$\(\s*mktemp\b`;
 const LITERAL_VALUE_START = `["']?/`;
-// `b="$a/build"` resolves one pass after `a`; deeper chains stay unresolved.
 const MAX_PASSES = 3;
 const TMPDIR_PREFIX = /^(?:\$\{TMPDIR(?::-([^}]*))?\}|\$TMPDIR(?!\w))/u;
 const PWD_PREFIX = /^(?:\$\{PWD\}|\$PWD(?!\w))/u;
@@ -63,6 +51,40 @@ export function expandAssignedPathVariables(command: string, environment: Mktemp
   return expanded;
 }
 
+export function mktempFolders(command: string, environment: MktempVariableEnvironment, cwd: string): readonly string[] {
+  if (!command.includes("mktemp")) return [];
+  const tokens = tokenizeShellCommand(prepareShellHeredocs(command).command);
+  const changesDirectory = tokens.some((token, index) => DIRECTORY_CHANGE_COMMANDS.has(token) && isCommandPosition(tokens, index));
+  return tokens.flatMap((_token, index) => {
+    const made = readMktempAssignment(tokens, index);
+    const isFolder = made?.args.some((arg) => arg === "--directory" || /^-[a-z]*d/u.test(arg)) === true;
+    const value = made && isFolder ? mktempValue(made.args, environment, cwd, changesDirectory) : undefined;
+    return value === undefined ? [] : [value];
+  });
+}
+
+const TEXT_ASSIGNMENT_TOKEN = /^([A-Za-z_]\w*)=([\w@%+:,./-]+)$/u;
+const DECLARING_WORDS: ReadonlySet<string> = new Set(["export", "readonly", "declare", "local", "typeset"]);
+
+export function assignedTexts(command: string): ReadonlyMap<string, PathAssignment> {
+  const found = new Map<string, PathAssignment>();
+  if (!command.includes("=")) return found;
+  const heredocs = prepareShellHeredocs(command);
+  if (heredocs.error) return found;
+  const visible = blankSpans(command, heredocs.bodies ?? []);
+  const tokens = tokenizeShellCommand(heredocs.command);
+  let depth = 0;
+  for (let index = 0; index < tokens.length; index += 1) {
+    depth += depthChange(tokens, index);
+    const [, name = "", value = ""] = TEXT_ASSIGNMENT_TOKEN.exec(tokens[index] ?? "") ?? [];
+    const declared = DECLARING_WORDS.has(tokens[index - 1] ?? "") && isUnconditionalStart(tokens, index - 1);
+    if (name === "" || depth !== 0 || !(isUnconditionalStart(tokens, index) || declared) || !followsWithSeparator(tokens, index + 1) || !isSingleAssignment(tokens, name)) continue;
+    const position = assignmentPosition(visible, name, `["']?[\\w@%+:,./-]`);
+    if (position !== undefined) found.set(name, { value, position });
+  }
+  return found;
+}
+
 function expandAssignedPathVariablesOnce(command: string, environment: MktempVariableEnvironment, cwd: string): string {
   if (!command.includes("$")) {
     return command;
@@ -73,8 +95,6 @@ function expandAssignedPathVariablesOnce(command: string, environment: MktempVar
   }
   const bodies = heredocs.bodies ?? [];
   const visible = blankSpans(command, bodies);
-  // Tokens come from the analysis form, where each heredoc body is one quoted
-  // word, so an assignment inside a body never looks like a top-level one.
   const assignments = findPathAssignments(heredocs.command, visible, environment, cwd);
   return assignments.size === 0 ? command : substituteAssignedVariables(command, assignments, bodies);
 }
@@ -129,8 +149,6 @@ function isCommandPosition(tokens: readonly string[], index: number): boolean {
   return previous === undefined || COMMAND_POSITION_PREVIOUS.has(previous);
 }
 
-// Only `;`/newline-separated top-level assignments always run; one after
-// `&&`, `||`, a pipe or inside a group, loop or branch may never set the name.
 function isUnconditionalStart(tokens: readonly string[], index: number): boolean {
   const previous = tokens[index - 1];
   return previous === undefined || previous === ";";
@@ -164,8 +182,6 @@ function readMktempAssignment(tokens: readonly string[], index: number): { reado
     : undefined;
 }
 
-// `log=/tmp/run/server.log`: the token holds the value with its quotes removed,
-// so a value that needed them (a space, `$`, a glob) is not a safe path and is skipped.
 function readLiteralAssignment(tokens: readonly string[], index: number): { readonly name: string; readonly value: string } | undefined {
   const match = LITERAL_ASSIGNMENT_TOKEN.exec(tokens[index] ?? "");
   const value = match ? safePath(match[2] ?? "") : undefined;
@@ -175,8 +191,6 @@ function readLiteralAssignment(tokens: readonly string[], index: number): { read
   return { name: match[1] ?? "", value };
 }
 
-// `d=$(mktemp) cmd` sets d only for cmd; the shell keeps it only when a
-// separator or the end of the command follows.
 function followsWithSeparator(tokens: readonly string[], index: number): boolean {
   const next = tokens[index];
   return next === undefined || next === ";" || next === "&&";
@@ -251,7 +265,6 @@ function mktempPath(
     const base = resolvedDirectory ?? tmpdir;
     return base === undefined ? undefined : safePath(join(base, "tmp.XXXXXXXXXX"));
   }
-  // $PWD is the project root unless the command changes directory first.
   const pwdTemplate = !changesDirectory && PWD_PREFIX.test(template) ? template.replace(PWD_PREFIX, cwd) : template;
   const resolvedTemplate = resolveTmpdirPrefix(pwdTemplate, tmpdir);
   if (resolvedTemplate === undefined || !resolvedTemplate.endsWith("XXX") || resolvedTemplate.split("/").includes("..")) {
@@ -323,8 +336,6 @@ function substituteAssignedVariables(command: string, assignments: ReadonlyMap<s
   return output;
 }
 
-// A single-quoted trap action runs later in this same shell, where the name
-// is set; any other single-quoted text is literal or runs in a child shell.
 function updateQuoteState(state: ScanState, character: string, output: string): void {
   if (character === "'" && !state.doubleQuoted) {
     state.singleQuoted = !state.singleQuoted;

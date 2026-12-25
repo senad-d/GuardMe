@@ -27,7 +27,7 @@ src/
 ├── constants.ts          # display name, command name, status key, config/state paths
 ├── commands/             # /guardme main/help command routing
 ├── config/               # YAML schema, load/merge/write helpers
-├── events/               # lifecycle, guidance, and tool_call handlers
+├── events/               # lifecycle, guidance, tool_call and tool_result handlers
 ├── policy/               # action classifiers, path matching, decision engine
 ├── state/                # JSONL warned-once state helpers
 └── ui/                   # framed config TUI, approval prompt, setup wizard, policy summaries, and text helpers
@@ -36,7 +36,7 @@ src/
 ## Pi surfaces
 
 - Command: `/guardme` for General settings, setup, status, policies, rules, warning/decision details, diagnostic details, and project trust; `/guardme help` for compact usage.
-- Events: `tool_call`, `turn_start`, `before_agent_start`, `session_start`, and `session_shutdown`.
+- Events: `tool_call`, `tool_result`, `turn_start`, `before_agent_start`, `session_start`, and `session_shutdown`.
 - UI: framed configuration TUI plus custom in-session approval prompt for repeated dangerous or policy-missing actions.
 - Tools/resources: no new LLM-facing custom tools, skills, prompts, or themes.
 

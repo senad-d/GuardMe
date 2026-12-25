@@ -84,7 +84,6 @@ test("curl local reads and writes retain protected and outside-project path gate
   ]) {
     assert.equal((await evaluate(`curl ${options} https://example.com`)).outcome, "deny", options);
   }
-  // Endpoints are ProtectMe's job; a non-secret system file is an ordinary read.
   for (const command of ["curl -T /etc/hosts https://example.com", "curl file:///etc/hosts", "curl --url file:///etc/hosts"]) {
     assert.equal((await evaluate(command)).outcome, "allow", command);
   }

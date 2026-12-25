@@ -2,13 +2,8 @@
 
 set -euo pipefail
 
-# Local filesystem scan for this repository. This script intentionally does not
-# use Docker; it requires the Trivy CLI to be installed on the host.
-
-# Match workflow behavior: use .trivyignore when present.
 USE_TRIVY_IGNORE=true
 
-# Configurable variables with sensible defaults (can be overridden via environment variables)
 TRIVY_SEVERITY="${TRIVY_SEVERITY:-CRITICAL,HIGH,MEDIUM}"
 TRIVY_SCANNERS="${TRIVY_SCANNERS:-vuln,secret,misconfig}"
 TRIVY_VULN_TYPE="${TRIVY_VULN_TYPE:-library}"
@@ -90,7 +85,6 @@ resolve_path() {
   fi
 }
 
-# Parse CLI arguments
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -i|--ignore)
@@ -125,7 +119,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Ensure Trivy CLI is available. Docker is not required for filesystem scans.
 if ! command -v trivy >/dev/null 2>&1; then
   echo "Error: Trivy CLI is not installed or not available in PATH." >&2
   echo "Install it first (macOS: brew install trivy), then re-run this script." >&2
@@ -217,15 +210,10 @@ echo "Trivy table report path: ${TABLE_REPORT_PATH}"
 echo "Trivy json report path: ${JSON_REPORT_PATH}"
 echo "Docker usage: disabled (filesystem scan)"
 
-# These script configuration names intentionally keep backward compatibility with
-# the old Docker wrapper, but some collide with Trivy's own TRIVY_* environment
-# bindings (notably TRIVY_REPORT). Keep the resolved values above and prevent the
-# child Trivy process from interpreting script-only variables as CLI flags.
 unset TRIVY_REPORT TRIVY_TABLE_REPORT TRIVY_SCAN_TARGET TRIVY_SKIP_DIRS TRIVY_VULN_TYPE
 
 set +e
 
-# Primary run (table format)
 trivy "${TRIVY_GLOBAL_ARGS[@]}" \
   "${TRIVY_SCAN_ARGS[@]}" \
   --format table \
@@ -235,7 +223,6 @@ trivy "${TRIVY_GLOBAL_ARGS[@]}" \
   "$SCAN_TARGET_PATH"
 TABLE_RESULT=$?
 
-# Secondary run (json format)
 trivy "${TRIVY_GLOBAL_ARGS[@]}" \
   "${TRIVY_SCAN_ARGS[@]}" \
   --format json \

@@ -1,39 +1,76 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Dirent } from "node:fs";
-import { glob, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve as resolvePath } from "node:path";
+import { basename, dirname, isAbsolute, join, relative as relativePath, resolve as resolvePath } from "node:path";
 
 import { BUILT_IN_GUARDED_TOOLS, EXTENSION_STATUS_KEY, type GuardedToolContract } from "../constants.ts";
-import type { PathTarget, PolicyAction, PolicyDecision, PolicyDiagnostic, PolicyRequest, PolicyTarget, UserDecision } from "../policy/action.ts";
+import type { MadeLink, PathTarget, PolicyAction, PolicyDecision, PolicyDiagnostic, PolicyRequest, PolicyTarget, ShellArgument, UserDecision } from "../policy/action.ts";
+import { archiveCall, extractedPaths, listArchive, type ArchiveCall, type ArchiveListing } from "../policy/archive-contents.ts";
+import { AWK_UNREAD_CODE, readAwkProgram } from "../policy/awk-program.ts";
+import { linkFollower, symbolicLinks, type EarlierChange, type LinkUse, type LinkedCopy } from "../policy/call-links.ts";
+import { linkCall } from "../policy/utility-access.ts";
 import {
   UNRESOLVED_REDIRECT_REASON,
+  carriedCommandsOf,
+  carriedCommandTexts,
   classifyShellCommand,
+  detectAwkProgramFiles,
   detectLocalScriptExecutions,
   detectPackageScriptExecutions,
+  detectSedScriptFiles,
+  extractCommandWords,
   extractExecutableCommandSegments,
   resolveInitialShellProgram,
+  RUNTIME_CHILD_REVIEW,
   runsCodeFromInput,
   selectRuntimeFileInvocation,
+  shellLoopLists,
+  type CommandPathAccess,
   type ExecutableCommandSegment,
   type LocalScriptExecution,
   type PackageScriptExecution,
+  type ShellLoopList,
 } from "../policy/commands.ts";
 import { ASK_BY_RETRY, createPolicyFingerprint, evaluatePolicyRequest, isAgentAutomaticApprovalEligible, scriptFindingDecision, type EvaluatePolicyRequestOptions } from "../policy/evaluate.ts";
 import {
   analyzeInterpreterScript,
+  detectInlineInterpreterPrograms,
   detectInterpreterScriptExecutions,
+  extractedCommand,
   interpreterScriptLanguage,
+  isControlPath,
   type InterpreterScriptAnalysis,
   type InterpreterScriptExecution,
 } from "../policy/interpreter-scripts.ts";
-import { agreesWithPiPath, expandStableShellVariables, isPathInside, isProcessEnvironmentSearchRoot, normalizePolicyPath, pathTargetFromNormalizedPath, resolveScriptDirnameZero } from "../policy/paths.ts";
-import { nativeExecutableTokens, runtimeFileOperands, sessionScratchRoots, trackedRemovalTargets } from "../policy/shell-target-facts.ts";
+import { agreesWithPiPath, expandHome, expandStableShellVariables, hideChangedHome, isPathInside, isProcessEnvironmentSearchRoot, normalizePolicyPath, pathTargetFromNormalizedPath, resolveScriptDirnameZero } from "../policy/paths.ts";
+import { expandGlob, namesInEnteredFolders, nativeExecutableTokens, runtimeFileOperands, scriptStartFolders, segmentFolders, sessionScratchRoots, shellArguments, trackedRemovalTargets } from "../policy/shell-target-facts.ts";
 import { analyzeScriptShellFacts, substituteResolvedVariables, type ScriptShellFacts } from "../policy/script-variables.ts";
-import { expandAssignedPathVariables } from "../policy/temp-variables.ts";
-import { isHiddenBelow, recursiveSearchRoots, type RecursiveSearchRoot } from "../policy/recursive-search.ts";
+import { writeOutListedFiles } from "../policy/listed-files.ts";
+import { type SegmentFolder, braceChoices, braceRange, wildcardFiles, writeOutReadPatterns } from "../policy/shell-patterns.ts";
+import { assignedTexts, expandAssignedPathVariables, mktempFolders } from "../policy/temp-variables.ts";
+import {
+  MAX_TREE_ENTRIES,
+  TreeCoverageError,
+  copiedTargets,
+  copyDestinationRoots,
+  expandTreeAccess,
+  freshRootFinder,
+  holdsFiles,
+  isFolder,
+  isHiddenBelow,
+  landedTarget,
+  pathSettler,
+  reachedTarget,
+  recursiveSearchRoots,
+  walkTree,
+  type RecursiveSearchRoot,
+  type TreeBudget,
+} from "../policy/recursive-search.ts";
 import { containsCredentialKeyword, isProtectedEnvFileSegment } from "../policy/sensitive-paths.ts";
 import { redactSensitiveText } from "../policy/redact.ts";
+import { consoleExpressionReason, printedSecretVariable, scriptTracing, secretPrintReason } from "../policy/secret-env.ts";
+import { SED_RUNS_INPUT_REASON, SED_UNKNOWN_REASON, readSedScript } from "../policy/sed-script.ts";
 import {
   extractScriptCommandsFromContent,
   isShellScript,
@@ -105,8 +142,6 @@ const AGENT_APPROVAL_BLOCK_REASON =
 const AGENT_FINAL_REASON =
   "GuardMe approvalMode 'agent': this refusal is final. No retry, rephrasing or approval lifts it, and nobody can approve it from here.";
 
-// Agent mode has no approval dialog and no user to ask, so the guidance names
-// the way that does pass instead of "ask the user" or "propose a rule".
 function agentModeAlternative(decision: PolicyDecision): string {
   const reason = decision.reason;
   if (/environment variables/i.test(reason)) {
@@ -128,36 +163,26 @@ interface ScriptInspectionSource {
   readonly sourceKind: ScriptInspectionSourceKind;
   readonly sourcePath: string | undefined;
   readonly snippetLabel: string;
-  /** False for commands spawned by interpreter scripts: they follow the same rules as typed commands. */
   readonly exactCommandAllow?: boolean;
-  /** The script was judged as one command: walk its lines only for the scripts they run. */
   readonly nestedScriptsOnly?: boolean;
-  /** Absolute directory of the shell script being inspected; resolves `$(dirname "$0")`. */
   readonly scriptDirectory?: string;
-  /** Resolved assignments and top-level lines of the shell script being inspected. */
   readonly shellFacts?: ScriptShellFacts;
+  readonly tracedBy?: string;
 }
 
 interface ScriptContentInspectionOptions extends ScriptInspectionSource {
   readonly shellHint?: boolean;
   readonly allowCommandDefaultDeny?: boolean;
-  /** Scripts already inspected in this chain; set when scripts it runs must be inspected too. */
   readonly visitedScripts?: Set<string>;
-  /** Package manifests and named scripts currently on the Node lookup chain. */
   readonly visitedPackageScripts?: Set<string>;
-  /** Segments the user already allowed in this tool call (shell directory + command); asked once per call. */
   readonly approvedSegments?: Set<string>;
 }
 
-// Pi's inter-extension bus. Herdr's Pi integration reports the agent as
-// blocked while a "herdr:blocked" request is active, so an orchestrator sees a
-// pending approval instead of a tool call that is still running.
 let approvalEvents: Pick<ExtensionAPI["events"], "emit"> | undefined;
-// Pairs the open and close event of one approval prompt.
 let approvalEventId = 0;
+const dryRuns = new WeakMap<GuardMeSessionState, { asks: boolean }>();
 const MAX_EVENT_COMMAND_LENGTH = 4000;
 
-/** Register GuardMe tool-call enforcement handlers. */
 export function registerGuard(pi: ExtensionAPI): void {
   approvalEvents = pi.events;
   pi.on("turn_start", handleGuardMeTurnStart);
@@ -189,17 +214,36 @@ export async function evaluateGuardedToolCall(
   }
   const state = await reloadPolicyIfChanged(loadedState);
 
-  const mapped = await mapToolCallToPolicyRequest(event, ctx.cwd, state.homeDir, contract);
+  const dryRunState = { ...state };
+  const dryRun = { asks: false };
+  dryRuns.set(dryRunState, dryRun);
+  const { input } = event;
+  const result = await judgeToolCall(dryRunState, ctx, { ...event, input: isRecord(input) ? { ...input } : input }, contract);
+  return result || !dryRun.asks ? result : judgeToolCall(state, ctx, event, contract);
+}
+
+async function judgeToolCall(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  event: GuardedToolCallEvent,
+  contract: GuardedToolContract,
+): Promise<ToolCallBlockResult | undefined> {
+  const listed = await mapToolCallToPolicyRequest(event, ctx.cwd, state.homeDir, contract);
+  if ("error" in listed) {
+    return block(listed.error);
+  }
+  const judge = ({ request, commandClassification }: typeof listed) => evaluatePolicyRequest({
+    policy: state.config.config,
+    request,
+    commandClassification,
+    warnedFingerprints: state.warnings.warnedFingerprints,
+  });
+  const asksWithListedFiles = listed.request.runtimeFilesListed === true && judge(listed).outcome !== "allow" && judge(listed).outcome !== "deny";
+  const mapped = asksWithListedFiles ? await mapShellToolCallToPolicyRequest(inToolFolder(event), ctx.cwd, state.homeDir, undefined, undefined, [], false) : listed;
   if ("error" in mapped) {
     return block(mapped.error);
   }
-
-  const decision = evaluatePolicyRequest({
-    policy: state.config.config,
-    request: mapped.request,
-    commandClassification: mapped.commandClassification,
-    warnedFingerprints: state.warnings.warnedFingerprints,
-  });
+  const decision = judge(mapped);
 
   if (contract === "bash" && decision.outcome !== "deny") {
     const scriptBlock = await inspectLocalScriptsBeforeExecution(state, ctx, mapped.request);
@@ -234,7 +278,7 @@ export async function mapToolCallToPolicyRequest(
   | { readonly error: string }
 > {
   if (contract === "bash") {
-    return mapShellToolCallToPolicyRequest(event, cwd, homeDir, shellDirectory);
+    return mapShellToolCallToPolicyRequest(inToolFolder(event), cwd, homeDir, shellDirectory);
   }
 
   const action = toolContractToAction(contract);
@@ -249,8 +293,6 @@ export async function mapToolCallToPolicyRequest(
     return { error: normalized.error };
   }
   const discoveryTargets = protectedDiscoveryTargets(contract, event.input);
-  // The grep tool searches content recursively, including dot-files, so an
-  // outside root gets the same protected-descendant gate as `grep -r`.
   const searchRoots = contract === "grep" ? normalized.targets.map((target) => ({ raw: target.raw, includesHidden: true })) : [];
   const searchTargets = await outsideSearchTargets(normalized.targets, searchRoots);
   return {
@@ -263,39 +305,56 @@ export async function mapToolCallToPolicyRequest(
   };
 }
 
+const TOOL_FOLDER_KEYS = ["cwd", "workdir", "workingDirectory", "working_directory"] as const;
+
+function inToolFolder(event: GuardedToolCallEvent): GuardedToolCallEvent {
+  const { toolName, input } = event;
+  if (toolName === "bash" || !isRecord(input)) return event;
+  const folder = TOOL_FOLDER_KEYS.map((key) => readStringProperty(input, key)).find((value) => value !== undefined);
+  const command = readStringProperty(input, "command");
+  if (folder === undefined || command === undefined) return event;
+  return { toolName, input: { ...input, command: `cd '${folder.replaceAll("'", String.raw`'\''`)}' && ${command}` } };
+}
+
 async function mapShellToolCallToPolicyRequest(
   event: GuardedToolCallEvent,
   cwd: string,
   homeDir: string | undefined,
   shellDirectory: string | undefined,
   originalCommand?: string,
+  outerLinks: readonly MadeLink[] = [],
+  listsRuntimeFiles = true,
 ): Promise<ClassifiedShellRequest | { readonly error: string }> {
   const rawCommand = readStringProperty(event.input, "command");
   if (!rawCommand) {
     return { error: `GuardMe could not evaluate ${event.toolName} as bash because input.command is missing.` };
   }
-  // The shell expands these from the agent's own environment; the literal
-  // path is what gets checked, so scratch under $TMPDIR passes like its path.
-  // Names assigned from mktemp resolve to their template path for the same reason.
   const outerCommand = event.toolName === "bash" && originalCommand === undefined && shellDirectory === undefined;
-  const literalProgram = outerCommand && !process.env.BASH_ENV && !process.env.ENV
+  const literalProgram = outerCommand && startsPlainShell()
     ? resolveInitialShellProgram(rawCommand, (name, loopVariable) => resolveOuterShellScalar(name, loopVariable, cwd))
     : undefined;
-  const command = expandAssignedPathVariables(expandStableShellVariables(literalProgram ?? rawCommand, process.env, cwd), process.env, cwd);
+  const expanded = hideChangedHome(expandAssignedPathVariables(expandStableShellVariables(literalProgram ?? rawCommand, process.env, cwd), process.env, cwd));
+  const enteredFolder: SegmentFolder = (words, { segmentId }) => {
+    const folders = segmentFolders(words, segmentId, { cwd, ...(homeDir ? { homeDir } : {}) });
+    return folders.length === 1 ? folders[0] : undefined;
+  };
+  const patterns = outerCommand && startsPlainShell() ? await writeOutReadPatterns(expanded, cwd, homeDir, enteredFolder) : { command: expanded };
+  const listed = listsRuntimeFiles && outerCommand && startsPlainShell() && !patterns.error ? await writeOutListedFiles(patterns.command, cwd) : undefined;
+  const { error } = patterns;
+  const command = listed ?? patterns.command;
   const original = originalCommand ?? rawCommand;
-  // Waive review only for the operand resolved above, not for other input in the call.
-  const commandClassification = classifyShellWithProvenance(command, literalProgram ?? original, original);
-  const provenance = shellProvenance(commandClassification, command, original);
-  const targets = await shellCommandTargets(commandClassification, cwd, homeDir, shellDirectory);
+  const classified = withoutSecretPrint(classifyShellWithProvenance(command, literalProgram ?? original, original, listed !== undefined), rawCommand);
+  const targets = error ? { error } : await shellCommandTargets(classified, cwd, homeDir, shellDirectory, outerLinks);
   if ("error" in targets) {
-    // Keep an unproven shell operand denied without inventing a checked target.
     return {
-      request: { toolName: event.toolName, action: commandClassification.primaryAction, cwd, command, ...provenance, targets: [], riskHint: "hard-denied" },
-      commandClassification: unresolvedShellPath(commandClassification, targets.error),
+      request: { toolName: event.toolName, action: classified.primaryAction, cwd, command, ...shellProvenance(classified, command, original), targets: [], riskHint: "hard-denied" },
+      commandClassification: unresolvedShellPath(classified, targets.error),
     };
   }
+  const commandClassification = targets.review && !classified.review && !classified.hardDenied
+    ? { ...classified, review: { mode: "once" as const, reason: targets.review } } : classified;
+  const provenance = shellProvenance(commandClassification, command, original);
   const trackedPaths = await trackedRemovalTargets(commandClassification, cwd);
-  // Use the same stable-path resolver for the executable and its scratch root.
   const tmpDir = expandStableShellVariables("$TMPDIR", process.env, cwd);
   const [nativeExecutables, scratchRoots] = await Promise.all([nativeExecutableTokens(command, cwd, tmpDir), sessionScratchRoots(tmpDir)]);
   return {
@@ -306,14 +365,33 @@ async function mapShellToolCallToPolicyRequest(
       command,
       ...provenance,
       targets: targets.targets,
+      shellArguments: targets.shellArguments,
+      ...(targets.reached.length > 0 ? { reached: targets.reached } : {}),
+      ...(targets.partialTrees.length > 0 ? { partialTrees: targets.partialTrees } : {}),
       riskHint: commandClassification.risk,
       ...(trackedPaths.length > 0 ? { trackedPaths } : {}),
       ...(nativeExecutables.length > 0 ? { nativeExecutables } : {}),
       ...(scratchRoots.length > 0 ? { scratchRoots } : {}),
       ...(shellDirectory ? { shellDirectory } : {}),
+      ...(targets.links.length > 0 ? { links: targets.links } : {}),
+      ...(listed === undefined ? {} : { runtimeFilesListed: true as const }),
     },
     commandClassification,
   };
+}
+
+function startsPlainShell(): boolean {
+  return !process.env.BASH_ENV && !process.env.ENV && !process.env.BASHOPTS;
+}
+
+function withoutSecretPrint(classified: ReturnType<typeof classifyShellCommand>, command: string, tracedBy?: string): ReturnType<typeof classifyShellCommand> {
+  if (classified.hardDenied) return classified;
+  const print = printedSecretVariable(command, process.env, tracedBy);
+  const reason = print ? secretPrintReason(print) : consoleExpressionReason(command);
+  if (!reason) return classified;
+  const { review: _review, ...base } = classified;
+  return { ...base, kind: "hard-denied", risk: "hard-denied", hardDenied: true, dangerous: true, requiresUserDecision: false, credentialAccess: true,
+    reason, matchedPatterns: [print ? "secret-env-print" : "sensitive-console-expression"] };
 }
 
 function unresolvedShellPath(classified: ReturnType<typeof classifyShellCommand>, reason: string): ReturnType<typeof classifyShellCommand> {
@@ -325,12 +403,10 @@ function resolveOuterShellScalar(name: string, loopVariable: boolean, cwd: strin
   const reference = `$${name}`;
   const stable = expandStableShellVariables(reference, process.env, cwd);
   if (stable !== reference) return stable;
-  // Before any preceding Bash command, an unexported loop variable in the inner program
-  // has no value in the outer shell. An inherited variable is not assumed safe.
   return loopVariable && !Object.hasOwn(process.env, name) ? "" : undefined;
 }
 
-function classifyShellWithProvenance(command: string, original: string, submittedCommand = original): ReturnType<typeof classifyShellCommand> {
+function classifyShellWithProvenance(command: string, original: string, submittedCommand = original, runtimeFilesListed = false): ReturnType<typeof classifyShellCommand> {
   const classified = classifyShellCommand(command);
   if (classified.inspectionError === "limit") return classified;
   const originalClassification = command === original ? classified : classifyShellCommand(original);
@@ -342,7 +418,8 @@ function classifyShellWithProvenance(command: string, original: string, submitte
   }
   if (command === original || classified.hardDenied) return classified;
   if (originalClassification.inspectionError === "syntax") return { ...originalClassification, rawCommand: command };
-  return originalClassification.review ? { ...classified, review: originalClassification.review } : classified;
+  const { review } = originalClassification;
+  return review && !(runtimeFilesListed && review.reason === RUNTIME_CHILD_REVIEW) ? { ...classified, review } : classified;
 }
 
 function shellProvenance(classified: ReturnType<typeof classifyShellCommand>, command: string, original: string): Pick<PolicyRequest, "originalCommand" | "reviewMode"> {
@@ -368,8 +445,6 @@ function ordinaryDecisionAfterReview(state: GuardMeSessionState, mapped: Evaluat
     warnedFingerprints: currentWarnedFingerprints(state),
     packageDefaultsAfterInputReview,
   };
-  // The user is already at the dialog. A separate approval still needs its own
-  // answer, but shouldn't spend this call's input consent on another coaching turn.
   return promptWithoutCoaching(options, evaluatePolicyRequest(options));
 }
 
@@ -408,8 +483,6 @@ async function handleRuntimeFileReview(
     return handlePolicyDecision(state, ctx, mapped.request, ordinaryDecisionAfterReview(state, mapped));
   }
 
-  // Keep the submitted carrier and its independent rules. Only the now-bound
-  // child can clear the runtime-operand gate, and the concrete argv is checked too.
   const { uncheckedRuntimeOperands: _checked, ...classification } = mapped.commandClassification;
   const original = ordinaryDecisionAfterReview(state, { ...mapped, commandClassification: classification });
   const concrete = ordinaryDecisionAfterReview(state, bound);
@@ -421,8 +494,6 @@ async function handleRuntimeFileReview(
     if (blocked) return blocked;
   }
 
-  // Do not re-enumerate the producer. Recheck the approved paths in case the
-  // separate ordinary policy prompt gave them time to resolve differently.
   const rewritten = bound.request.command;
   const refreshed = await mapShellToolCallToPolicyRequest({ toolName: "bash", input: { command: rewritten } }, mapped.request.cwd, state.homeDir, undefined);
   if ("error" in refreshed || !agreesWithBoundRuntimeCall(state, bound, concrete, refreshed) ||
@@ -443,7 +514,7 @@ function agreesWithBoundRuntimeCall(state: GuardMeSessionState, bound: Classifie
 
 async function bindRuntimeFileCall(mapped: ClassifiedShellRequest, homeDir: string | undefined): Promise<ClassifiedShellRequest | undefined> {
   const { command, originalCommand, cwd, targets } = mapped.request;
-  if (!command || originalCommand || process.env.BASH_ENV || process.env.ENV) return undefined;
+  if (!command || originalCommand || !startsPlainShell()) return undefined;
   const selection = selectRuntimeFileInvocation(command);
   if (!selection) return undefined;
   const { source, child, action, piped, perFile } = selection;
@@ -469,6 +540,11 @@ async function handlePolicyDecision(
   request: PolicyRequest,
   decision: PolicyDecision,
 ): Promise<ToolCallBlockResult | undefined> {
+  const dryRun = dryRuns.get(state);
+  if (dryRun && (decision.outcome === "coach" || decision.outcome === "needs-user-decision")) {
+    dryRun.asks = true;
+    return undefined;
+  }
   await persistCoachingWarningIfNeeded(state, request, decision);
   if (decision.outcome === "coach" || decision.outcome === "deny") {
     refreshGuardMeStatus(ctx);
@@ -513,7 +589,7 @@ async function handleApprovalDecision(
 
   const review = isInspectionReview(decision);
   const rule: ApprovalRule = review
-    ? { pattern: "", covers: "uninspected program input for this call only", exact: true, scopes: ["once"] }
+    ? { pattern: "", covers: "this call only", exact: true, scopes: ["once"] }
     : approvalRule(request, decision, state.projectTrusted);
   const id = ++approvalEventId;
   approvalEvents?.emit("herdr:blocked", { active: true, id, label: `GuardMe approval: ${request.toolName}`, guard: approvalEventGuard(request, decision, rule) });
@@ -528,7 +604,7 @@ async function handleApprovalDecision(
     return block(formatApprovalUnavailableBlockReason(request, decision, approval.reason));
   }
   if (review && approval.decision !== "allow-once") {
-    return block("GuardMe did not receive one-call consent for the uninspected program.");
+    return block("GuardMe did not receive one-call consent for this call.");
   }
   const persisted = await persistApprovalRuleIfRequested(state, request, approval.decision, decision);
   if (!persisted.saved) {
@@ -550,7 +626,6 @@ async function handleApprovalDecision(
   return block(reason);
 }
 
-/** Card data for orchestrators: what is asked, why, and what a saved choice writes. */
 function approvalEventGuard(request: PolicyRequest, decision: PolicyDecision, rule: ApprovalRule): Record<string, unknown> {
   const paths = request.targets.map((target) => target.raw).filter(Boolean).join(", ");
   return {
@@ -592,16 +667,12 @@ async function resolveAgentModeApproval(
     return "blocked";
   }
 
-  // Consume before the awaited audit write so a concurrent identical call in
-  // the same turn observes the fingerprint as spent and stays blocked.
   consumeAgentApproval(fingerprint);
   if (!(await appendAutomaticApprovalDecisionRecord(state, fingerprint))) {
     deferAgentApproval(fingerprint);
     return "blocked";
   }
 
-  // Policy-missing commands stay allowed for the rest of the session after
-  // one automatic approval; dangerous actions remain one-use per retry cycle.
   if (isCommandDefaultDenyDecision(decision)) {
     recordSessionAgentAllow(fingerprint);
   }
@@ -609,9 +680,6 @@ async function resolveAgentModeApproval(
   return "allowed";
 }
 
-// Agent mode never opens an approval prompt in any run mode (TUI included):
-// GuardMe blocks with a short notification and the later-turn retry gate is
-// the only path to an automatic allow-once.
 function usesAgentApprovalMode(state: GuardMeSessionState): boolean {
   return state.config.config.approvalMode === "agent";
 }
@@ -626,8 +694,9 @@ async function inspectWriteEditContentBeforeMutation(
   const snippets = await proposedContentSnippets(event, request, contract);
   for (const snippet of snippets) {
     const inspection = extractScriptCommandsFromContent({ path: snippet.path, content: snippet.content });
+    const directory = snippet.path ? dirname(resolvePath(request.cwd, snippet.path)) : request.cwd;
     const shellFacts = inspection.commands.some(({ context }) => context === "shell-script" || context === "heredoc-shell")
-      ? analyzeScriptShellFacts(snippet.content, snippet.path ? dirname(resolvePath(request.cwd, snippet.path)) : request.cwd)
+      ? analyzeScriptShellFacts(snippet.content, directory)
       : undefined;
     const blockResult = await evaluateScriptContentInspection(state, ctx, request, inspection, {
       sourceKind: "script-content",
@@ -647,33 +716,237 @@ async function inspectLocalScriptsBeforeExecution(
   ctx: GuardedToolCallContext,
   request: PolicyRequest,
 ): Promise<ToolCallBlockResult | undefined> {
+  const written = await contentWrites(request, request.command ?? "", state.homeDir);
+  const blockResult = await inspectScriptsOfCommand(state, ctx, request, written);
+  if (blockResult || !request.command) {
+    return blockResult;
+  }
+  for (const carried of await carriedCommandRequests(request, state.homeDir)) {
+    const carriedBlock = await inspectScriptsOfCommand(state, ctx, carried, written);
+    if (carriedBlock) {
+      return carriedBlock;
+    }
+  }
+  return undefined;
+}
+
+const KEEPS_CONTENT: ReadonlySet<string> = new Set(["chmod", "chown", "chgrp", "touch"]);
+const CHANGES_CONTENT: ReadonlySet<string> = new Set(["write", "edit", "rename", "move"]);
+
+async function contentWrites(request: PolicyRequest, command: string, homeDir: string | undefined, targets: readonly PolicyTarget[] = request.targets): Promise<readonly string[]> {
+  const words = extractCommandWords(command);
+  const options = { cwd: request.cwd, ...(homeDir ? { homeDir } : {}), ...(request.shellDirectory ? { baseDirectory: request.shellDirectory } : {}) };
+  const written: string[] = [];
+  const owned = new Set<string>();
+  for (const { segmentId, commandName = "", classification } of words.segments) {
+    const changed = classification.pathAccesses.filter(({ action }) => CHANGES_CONTENT.has(action)).map(({ rawPath }) => rawPath);
+    for (const rawPath of changed) owned.add(rawPath);
+    const paths = KEEPS_CONTENT.has(commandName) ? [] : changed;
+    for (const folder of paths.length > 0 ? segmentFolders(words, segmentId, options) : []) {
+      for (const rawPath of paths) written.push(await fileIdentity(resolvePath(folder, expandHomePrefix(rawPath))));
+    }
+  }
+  for (const target of targets) {
+    if (target.kind !== "path" || !target.absolutePath || !CHANGES_CONTENT.has(target.action ?? "") || owned.has(target.raw)) continue;
+    written.push(await fileIdentity(target.absolutePath));
+  }
+  return written;
+}
+
+async function fileIdentity(path: string): Promise<string> {
+  try {
+    return join(await realpath(dirname(path)), basename(path));
+  } catch {
+    return path;
+  }
+}
+
+function writtenThenRun(rawPath: string): string {
+  return `This call writes '${redactSensitiveText(rawPath)}' and then runs it, so GuardMe cannot inspect what will run. Write the file in one call and run it in the next.`;
+}
+
+async function writtenBeforeRun(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  request: PolicyRequest,
+  script: LocalScriptExecution,
+  visited: Set<string>,
+): Promise<ToolCallBlockResult | undefined> {
+  if (!codeOf(visited).written.has(await fileIdentity(codeFilePath(request, script.rawPath)))) return undefined;
+  return uninspectableScriptBlock(state, ctx, request, script, script.rawPath, writtenThenRun(script.rawPath));
+}
+
+async function carriedCommandRequests(request: PolicyRequest, homeDir: string | undefined): Promise<readonly PolicyRequest[]> {
+  const command = request.command ?? "";
+  const words = extractCommandWords(command);
+  const carried = carriedCommandsOf(words);
+  if (carried.length === 0) return [];
+  const options = { cwd: request.cwd, ...(homeDir ? { homeDir } : {}), ...(request.shellDirectory ? { baseDirectory: request.shellDirectory } : {}) };
+  const requests: PolicyRequest[] = [];
+  const seen = new Set<string>();
+  for (const { text, segmentId } of carried) {
+    for (const folder of segmentFolders(words, segmentId, options)) {
+      if (seen.has(`${folder}\0${text}`)) continue;
+      seen.add(`${folder}\0${text}`);
+      const mapped = await mapShellToolCallToPolicyRequest({ toolName: "bash", input: { command: text } }, request.cwd, homeDir, folder, request.originalCommand ?? command, request.links ?? []);
+      if ("request" in mapped) requests.push({ ...mapped.request, toolName: request.toolName });
+    }
+  }
+  return requests;
+}
+
+async function inspectScriptsOfCommand(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  request: PolicyRequest,
+  written: readonly string[],
+): Promise<ToolCallBlockResult | undefined> {
   if (!request.command) {
     return undefined;
   }
 
+  const { command } = request;
   const approvedSegments = new Set<string>();
-  for (const script of detectLocalScriptExecutions(request.command, request.nativeExecutables)) {
-    const blockResult = await inspectLocalScriptBeforeExecution(state, ctx, request, script, new Set(), approvedSegments);
+  const call = new Set<string>();
+  for (const path of written) codeOf(call).written.add(path);
+  for (const { placed, script } of written.length > 0 ? detectLocalScriptExecutions(command).flatMap((found) => whereScriptStarts(request, command, found, state.homeDir)) : []) {
+    const writtenBlock = await writtenBeforeRun(state, ctx, placed, script, call);
+    if (writtenBlock) {
+      return writtenBlock;
+    }
+  }
+  for (const { placed, script } of detectLocalScriptExecutions(command, request.nativeExecutables).flatMap((found) => whereScriptStarts(request, command, found, state.homeDir))) {
+    const blockResult = await inspectLocalScriptBeforeExecution(state, ctx, placed, script, scriptsStartedFrom(call, false), approvedSegments);
     if (blockResult) {
       return blockResult;
     }
   }
 
-  for (const execution of detectInterpreterScriptExecutions(request.command)) {
-    const blockResult = await inspectInterpreterScriptBeforeExecution(state, ctx, request, execution);
+  return inspectCodeOfCommand(state, ctx, request, command, call);
+}
+
+async function inspectCodeOfCommand(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  request: PolicyRequest,
+  command: string,
+  visited: Set<string>,
+  nested = false,
+): Promise<ToolCallBlockResult | undefined> {
+  for (const { placed, script } of detectInterpreterScriptExecutions(command).flatMap((found) => whereScriptStarts(request, command, found, state.homeDir))) {
+    const blockResult = await inspectInterpreterScriptBeforeExecution(state, ctx, placed, script, visited, nested);
     if (blockResult) {
       return blockResult;
     }
   }
 
-  for (const script of detectPackageScriptExecutions(request.command)) {
-    const blockResult = await inspectPackageScriptBeforeExecution(state, ctx, request, script);
+  for (const { segmentId, code, invocation, language } of detectInlineInterpreterPrograms(command)) {
+    if (nested && !firstVisit(visited, `inline\0${request.shellDirectory ?? ""}\0${language}\0${code}`)) continue;
+    const script: LocalScriptExecution = { segmentId, rawPath: INLINE_CODE_LABEL, invocation, shellHint: false, via: "direct" };
+    const blockResult = await evaluateInterpreterAnalysis(state, ctx, request, script, analyzeInterpreterScript(code, language, INLINE_CODE_LABEL), scriptsStartedFrom(visited, nested));
+    if (blockResult) {
+      return blockResult;
+    }
+  }
+
+  for (const { placed, script } of detectSedScriptFiles(command).flatMap((found) => whereScriptStarts(request, command, found, state.homeDir))) {
+    const blockResult = await inspectSedScriptFile(state, ctx, placed, script, visited, nested);
+    if (blockResult) {
+      return blockResult;
+    }
+  }
+
+  for (const { placed, script } of detectAwkProgramFiles(command).flatMap((found) => whereScriptStarts(request, command, found, state.homeDir))) {
+    const blockResult = await inspectAwkProgramFile(state, ctx, placed, script, new Set(), visited, nested);
+    if (blockResult) {
+      return blockResult;
+    }
+  }
+
+  for (const { placed, script } of detectPackageScriptExecutions(command).flatMap((found) => whereScriptStarts(request, command, found, state.homeDir, found.rawPath === "package.json"))) {
+    if (nested && (script.packageManager === "node" || !firstVisit(visited, `package\0${placed.shellDirectory ?? ""}\0${script.invocation}`))) continue;
+    const blockResult = await inspectPackageScriptBeforeExecution(state, ctx, placed, script, new Set(), codeOf(visited).written);
     if (blockResult) {
       return blockResult;
     }
   }
 
   return undefined;
+}
+
+const MAX_NESTED_CODE_FILES = 500;
+interface InspectedCode {
+  readonly keys: Set<string>;
+  readonly written: Set<string>;
+  nestedFiles: number;
+}
+
+const inspectedCode = new WeakMap<Set<string>, InspectedCode>();
+
+function codeOf(visited: Set<string>): InspectedCode {
+  const known = inspectedCode.get(visited);
+  if (known) return known;
+  const fresh = { keys: new Set<string>(), written: new Set<string>(), nestedFiles: 0 };
+  inspectedCode.set(visited, fresh);
+  return fresh;
+}
+
+function scriptsStartedFrom(visited: Set<string>, nested: boolean): Set<string> {
+  if (nested) return visited;
+  const own = new Set<string>();
+  inspectedCode.set(own, codeOf(visited));
+  return own;
+}
+
+function firstVisit(visited: Set<string>, key: string): boolean {
+  const { keys } = codeOf(visited);
+  if (keys.has(key)) return false;
+  keys.add(key);
+  return true;
+}
+
+function codeFilePath(request: PolicyRequest, rawPath: string): string {
+  return resolvePath(request.shellDirectory ?? request.cwd, expandHomePrefix(rawPath));
+}
+
+function codeFileKey(request: PolicyRequest, rawPath: string): string {
+  return `file\0${codeFilePath(request, rawPath)}`;
+}
+
+async function codeFileGate(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  request: PolicyRequest,
+  script: LocalScriptExecution,
+  visited: Set<string>,
+  nested: boolean,
+): Promise<ToolCallBlockResult | "skip" | undefined> {
+  const key = codeFileKey(request, script.rawPath);
+  const code = codeOf(visited);
+  const writtenBlock = await writtenBeforeRun(state, ctx, request, script, visited);
+  if (writtenBlock) {
+    return writtenBlock;
+  }
+  if (!nested) {
+    firstVisit(visited, key);
+    return undefined;
+  }
+  if (/[$`]/u.test(script.rawPath) || !(await isRegularFile(codeFilePath(request, script.rawPath))) || !firstVisit(visited, key)) return "skip";
+  code.nestedFiles += 1;
+  if (code.nestedFiles <= MAX_NESTED_CODE_FILES) return undefined;
+  return uninspectableScriptBlock(state, ctx, request, script, script.rawPath, `Script '${script.rawPath}' is started by a script that starts more than ${MAX_NESTED_CODE_FILES} code files to inspect.`);
+}
+
+function whereScriptStarts<Script extends { readonly segmentId: number; readonly rawPath: string }>(
+  request: PolicyRequest,
+  command: string,
+  script: Script,
+  homeDir: string | undefined,
+  upward = false,
+): readonly { readonly placed: PolicyRequest; readonly script: Script }[] {
+  const options = { cwd: request.cwd, ...(homeDir ? { homeDir } : {}), ...(request.shellDirectory ? { baseDirectory: request.shellDirectory } : {}) };
+  return scriptStartFolders(extractCommandWords(command), script.segmentId, script.rawPath, options, upward)
+    .map((shellDirectory) => ({ placed: shellDirectory ? { ...request, shellDirectory } : request, script }));
 }
 
 async function inspectLocalScriptBeforeExecution(
@@ -684,6 +957,10 @@ async function inspectLocalScriptBeforeExecution(
   visitedScripts: Set<string> = new Set(),
   approvedSegments: Set<string> = new Set(),
 ): Promise<ToolCallBlockResult | undefined> {
+  const writtenBlock = await writtenBeforeRun(state, ctx, request, script, visitedScripts);
+  if (writtenBlock) {
+    return writtenBlock;
+  }
   const read = await readScriptForInspection(state, ctx, request, script);
   if ("block" in read) {
     return read.block;
@@ -691,7 +968,6 @@ async function inspectLocalScriptBeforeExecution(
   if ("skip" in read) {
     return undefined;
   }
-  // The shell directory changes how a script's relative paths resolve, so it is part of the visit.
   const visitKey = `${read.path}\0${request.shellDirectory ?? ""}`;
   if (visitedScripts.has(visitKey)) {
     return undefined;
@@ -700,13 +976,14 @@ async function inspectLocalScriptBeforeExecution(
     return uninspectableScriptBlock(state, ctx, request, script, script.rawPath, `Script '${script.rawPath}' is nested more than ${MAX_NESTED_SCRIPTS} scripts deep to inspect.`);
   }
   visitedScripts.add(visitKey);
-  // `./tool.py` runs its interpreter, not the shell: inspect it as code.
   const language = script.via === "direct" ? interpreterScriptLanguage(read.path, read.content) : undefined;
   if (language) {
+    firstVisit(visitedScripts, codeFileKey(request, script.rawPath));
     return evaluateInterpreterAnalysis(state, ctx, request, script, analyzeInterpreterScript(read.content, language, script.rawPath), visitedScripts);
   }
+  const tracedBy = scriptTracing(script.invocation, read.content);
   if (read.own && isShellScript(read.path, read.content, script.shellHint)) {
-    return evaluateShellScriptAsCommand(state, ctx, request, script, read, visitedScripts, approvedSegments);
+    return evaluateShellScriptAsCommand(state, ctx, request, script, read, visitedScripts, approvedSegments, tracedBy);
   }
   return evaluateScriptContentInspection(state, ctx, request, extractScriptCommandsFromContent({
     path: read.path,
@@ -722,13 +999,10 @@ async function inspectLocalScriptBeforeExecution(
     shellFacts: analyzeScriptShellFacts(read.content, dirname(read.path)),
     visitedScripts,
     approvedSegments,
+    ...(tracedBy ? { tracedBy } : {}),
   });
 }
 
-// A shell script of the agent's own (in the project or the session scratch folder) is judged
-// as its text typed as one command: the agent could type that text, so a stricter rule for the
-// file only costs one dialog per line (52 for one tester script in Mission's potluck run,
-// 2026-12-11). One decision covers the script; the scripts it runs are still inspected.
 async function evaluateShellScriptAsCommand(
   state: GuardMeSessionState,
   ctx: GuardedToolCallContext,
@@ -737,9 +1011,9 @@ async function evaluateShellScriptAsCommand(
   read: { readonly path: string; readonly content: string },
   visitedScripts: Set<string>,
   approvedSegments: Set<string>,
+  tracedBy: string | undefined,
 ): Promise<ToolCallBlockResult | undefined> {
   const shellFacts = analyzeScriptShellFacts(read.content, dirname(read.path));
-  // Names the script assigns once to a literal path read as that path, as in line-by-line inspection.
   const original = read.content.replace(/^#![^\n]*/u, "");
   const text = resolveScriptDirnameZero(original, dirname(read.path))
     .split("\n")
@@ -748,10 +1022,13 @@ async function evaluateShellScriptAsCommand(
   if (text.trim() === "") {
     return undefined;
   }
-  const mapped = await mapShellToolCallToPolicyRequest({ toolName: request.toolName, input: { command: text } }, request.cwd, state.homeDir, request.shellDirectory, original);
-  if ("error" in mapped) {
-    return uninspectableScriptBlock(state, ctx, request, script, script.rawPath, mapped.error);
+  const plain = await mapShellToolCallToPolicyRequest({ toolName: request.toolName, input: { command: text } }, request.cwd, state.homeDir, request.shellDirectory, original, request.links);
+  if ("error" in plain) {
+    return uninspectableScriptBlock(state, ctx, request, script, script.rawPath, plain.error);
   }
+  const traced = tracedBy ? withoutSecretPrint(plain.commandClassification, text, tracedBy) : plain.commandClassification;
+  const mapped = traced === plain.commandClassification ? plain : { request: { ...plain.request, riskHint: traced.risk }, commandClassification: traced };
+  for (const path of await contentWrites(request, mapped.request.command ?? text, state.homeDir, mapped.request.targets)) codeOf(visitedScripts).written.add(path);
   const decision = evaluatePolicyRequest({
     policy: state.config.config,
     request: mapped.request,
@@ -778,6 +1055,10 @@ async function evaluateShellScriptAsCommand(
     if (nestedBlock) {
       return nestedBlock;
     }
+    const startedBlock = await inspectScriptsStartedBy(state, ctx, request, text, visitedScripts, approvedSegments);
+    if (startedBlock) {
+      return startedBlock;
+    }
   }
   const handled = await handleEvaluatedDecision(state, ctx, mapped, decision, {
     entries: approvedSegments,
@@ -786,10 +1067,6 @@ async function evaluateShellScriptAsCommand(
   return handled ? block(`GuardMe blocked local script ${script.rawPath} before execution.\n\n${handled.reason}`) : undefined;
 }
 
-// Scripts run by an inspected script (`./hello.sh` inside tests/test_hello.sh)
-// pass the command check as in-project script runs, so their own content is
-// inspected here. Revisits are skipped, and a chain deeper than this fails
-// closed.
 const MAX_NESTED_SCRIPTS = 16;
 
 type ScriptReadResult =
@@ -797,8 +1074,6 @@ type ScriptReadResult =
   | { readonly block: ToolCallBlockResult }
   | { readonly skip: true };
 
-// Resolves, permission-checks and reads a script before it runs. A script
-// that cannot be resolved or read fails closed through the uninspectable path.
 async function readScriptForInspection(
   state: GuardMeSessionState,
   ctx: GuardedToolCallContext,
@@ -836,7 +1111,6 @@ async function readScriptForInspection(
     return { block: await uninspectableScriptBlock(state, ctx, request, script, scriptTarget.raw, content.error) };
   }
   const path = scriptTarget.canonicalPath ?? scriptTarget.absolutePath ?? script.rawPath;
-  // The agent's own files: the project and the session scratch folder.
   const own = scriptTarget.isInsideProject === true || (request.scratchRoots ?? []).some((root) => isPathInside(root, path));
   return { content: content.content, path, own };
 }
@@ -858,6 +1132,96 @@ async function uninspectableScriptBlock(
   return (await handlePolicyDecision(state, ctx, synthetic, decision)) ?? block(reason);
 }
 
+async function inspectSedScriptFile(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  request: PolicyRequest,
+  script: LocalScriptExecution,
+  visited: Set<string>,
+  nested: boolean,
+): Promise<ToolCallBlockResult | undefined> {
+  const gate = await codeFileGate(state, ctx, request, script, visited, nested);
+  if (gate) {
+    return gate === "skip" ? undefined : gate;
+  }
+  const read = await readScriptForInspection(state, ctx, request, script);
+  if ("block" in read) {
+    return read.block;
+  }
+  if ("skip" in read) {
+    return undefined;
+  }
+  const lines = read.content.split("\n");
+  const lineOf = (text: string) => Math.max(1, lines.findIndex((line) => line.includes(text)) + 1);
+  const previewOf = (line: number) => (lines[line - 1] ?? "").trim().slice(0, 160);
+  const effects = readSedScript(read.content);
+  const finding = (reason: string, marker: string) => ({ severity: "dangerous" as const, reason: reason.replace(/\.$/u, ""), line: 1, preview: previewOf(1), marker });
+  const access = (path: string, action: "read" | "write") => ({ path, action, line: lineOf(path), preview: previewOf(lineOf(path)) });
+  return evaluateInterpreterAnalysis(state, ctx, request, script, {
+    findings: [
+      ...(effects.runsInput ? [finding(SED_RUNS_INPUT_REASON, "sed-runs-input")] : []),
+      ...(effects.unknown ? [finding(SED_UNKNOWN_REASON, "sed-unknown")] : []),
+    ],
+    commands: effects.commands.map((command) => extractedCommand(command, lineOf(command), script.rawPath)),
+    pathAccesses: [...effects.writes.map((path) => access(path, "write")), ...effects.reads.map((path) => access(path, "read"))],
+    relativeAccesses: [],
+  }, scriptsStartedFrom(visited, nested));
+}
+
+const MAX_AWK_INCLUDES = 16;
+
+async function inspectAwkProgramFile(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  request: PolicyRequest,
+  script: LocalScriptExecution,
+  included: Set<string>,
+  visited: Set<string>,
+  nested: boolean,
+): Promise<ToolCallBlockResult | undefined> {
+  const gate = await codeFileGate(state, ctx, request, script, visited, nested);
+  if (gate) {
+    return gate === "skip" ? undefined : gate;
+  }
+  const read = await readScriptForInspection(state, ctx, request, script);
+  if ("block" in read) {
+    return read.block;
+  }
+  if ("skip" in read || included.has(read.path)) {
+    return undefined;
+  }
+  included.add(read.path);
+  const lines = read.content.split("\n");
+  const lineOf = (text: string) => Math.max(1, lines.findIndex((line) => line.includes(text)) + 1);
+  const previewOf = (line: number) => (lines[line - 1] ?? "").trim().slice(0, 160);
+  const effects = readAwkProgram(read.content);
+  const environment = lines.findIndex((line) => /\bENVIRON\b/u.test(line)) + 1;
+  const tooDeep = effects.includes.length > 0 && included.size >= MAX_AWK_INCLUDES;
+  const blockResult = await evaluateInterpreterAnalysis(state, ctx, request, script, {
+    findings: [
+      ...(environment > 0 ? [{ severity: "hard" as const, reason: "This awk program reads the process environment ('ENVIRON'), which may contain secrets", line: environment, preview: previewOf(environment), marker: "awk-environment" }] : []),
+      ...(effects.unknown || tooDeep ? [{ severity: "dangerous" as const, reason: (effects.unknown ?? AWK_UNREAD_CODE).replace(/\.$/u, ""), line: 1, preview: previewOf(1), marker: "awk-unknown" }] : []),
+    ],
+    commands: effects.commands.map((command) => extractedCommand(command, lineOf(command), script.rawPath)),
+    pathAccesses: [
+      ...effects.writes.map((path) => ({ path, action: "write" as const, line: lineOf(path), preview: previewOf(lineOf(path)) })),
+      ...effects.reads.map((path) => ({ path, action: "read" as const, line: lineOf(path), preview: previewOf(lineOf(path)) })),
+    ],
+    relativeAccesses: [],
+  }, scriptsStartedFrom(visited, nested));
+  if (blockResult || tooDeep) {
+    return blockResult;
+  }
+  for (const rawPath of effects.includes) {
+    const includedBlock = await inspectAwkProgramFile(state, ctx, request, { ...script, rawPath }, included, visited, nested);
+    if (includedBlock) {
+      return includedBlock;
+    }
+  }
+  return undefined;
+}
+
+const INLINE_CODE_LABEL = "inline code";
 const MAX_GLOB_SCRIPT_FILES = 500;
 const SCRIPT_GLOB_CHARACTERS = /[*?[{]/u;
 
@@ -866,18 +1230,19 @@ async function inspectInterpreterScriptBeforeExecution(
   ctx: GuardedToolCallContext,
   request: PolicyRequest,
   execution: InterpreterScriptExecution,
+  visited: Set<string>,
+  nested: boolean,
 ): Promise<ToolCallBlockResult | undefined> {
   if (!SCRIPT_GLOB_CHARACTERS.test(execution.rawPath)) {
-    return inspectInterpreterScriptFile(state, ctx, request, execution);
+    return inspectInterpreterScriptFile(state, ctx, request, execution, visited, nested);
   }
-  // `node --test test/*.test.mjs`: the shell expands the glob, so every match runs.
-  const matches = await expandScriptGlob(execution.rawPath, request.cwd);
+  const matches = await expandGlob(execution.rawPath, request.shellDirectory ?? request.cwd, MAX_GLOB_SCRIPT_FILES);
   if (matches.length > MAX_GLOB_SCRIPT_FILES) {
     const script: LocalScriptExecution = { segmentId: execution.segmentId, rawPath: execution.rawPath, invocation: execution.invocation, shellHint: false, via: "direct" };
     return uninspectableScriptBlock(state, ctx, request, script, execution.rawPath, `Script glob '${execution.rawPath}' matches more than ${MAX_GLOB_SCRIPT_FILES} files to inspect.`);
   }
   for (const rawPath of matches) {
-    const blockResult = await inspectInterpreterScriptFile(state, ctx, request, { ...execution, rawPath });
+    const blockResult = await inspectInterpreterScriptFile(state, ctx, request, { ...execution, rawPath }, visited, nested);
     if (blockResult) {
       return blockResult;
     }
@@ -885,29 +1250,20 @@ async function inspectInterpreterScriptBeforeExecution(
   return undefined;
 }
 
-async function expandScriptGlob(pattern: string, cwd: string): Promise<readonly string[]> {
-  const matches: string[] = [];
-  try {
-    for await (const match of glob(pattern, { cwd })) {
-      matches.push(match);
-      if (matches.length > MAX_GLOB_SCRIPT_FILES) {
-        break;
-      }
-    }
-  } catch {
-    return [];
-  }
-  return matches;
-}
-
 async function inspectInterpreterScriptFile(
   state: GuardMeSessionState,
   ctx: GuardedToolCallContext,
   request: PolicyRequest,
   execution: InterpreterScriptExecution,
+  visited: Set<string>,
+  nested: boolean,
 ): Promise<ToolCallBlockResult | undefined> {
-  const rawPath = await resolveInterpreterScriptPath(execution, request.cwd);
+  const rawPath = await resolveInterpreterScriptPath(execution, request.shellDirectory ?? request.cwd);
   const script: LocalScriptExecution = { segmentId: execution.segmentId, rawPath, invocation: execution.invocation, shellHint: false, via: "direct" };
+  const gate = await codeFileGate(state, ctx, request, script, visited, nested);
+  if (gate) {
+    return gate === "skip" ? undefined : gate;
+  }
   const read = await readScriptForInspection(state, ctx, request, script);
   if ("block" in read) {
     return read.block;
@@ -915,13 +1271,11 @@ async function inspectInterpreterScriptFile(
   if ("skip" in read) {
     return undefined;
   }
-  return evaluateInterpreterAnalysis(state, ctx, request, script, analyzeInterpreterScript(read.content, execution.language, rawPath));
+  return evaluateInterpreterAnalysis(state, ctx, request, script, analyzeInterpreterScript(read.content, execution.language, rawPath), scriptsStartedFrom(visited, nested));
 }
 
 const NODE_RESOLUTION_SUFFIXES = ["", ".js", ".mjs", ".cjs", ".ts", "/index.js", "/index.mjs", "/index.ts"];
 
-// `node server` and `node .` resolve like require(); try the same suffixes so
-// the file that will run is the one inspected.
 async function resolveInterpreterScriptPath(execution: InterpreterScriptExecution, cwd: string): Promise<string> {
   if (execution.language !== "javascript") {
     return execution.rawPath;
@@ -954,7 +1308,7 @@ async function evaluateInterpreterAnalysis(
   request: PolicyRequest,
   script: LocalScriptExecution,
   analysis: InterpreterScriptAnalysis,
-  visitedScripts: Set<string> = new Set(),
+  visitedScripts: Set<string>,
 ): Promise<ToolCallBlockResult | undefined> {
   const findings = [...analysis.findings].sort((a, b) => (FINDING_SEVERITY_ORDER[a.severity] ?? 1) - (FINDING_SEVERITY_ORDER[b.severity] ?? 1));
   for (const found of findings) {
@@ -983,6 +1337,36 @@ async function evaluateInterpreterAnalysis(
       return accessBlock;
     }
   }
+  for (const access of request.links?.length ? analysis.relativeAccesses : []) {
+    const linkedBlock = await evaluateLinkedCodePath(state, ctx, request, script, access);
+    if (linkedBlock) {
+      return linkedBlock;
+    }
+  }
+  return undefined;
+}
+
+async function evaluateLinkedCodePath(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  request: PolicyRequest,
+  script: LocalScriptExecution,
+  access: InterpreterScriptAnalysis["relativeAccesses"][number],
+): Promise<ToolCallBlockResult | undefined> {
+  const base = request.shellDirectory ?? request.cwd;
+  const follow = linkFollower(request.links ?? []);
+  const use: LinkUse = REMOVAL_ACTIONS.has(access.action) && !access.path.endsWith("/") ? { users: [] } : {};
+  const typed = resolvePath(base, access.path);
+  const unread = await follow.unread(typed, use);
+  if (unread) {
+    return uninspectableScriptBlock(state, ctx, request, script, access.path, unreadLinkReason(access.path, unread, base));
+  }
+  for (const { place } of await follow.places(typed, use)) {
+    const block = isControlPath(place, access.action) ? await evaluateInterpreterPathAccess(state, ctx, request, script, { ...access, path: place }) : undefined;
+    if (block) {
+      return block;
+    }
+  }
   return undefined;
 }
 
@@ -993,7 +1377,7 @@ async function evaluateInterpreterPathAccess(
   script: LocalScriptExecution,
   access: InterpreterScriptAnalysis["pathAccesses"][number],
 ): Promise<ToolCallBlockResult | undefined> {
-  const normalized = await normalizeTargets([access.path], request.cwd, state.homeDir, true);
+  const normalized = await normalizeTargets([access.path], request.cwd, state.homeDir, true, request.shellDirectory);
   if ("error" in normalized) {
     return uninspectableScriptBlock(state, ctx, request, script, access.path, normalized.error);
   }
@@ -1001,11 +1385,20 @@ async function evaluateInterpreterPathAccess(
   if (!target) {
     return undefined;
   }
+  const use: LinkUse = REMOVAL_ACTIONS.has(access.action) && !access.path.endsWith("/") ? { users: [] } : {};
+  const follow = request.links?.length && target.absolutePath !== undefined ? linkFollower(request.links) : undefined;
+  const unread = access.action === "read" ? undefined : await follow?.unread(target.absolutePath ?? "", use);
+  if (unread) {
+    return uninspectableScriptBlock(state, ctx, request, script, access.path, unreadLinkReason(access.path, unread, request.shellDirectory ?? request.cwd));
+  }
+  const places = (await follow?.places(target.absolutePath ?? "", use) ?? []).map(({ place }) => place);
+  const placed = await normalizeTargets(places, request.cwd, state.homeDir);
+  const behind = "targets" in placed ? placed.targets : [];
   const pathRequest: PolicyRequest = {
     toolName: request.toolName,
     action: access.action,
     cwd: request.cwd,
-    targets: [{ ...target, action: access.action }],
+    targets: [{ ...target, action: access.action }, ...behind.map((placed) => ({ ...placed, raw: target.raw, action: access.action, fromEnteredFolder: true as const }))],
     fingerprintSeed: `interpreter-script-path:${script.rawPath}:${access.line}:${access.path}`,
     reasonCode: "script-content-denied",
   };
@@ -1045,11 +1438,9 @@ async function evaluateScriptContentInspection(
   }
 
   let shellDirectory = parentRequest.shellDirectory;
-  const commands = inspection.commands.some(({ context }) => context === "heredoc-shell")
-    ? [...inspection.commands].sort((a, b) => a.lineStart - b.lineStart)
-    : inspection.commands;
-  for (const command of commands) {
-    const derived = await scriptCommandPolicyRequest(parentRequest, command, source, state.homeDir, shellDirectory);
+  let links = parentRequest.links ?? [];
+  for (const command of scriptInspectionOrder(inspection.commands)) {
+    const derived = await scriptCommandPolicyRequest(parentRequest, command, source, state.homeDir, shellDirectory, links);
     if ("error" in derived) {
       if (source.nestedScriptsOnly) {
         continue;
@@ -1069,9 +1460,17 @@ async function evaluateScriptContentInspection(
       return nestedBlock;
     }
     shellDirectory = trackedDirectoryChange(command, derived.request, source.shellFacts) ?? shellDirectory;
+    links = derived.request.links ?? links;
   }
 
   return undefined;
+}
+
+function scriptInspectionOrder(commands: ScriptContentExtractionResult["commands"]): ScriptContentExtractionResult["commands"] {
+  if (!commands.some(({ context }) => context === "heredoc-shell")) return commands;
+  const ordered = [...commands];
+  ordered.sort((a, b) => a.lineStart - b.lineStart);
+  return ordered;
 }
 
 async function handleUninspectableScriptContent(
@@ -1108,7 +1507,6 @@ async function scriptLineBlock(
     if (nested) return nested;
   }
   if (!decision) return undefined;
-  // Package scripts may run tools without an allow rule, but not a shell or interpreter fed piped or downloaded code.
   if (source.allowCommandDefaultDeny && isCommandDefaultDenyDecision(decision) && !runsCodeFromInput(derived.request.command ?? "")) {
     return "skip";
   }
@@ -1116,17 +1514,12 @@ async function scriptLineBlock(
   const approvals = { entries: source.approvedSegments };
   let handled = await handleScriptCommandDecision(state, ctx, derived.request, asked, approvals);
   if (!handled && isInspectionReview(asked)) {
-    // Fresh consent satisfies the input check, not any separate danger or path check.
     const ordinary = ordinaryDecisionAfterReview(state, derived, source.allowCommandDefaultDeny);
     handled = await handleScriptCommandDecision(state, ctx, derived.request, ordinary, approvals);
   }
   return handled ? block(formatScriptContentBlockReason(source.sourceKind, source.sourcePath, command, handled.reason)) : undefined;
 }
 
-// A segment's first sighting is coached and only its retry asks the user. Once the user has
-// approved a segment of this tool call they are at the dialog, so the next unknown segment asks at
-// once: coaching each one costs the agent a rerun of the whole script per segment. Agent approval
-// mode keeps its own first-attempt rule.
 function askNowAfterAnApproval(
   state: GuardMeSessionState,
   derived: ClassifiedShellRequest,
@@ -1144,7 +1537,6 @@ function askNowAfterAnApproval(
   }, decision);
 }
 
-// Repeated segments ask once per call; whole-script consent also binds the selected file and argv.
 async function handleScriptCommandDecision(
   state: GuardMeSessionState,
   ctx: GuardedToolCallContext,
@@ -1167,9 +1559,6 @@ async function handleScriptCommandDecision(
   return handled;
 }
 
-// A `cd <path>` alone on a top-level line of an inspected shell script moves
-// the shell directory for the lines after it. A `cd` inside a block, in a
-// compound line, or to a path that does not exist leaves it unchanged.
 function trackedDirectoryChange(command: ExtractedScriptCommand, request: PolicyRequest, facts: ScriptShellFacts | undefined): string | undefined {
   if (!facts?.topLevelLines.has(command.lineStart) || command.lineStart !== command.lineEnd) {
     return undefined;
@@ -1185,7 +1574,6 @@ function trackedDirectoryChange(command: ExtractedScriptCommand, request: Policy
   if (!target?.exists) {
     return undefined;
   }
-  // Keep project directories under cwd as given, so they compare with the (possibly symlinked) project root.
   return target.isInsideProject && target.projectRelativePath !== undefined ? resolvePath(request.cwd, target.projectRelativePath) : target.canonicalPath ?? target.absolutePath;
 }
 
@@ -1200,11 +1588,28 @@ async function inspectNestedLocalScripts(
   if (!command || !source.visitedScripts) {
     return undefined;
   }
-  const nestedRequest = shellDirectory ? { ...parentRequest, shellDirectory } : parentRequest;
-  for (const script of detectLocalScriptExecutions(command)) {
-    const blockResult = await inspectLocalScriptBeforeExecution(state, ctx, nestedRequest, script, source.visitedScripts, source.approvedSegments);
-    if (blockResult) {
-      return blockResult;
+  return inspectScriptsStartedBy(state, ctx, shellDirectory ? { ...parentRequest, shellDirectory } : parentRequest, command, source.visitedScripts, source.approvedSegments);
+}
+
+async function inspectScriptsStartedBy(
+  state: GuardMeSessionState,
+  ctx: GuardedToolCallContext,
+  request: PolicyRequest,
+  command: string,
+  visitedScripts: Set<string>,
+  approvedSegments?: Set<string>,
+): Promise<ToolCallBlockResult | undefined> {
+  const words = extractCommandWords(command);
+  for (const text of [command, ...carriedCommandTexts(words.segments, words.idleWords)]) {
+    for (const { placed, script } of detectLocalScriptExecutions(text).flatMap((found) => whereScriptStarts(request, text, found, state.homeDir))) {
+      const blockResult = await inspectLocalScriptBeforeExecution(state, ctx, placed, script, visitedScripts, approvedSegments);
+      if (blockResult) {
+        return blockResult;
+      }
+    }
+    const codeBlock = await inspectCodeOfCommand(state, ctx, request, text, visitedScripts, true);
+    if (codeBlock) {
+      return codeBlock;
     }
   }
   return undefined;
@@ -1373,14 +1778,13 @@ async function inspectPackageScriptBeforeExecution(
   request: PolicyRequest,
   script: PackageScriptExecution,
   visitedScripts: Set<string> = new Set(),
+  written?: ReadonlySet<string>,
 ): Promise<ToolCallBlockResult | undefined> {
   if (script.packageManager !== "node") {
-    const result = await inspectPackageScriptAt(state, ctx, request, script, visitedScripts);
+    const result = await inspectPackageScriptAt(state, ctx, request, script, visitedScripts, request.shellDirectory, written);
     return result === "missing" ? undefined : result;
   }
 
-  // Node searches from its working directory up to the nearest package.json.
-  // Don't inspect an unrelated manifest if the call changes directories dynamically.
   if (script.changesDirectory || request.targets.some((target) => target.kind === "path" && target.directoryChange)) {
     return block("GuardMe cannot bind node --run to a package.json when the command changes directories. Run it from the intended working directory.");
   }
@@ -1393,7 +1797,7 @@ async function inspectPackageScriptBeforeExecution(
     return block(`GuardMe could not resolve the working directory for node --run: ${formatPathResolutionError(error)}.`);
   }
   while (isPathInside(project, directory)) {
-    const result = await inspectPackageScriptAt(state, ctx, request, script, visitedScripts, directory);
+    const result = await inspectPackageScriptAt(state, ctx, request, script, visitedScripts, directory, written);
     if (result !== "missing") return result;
     if (directory === project) break;
     directory = dirname(directory);
@@ -1408,6 +1812,7 @@ async function inspectPackageScriptAt(
   script: PackageScriptExecution,
   visitedScripts: Set<string>,
   directory?: string,
+  written?: ReadonlySet<string>,
 ): Promise<ToolCallBlockResult | "missing" | undefined> {
   const normalized = await normalizeTargets([script.rawPath], request.cwd, state.homeDir, true, directory);
   if ("error" in normalized) {
@@ -1422,9 +1827,13 @@ async function inspectPackageScriptAt(
 
   const packageJsonTarget = normalized.targets[0];
   if (!packageJsonTarget) return "missing";
+  if (written?.has(await fileIdentity(packageJsonTarget.absolutePath ?? packageJsonTarget.raw))) {
+    const reason = writtenThenRun(packageJsonTarget.raw);
+    const synthetic = packageScriptUninspectableRequest(request, script, packageJsonTarget.raw, reason);
+    const decision = evaluatePolicyRequest({ policy: state.config.config, request: synthetic, warnedFingerprints: currentWarnedFingerprints(state) });
+    return (await handlePolicyDecision(state, ctx, synthetic, decision)) ?? block(reason);
+  }
 
-  // Package scripts run in their package directory while GuardMe resolves their
-  // paths against this project, so a package outside it keeps the boundary like cd.
   const readRequest: PolicyRequest = {
     toolName: request.toolName,
     action: "read",
@@ -1528,7 +1937,6 @@ function packageScriptInspection(
     return inspection;
   }
 
-  // Unlike npm, Node does not run pre/post lifecycle scripts.
   const { scriptName, packageManager } = script;
   const scriptNames = packageManager === "node" ? new Set([scriptName]) : packageScriptNames(scriptName);
   const commands = inspection.commands.filter((command) => {
@@ -1554,11 +1962,14 @@ async function scriptCommandPolicyRequest(
   source: ScriptInspectionSource,
   homeDir: string | undefined,
   shellDirectory?: string,
+  outerLinks: readonly MadeLink[] = parentRequest.links ?? [],
 ): Promise<ClassifiedShellRequest | { readonly error: string }> {
   const dirnameResolved = source.scriptDirectory ? resolveScriptDirnameZero(command.command, source.scriptDirectory) : command.command;
-  const commandText = source.shellFacts ? substituteResolvedVariables(dirnameResolved, command.lineStart, source.shellFacts.variables) : dirnameResolved;
-  const commandClassification = classifyShellWithProvenance(commandText, command.command);
-  const targets = await shellCommandTargets(commandClassification, parentRequest.cwd, homeDir, shellDirectory);
+  const resolved = hideChangedHome(source.shellFacts ? substituteResolvedVariables(dirnameResolved, command.lineStart, source.shellFacts.variables) : dirnameResolved);
+  const { command: commandText, error } = shellDirectory && command.context === "package-json-script" && startsPlainShell()
+    ? await writeOutReadPatterns(resolved, shellDirectory, homeDir) : { command: resolved };
+  const commandClassification = withoutSecretPrint(classifyShellWithProvenance(commandText, command.command), command.command, source.tracedBy);
+  const targets = error ? { error } : await shellCommandTargets(commandClassification, parentRequest.cwd, homeDir, shellDirectory, outerLinks);
   const classified = "error" in targets ? unresolvedShellPath(commandClassification, targets.error) : commandClassification;
   return {
     request: {
@@ -1571,6 +1982,7 @@ async function scriptCommandPolicyRequest(
         ...("error" in targets ? [] : targets.targets),
         { kind: "tool", raw: `${source.sourceKind}:${source.sourcePath ?? source.snippetLabel}:${command.lineStart}:${command.preview}` },
       ],
+      ...("error" in targets ? {} : { shellArguments: targets.shellArguments }),
       riskHint: commandClassification.risk,
       fingerprintSeed: `${source.sourceKind}:${source.sourcePath ?? source.snippetLabel}:${command.context}:${command.lineStart}:${command.normalizedCommand}`,
       reasonCode: "script-content-denied",
@@ -1580,6 +1992,7 @@ async function scriptCommandPolicyRequest(
       requiresExactCommandAllow: source.exactCommandAllow ?? true,
       ...(parentRequest.scratchRoots ? { scratchRoots: parentRequest.scratchRoots } : {}),
       ...(shellDirectory ? { shellDirectory } : {}),
+      ...(!("error" in targets) && targets.links.length > 0 ? { links: targets.links } : outerLinks.length > 0 ? { links: outerLinks } : {}),
     },
     commandClassification: classified,
   };
@@ -1720,9 +2133,7 @@ export async function persistApprovalRuleIfRequested(
   };
 }
 
-/** Picks up a rule another agent or the user saved while this session runs. */
 async function reloadPolicyIfChanged(state: GuardMeSessionState): Promise<GuardMeSessionState> {
-  // No signature: the state was not loaded from the policy files (tests).
   if (state.config.signature === undefined || (await policyFilesSignature(state.config.paths)) === state.config.signature) {
     return state;
   }
@@ -1962,8 +2373,6 @@ function toolContractToAction(contract: GuardedToolContract): PolicyAction {
   return "read";
 }
 
-// A custom tool mapped onto a contract (guardedTools) that names no path works on the
-// project, as find, ls and grep do: checked against its root rather than refused.
 function extractToolPathValues(contract: GuardedToolContract, input: unknown, mapped = false): readonly string[] {
   const record = isRecord(input) ? input : {};
   const candidates: string[] = [];
@@ -1989,17 +2398,13 @@ function extractToolPathValues(contract: GuardedToolContract, input: unknown, ma
   return [...new Set(candidates)];
 }
 
-// Use access provenance from classification, not executable-segment membership:
-// wrappers and groups can redirect a path that another segment only reads.
-// Keep every action for that path, and scan protected descendants only for
-// delete/move/rename accesses. Legacy targets without provenance stay conservative
-// by falling back to the command's primary action.
 async function shellCommandTargets(
   commandClassification: ReturnType<typeof classifyShellCommand>,
   cwd: string,
   homeDir: string | undefined,
   baseDirectory?: string,
-): Promise<{ readonly targets: readonly PathTarget[] } | { readonly error: string }> {
+  outerLinks: readonly MadeLink[] = [],
+): Promise<ShellCommandTargets | { readonly error: string }> {
   if (commandClassification.pathAccesses.some(({ unresolvedRedirect }) => unresolvedRedirect)) {
     return { error: UNRESOLVED_REDIRECT_REASON };
   }
@@ -2007,26 +2412,455 @@ async function shellCommandTargets(
   if ("error" in normalized) {
     return normalized;
   }
-  const segments = extractExecutableCommandSegments(commandClassification.rawCommand);
+  const words = extractCommandWords(commandClassification.rawCommand);
+  const options = { cwd, shellExpansion: true, ...(homeDir ? { homeDir } : {}), ...(baseDirectory ? { baseDirectory } : {}) };
+  const named = await shellArguments(words, options);
+  if (!named) {
+    return { error: "GuardMe cannot check this many names from this many folders in one call. Change the folder in fewer steps, or run the commands in separate calls." };
+  }
   const targets: PathTarget[] = [];
-  for (const target of normalized.targets) {
+  for (const target of [...normalized.targets, ...await namesInEnteredFolders(words, commandClassification.pathAccesses, options)]) {
     const accesses = commandClassification.pathAccesses.filter((access) => access.rawPath === target.raw);
     const actions = new Set(accesses.map((access) => access.action));
-    // Only a path every access merely tests may skip the outside-project gate.
     const existenceCheck = accesses.length > 0 && accesses.every((access) => access.existenceOnly);
     const directoryChange = accesses.some((access) => access.directoryChange);
     const marked = { ...target, ...(existenceCheck ? { existenceCheck: true } : {}), ...(directoryChange ? { directoryChange: true } : {}) };
     targets.push(...(actions.size > 0 ? [...actions].map((action) => ({ ...marked, action })) : [marked]));
   }
+  await putLoopValues(commandClassification.rawCommand, words, targets, options);
+  let made = await linksOfCall(commandClassification, words, targets, options, outerLinks);
+  const first = await targetsBehindLinks(commandClassification, words, targets, made, options);
+  if (first.unread) {
+    return { error: unreadLinkReason(first.unread.raw, first.unread.link, baseDirectory ?? cwd) };
+  }
+  let behind = first.targets;
+  let reach = await reachedPaths(commandClassification, words, [...targets, ...behind], named, options, made);
+  if (reach.links.length > 0) {
+    made = { ...made, links: [...made.links, ...reach.links] };
+    const again = (await targetsBehindLinks(commandClassification, words, targets, made, options)).targets;
+    if (again.length > behind.length) {
+      behind = again;
+      reach = await reachedPaths(commandClassification, words, [...targets, ...behind], named, options, made);
+    }
+  }
+  targets.push(...behind);
   const mutationTargets = await protectedMutationDescendantTargets(commandClassification.primaryAction, targets);
-  const searchTargets = await outsideSearchTargets(targets, recursiveSearchRoots(segments));
-  return { targets: [...searchTargets.targets, ...protectedShellDiscoveryTargets(segments), ...mutationTargets, ...searchTargets.descendants] };
+  const searchTargets = await outsideSearchTargets(targets, recursiveSearchRoots(words.segments));
+  return {
+    targets: [...searchTargets.targets, ...protectedShellDiscoveryTargets(words.segments), ...mutationTargets, ...searchTargets.descendants],
+    shellArguments: named,
+    ...reach,
+    links: made.links,
+  };
 }
 
-/**
- * Marks recursive content roots. For ordinary outside-project roots, keep
- * the existing bounded discovery scan and its separate approval gate.
- */
+const LOOP_NAME = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/gu;
+const PLAIN_LOOP_VALUE = /^[\w@%+=:,./-]+$/u;
+const QUOTED_LOOP_VALUE = /^(?!-)[^\0-\u001f\u007f$`]+$/u;
+const MAX_LOOP_PATHS = 256;
+
+async function putLoopValues(command: string, words: ReturnType<typeof extractCommandWords>, targets: PathTarget[], options: ShellPathOptions): Promise<void> {
+  if (!targets.some(({ raw }) => raw.includes("$"))) return;
+  const lists = new Map<string, ShellLoopList[]>();
+  for (const loop of shellLoopLists(command)) {
+    if (!Object.hasOwn(process.env, loop.name)) lists.set(loop.name, [...(lists.get(loop.name) ?? []), loop]);
+  }
+  if (lists.size === 0) return;
+  const uses = words.segments.flatMap(({ sourceKind, invocation }) =>
+    [...invocation.words, ...invocation.redirects.map(({ target }) => target)].map(({ value, start, end }) => ({
+      value, sameShell: sourceKind !== "shell-wrapper",
+      isQuoted: (sourceKind === "top-level" || sourceKind === "pipeline") && /^"[^"\\`]*"$/u.test(command.slice(start, end)),
+    })));
+  const isReadBefore = (name: string) => {
+    const first = Math.min(...(lists.get(name) ?? []).map(({ start }) => start));
+    return new RegExp(String.raw`\$(?:\{${name}|${name})(?!\w)`, "u").test(command.slice(0, first));
+  };
+  const isSetBefore = (raw: string, names: readonly string[]) => {
+    const found = uses.filter(({ value }) => value === raw);
+    return found.length > 0 && found.every(({ sameShell }) => sameShell) && !names.some(isReadBefore);
+  };
+  const isQuotedEverywhere = (raw: string) => uses.every(({ value, isQuoted }) => value !== raw || isQuoted);
+  const valuesIn = async (name: string, folder: string): Promise<readonly string[] | undefined> => {
+    const values: string[] = [];
+    for (const { value: typed, dynamic } of lists.get(name)?.flatMap((loop) => loop.values) ?? []) {
+      const value = dynamic && typed.startsWith("~/") && options.homeDir ? `${options.homeDir}${typed.slice(1)}` : typed;
+      if ((!dynamic || value !== typed) && PLAIN_LOOP_VALUE.test(value)) values.push(value);
+      else if (!dynamic || /[$`]|^~/u.test(value)) return undefined;
+      else {
+        const unread = [...value.matchAll(/\{([^{},]*\.\.[^{},]*)\}/gu)].some(([, inner = ""]) => braceRange(inner, MAX_LOOP_PATHS) === undefined);
+        for (const choice of unread ? [""] : braceChoices(value, MAX_LOOP_PATHS) ?? [""]) {
+          const files = SCRIPT_GLOB_CHARACTERS.test(choice) ? await wildcardFiles(choice, folder, MAX_LOOP_PATHS) : [choice];
+          if (choice === "" || files === undefined || files.some((file) => !QUOTED_LOOP_VALUE.test(file))) return undefined;
+          values.push(...(files.length > 0 ? files : [choice]));
+        }
+      }
+    }
+    return values.length > 0 && values.length <= MAX_LOOP_PATHS ? values : undefined;
+  };
+  const kept: PathTarget[] = [];
+  for (const target of targets) {
+    const { raw, absolutePath = "" } = target;
+    const names = [...new Set([...raw.matchAll(LOOP_NAME)].map(([, braced, plain]) => braced ?? plain ?? ""))];
+    const isRead = names.length > 0 && !/[$`]/u.test(raw.replace(LOOP_NAME, "")) && names.every((name) => lists.has(name)) &&
+      absolutePath.endsWith(`/${raw}`) && !target.directoryChange && isSetBefore(raw, names);
+    const folder = absolutePath.slice(0, -raw.length - 1) || "/";
+    let paths: readonly string[] | undefined = isRead ? [raw] : undefined;
+    for (const name of isRead ? names : []) {
+      const found = await valuesIn(name, folder);
+      const values = found?.every((value) => PLAIN_LOOP_VALUE.test(value)) || isQuotedEverywhere(raw) ? found : undefined;
+      paths = paths && values && paths.length * values.length <= MAX_LOOP_PATHS
+        ? paths.flatMap((path) => values.map((value) => path.replace(LOOP_NAME, (reference, braced: string | undefined, plain: string | undefined) => (braced ?? plain) === name ? value : reference)))
+        : undefined;
+    }
+    const placed = paths ? await Promise.all(paths.map((path) => normalizePolicyPath(isAbsolute(path) ? path : `${folder}/${path}`, options).then(pathTargetFromNormalizedPath, () => undefined))) : [];
+    if (!paths || placed.some((found) => found === undefined)) kept.push(target);
+    else kept.push(...placed.flatMap((found) => found ? [{ ...target, ...found, raw, fromEnteredFolder: true as const, loopValue: true as const }] : []));
+  }
+  targets.splice(0, targets.length, ...kept);
+}
+
+interface ShellCommandTargets extends ReachedPaths {
+  readonly targets: readonly PathTarget[];
+  readonly shellArguments: readonly ShellArgument[];
+}
+
+interface ReachedPaths {
+  readonly reached: readonly PathTarget[];
+  readonly partialTrees: readonly PathTarget[];
+  readonly links: readonly MadeLink[];
+  readonly review?: string;
+}
+
+interface CallLinks {
+  readonly links: readonly MadeLink[];
+  readonly copies: readonly LinkedCopy[];
+}
+
+type ShellPathOptions = { readonly cwd: string; readonly homeDir?: string; readonly baseDirectory?: string };
+
+const REMOVAL_ACTIONS: ReadonlySet<PolicyAction> = new Set(["delete", "move", "rename"]);
+const CHANGE_ACTIONS: ReadonlySet<PolicyAction> = new Set(["write", "edit", "delete", "move", "rename"]);
+
+const landingKeys = (classification: ReturnType<typeof classifyShellCommand>) =>
+  new Set(classification.pathAccesses.flatMap(({ tree, segmentId }) => tree?.kind === "copy" ? [`${segmentId}\0${tree.destination}`] : []));
+
+const startFolderOf = ({ fromEnteredFolder, raw, absolutePath = "" }: PathTarget, base: string) =>
+  fromEnteredFolder && !isAbsolute(raw) && absolutePath.endsWith(`/${raw}`) ? absolutePath.slice(0, -raw.length - 1) : base;
+
+async function linksOfCall(
+  classification: ReturnType<typeof classifyShellCommand>,
+  words: ReturnType<typeof extractCommandWords>,
+  targets: readonly PathTarget[],
+  options: ShellPathOptions,
+  outerLinks: readonly MadeLink[],
+): Promise<CallLinks> {
+  const makesLinks = ({ segments }: ReturnType<typeof extractCommandWords>) => segments.some(({ commandName }) => basename(commandName ?? "") === "ln");
+  const linkedCopies = classification.pathAccesses.filter(({ tree }) => tree?.kind === "copy" && tree.links !== undefined);
+  const carried = carriedCommandTexts(words.segments);
+  const outer = outerLinks.map(({ madeBy: _madeBy, ...link }) => link);
+  if (!makesLinks(words) && linkedCopies.length === 0 && !carried.some((text) => /\bln\b/u.test(text))) return { links: outer, copies: [] };
+
+  const commandOf = (segmentId: number) => words.segments.find((segment) => segment.segmentId === segmentId);
+  const landings = landingKeys(classification);
+  const { rawCommand } = classification;
+  const tempFolders = new Set(mktempFolders(rawCommand, process.env, options.cwd));
+  let codeRuns: ReadonlySet<number> | undefined;
+  const runsCode = (segmentId: number) => (codeRuns ??= new Set([
+    ...detectLocalScriptExecutions(rawCommand), ...detectInterpreterScriptExecutions(rawCommand), ...detectInlineInterpreterPrograms(rawCommand), ...detectPackageScriptExecutions(rawCommand),
+  ].map((found) => found.segmentId))).has(segmentId);
+  const isUnread = ({ segmentId, commandName = "", argv }: ExecutableCommandSegment) => UNREAD_PROGRAMS.has(basename(commandName)) ||
+    (commandName === "git" && rewritesWorkTree(argv)) || (commandName.startsWith("rsync") && argv.some((arg) => arg.startsWith("--del"))) || runsCode(segmentId);
+  const earlier = (path: string, segmentId: number): readonly EarlierChange[] | undefined => {
+    const ordered = commandOf(segmentId)?.inOrder === true;
+    const changes: EarlierChange[] = tempFolders.has(path) ? ["folder"] : [];
+    const changeOf = (access: CommandPathAccess): EarlierChange | undefined => {
+      if (!CHANGE_ACTIONS.has(access.action)) return undefined;
+      const isRemoval = REMOVAL_ACTIONS.has(access.action) && !landings.has(`${access.segmentId}\0${access.rawPath}`);
+      const touches = targets.some(({ raw, action, absolutePath }) => raw === access.rawPath && action === access.action && absolutePath !== undefined &&
+        (isRemoval ? isPathInside(absolutePath, path) : isPathInside(path, absolutePath)));
+      if (!touches) return undefined;
+      return isRemoval ? "removed" : commandOf(access.segmentId)?.commandName === "mkdir" ? "folder" : "written";
+    };
+    if (segmentId !== CARRIED_SEGMENT_ID && classification.pathAccesses.some((access) => access.segmentId === CARRIED_SEGMENT_ID && changeOf(access) !== undefined)) return undefined;
+    for (const segment of words.segments) {
+      if (segment.segmentId === segmentId) continue;
+      const found = classification.pathAccesses.flatMap((access) => access.segmentId === segment.segmentId ? changeOf(access) ?? [] : []);
+      const unread = isUnread(segment);
+      if (found.length === 0 && !unread) continue;
+      if (!ordered) return undefined;
+      if (segment.segmentId < segmentId) changes.push(...found, ...(unread ? ["unknown" as const] : []));
+    }
+    return changes;
+  };
+  const texts = assignedTexts(rawCommand);
+  const assigned = (name: string, { sourceKind, invocation }: ExecutableCommandSegment) => {
+    const at = sourceKind === "top-level" || sourceKind === "pipeline" ? invocation.words[0]?.start : undefined;
+    return at === undefined || texts.size === 0 ? name : name.replace(/\$(?:\{(\w+)\}|(\w+))/gu, (reference, braced: string | undefined, bare: string | undefined) => {
+      const text = texts.get(braced ?? bare ?? "");
+      return text && text.position < at ? text.value : reference;
+    });
+  };
+  const links = await symbolicLinks(words, options, earlier, CARRIED_SEGMENT_ID, assigned);
+
+  const base = options.baseDirectory ?? options.cwd;
+  const copies: LinkedCopy[] = [];
+  for (const { tree: plan, rawPath, action, segmentId } of linkedCopies) {
+    if (plan?.kind !== "copy") continue;
+    for (const target of targets) {
+      if (target.raw !== rawPath || target.action !== action || target.absolutePath === undefined || target.behindLink !== undefined) continue;
+      const roots = await copyDestinationRoots(plan, target, startFolderOf(target, base), options.homeDir) ?? [];
+      const followsName = rawPath.length > 1 && rawPath.endsWith("/");
+      if (roots.length > 0) copies.push({ source: followsName ? target.canonicalPath ?? target.absolutePath : resolvePath(target.absolutePath), roots, made: plan.links === "made", madeBy: segmentId });
+    }
+  }
+  return { links: [...outer, ...links], copies };
+}
+
+async function targetsBehindLinks(
+  classification: ReturnType<typeof classifyShellCommand>,
+  words: ReturnType<typeof extractCommandWords>,
+  targets: readonly PathTarget[],
+  { links, copies }: CallLinks,
+  options: ShellPathOptions,
+): Promise<{ readonly targets: readonly PathTarget[]; readonly unread?: { readonly raw: string; readonly link: MadeLink } }> {
+  if (links.length === 0 && copies.length === 0) return { targets: [] };
+  const follow = linkFollower(links, copies);
+  const landings = landingKeys(classification);
+  const carried = carriedCommandTexts(words.segments).flatMap((text) => extractCommandWords(text).segments);
+  const onlyLinked = (raw: string) => {
+    const users = carried.filter(({ invocation }) => [...invocation.words, ...invocation.redirects.map(({ target }) => target)].some(({ value }) => value === raw));
+    return users.length > 0 && users.every(({ commandName }) => basename(commandName ?? "") === "ln");
+  };
+  const userOf = ({ segmentId, rawPath }: CommandPathAccess) => segmentId === CARRIED_SEGMENT_ID && !onlyLinked(rawPath) ? CARRIED_USER_ID : segmentId;
+  const linkOf = (segmentId: number) => {
+    const segment = words.segments.find((found) => found.segmentId === segmentId);
+    return basename(segment?.commandName ?? "") === "ln" ? linkCall(segment?.argv.slice(1) ?? []) : undefined;
+  };
+  const replacesEntry = (segmentId: number) => {
+    const call = linkOf(segmentId);
+    return call !== undefined && (call.keepsLink || call.mode === "literal");
+  };
+  const found: PathTarget[] = [];
+  const seen = new Set<string>();
+  let unread: { readonly raw: string; readonly link: MadeLink } | undefined;
+  for (const target of targets) {
+    const { raw, action, absolutePath } = target;
+    if (absolutePath === undefined) continue;
+    const accesses = classification.pathAccesses.filter((access) => access.rawPath === raw && access.action === action);
+    const removesEntry = action !== undefined && REMOVAL_ACTIONS.has(action) && !raw.endsWith("/");
+    const through = accesses.filter((access) => (!removesEntry || landings.has(`${access.segmentId}\0${access.rawPath}`)) && !replacesEntry(access.segmentId));
+    const entering = through.filter(({ segmentId }) => linkOf(segmentId) === undefined);
+    const behindLink = (entering.length > 0 ? entering : through.length > 0 ? through : accesses).map(({ segmentId }) => segmentId);
+    const use: LinkUse = { asFolder: raw.endsWith("/"), ...(accesses.length === 0 ? {} : { users: through.map(userOf) }) };
+    if (unread === undefined && action !== undefined && CHANGE_ACTIONS.has(action)) {
+      const link = await follow.unread(absolutePath, use);
+      if (link) unread = { raw, link };
+    }
+    for (const { place, doubt } of await follow.places(absolutePath, use)) {
+      const key = `${raw}\0${action ?? ""}\0${place}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const placed = await normalizePolicyPath(place, options).then(pathTargetFromNormalizedPath, () => undefined);
+      if (placed) found.push({ ...target, ...placed, raw, fromEnteredFolder: true, behindLink, ...(doubt === undefined ? {} : { linkDoubt: doubt }) });
+    }
+  }
+  return { targets: found, ...(unread === undefined ? {} : { unread }) };
+}
+
+const UNREAD_PROGRAMS: ReadonlySet<string> = new Set([
+  "make", "gmake", "cmake", "ninja", "bazel", "just", "task", "rake", "cargo", "go", "gradle", "gradlew", "mvn", "mvnw", "docker", "podman", "npx", "bunx", "pnpx",
+  "composer", "pip", "pip3", "poetry", "uv", "pytest", "tox", "jest", "vitest", "rimraf", "del", "del-cli", "shx", "trash", "xargs",
+]);
+const GIT_VALUE_OPTIONS: ReadonlySet<string> = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"]);
+const GIT_WORK_TREE_COMMANDS: ReadonlySet<string> = new Set([
+  "stash", "clean", "checkout", "switch", "reset", "restore", "pull", "merge", "rebase", "cherry-pick", "revert", "am", "apply", "worktree", "submodule", "bisect",
+]);
+
+function rewritesWorkTree(argv: readonly string[]): boolean {
+  for (let index = 1; index < argv.length; index += 1) {
+    const word = argv[index] ?? "";
+    if (GIT_VALUE_OPTIONS.has(word)) index += 1;
+    else if (!word.startsWith("-")) return GIT_WORK_TREE_COMMANDS.has(word);
+  }
+  return false;
+}
+
+function unreadLinkReason(raw: string, { link, text = "", anyChild }: MadeLink, base: string): string {
+  const inside = relativePath(base, link);
+  const shown = redactSensitiveText(inside === "" ? "." : inside.startsWith("..") ? link : inside);
+  const made = anyChild ? `a link in '${shown}'` : `'${shown}' as a link`;
+  const naming = anyChild ? ", write its target in full, or name the link in full" : ", or write its target in full";
+  return `GuardMe cannot tell where '${redactSensitiveText(raw)}' lands. This call makes ${made} to '${redactSensitiveText(text)}', and the text of the call does not say where that leads. Make the link in a call of its own${naming}.`;
+}
+
+async function reachedPaths(
+  classification: ReturnType<typeof classifyShellCommand>,
+  words: ReturnType<typeof extractCommandWords>,
+  targets: readonly PathTarget[],
+  named: readonly ShellArgument[],
+  options: ShellPathOptions,
+  made: CallLinks,
+): Promise<ReachedPaths> {
+  const extractionsOf = (command: ReturnType<typeof extractCommandWords>, carried: boolean) => command.segments.flatMap((segment) => {
+    const call = archiveCall(basename(segment.commandName ?? "").toLowerCase(), segment.argv.slice(1));
+    return call?.kind === "extract" ? [{ call, segmentId: carried ? CARRIED_SEGMENT_ID : segment.segmentId, folders: segmentFolders(command, segment.segmentId, options) }] : [];
+  });
+  const extractions = [
+    ...extractionsOf(words, false),
+    ...carriedCommandTexts(words.segments).flatMap((carried) => extractionsOf(extractCommandWords(carried), true)),
+  ];
+  const copiedInto = landingKeys(classification);
+  const wholeFolders = classification.pathAccesses.filter((access) => access.tree !== undefined ||
+    (REMOVAL_ACTIONS.has(access.action) && !copiedInto.has(`${access.segmentId}\0${access.rawPath}`))).flatMap((access) => [
+    ...targets.filter((target) => target.raw === access.rawPath && target.action === access.action && target.absolutePath !== undefined && (access.tree !== undefined || target.exists)),
+    ...(SCRIPT_GLOB_CHARACTERS.test(access.rawPath)
+      ? named.filter((argument) => argument.raw === access.rawPath && argument.exists && argument.absolutePath !== undefined).map((argument) => ({ ...argument, raw: argument.absolutePath ?? "", action: access.action }))
+      : []),
+  ].map((target) => ({ target, access })));
+  if (extractions.length === 0 && wholeFolders.length === 0) return { reached: [], partialTrees: [], links: [] };
+
+  const projectRoot = targets.find(({ projectRoot: root }) => root)?.projectRoot ?? await realpath(options.cwd).catch(() => options.cwd);
+  const commandOf = (segmentId: number) => words.segments.find((segment) => segment.segmentId === segmentId)?.commandName ?? "";
+  const base = options.baseDirectory ?? options.cwd;
+  const budget: TreeBudget = { left: MAX_TREE_ENTRIES };
+  const reached: PathTarget[] = [];
+  const partialTrees: PathTarget[] = [];
+  const links: MadeLink[] = [];
+  let review: string | undefined;
+  const runsBefore = (other: number, segmentId: number) => other !== segmentId && (other < segmentId || other === CARRIED_SEGMENT_ID || segmentId === CARRIED_SEGMENT_ID);
+  const changedBefore = (path: string, segmentId: number, makesLinks = false) => targets.some((target) =>
+    target.absolutePath !== undefined && target.action !== undefined && CHANGE_ACTIONS.has(target.action) &&
+    (isPathInside(target.absolutePath, path) || isPathInside(path, target.absolutePath)) &&
+    classification.pathAccesses.some((access) => access.rawPath === target.raw && access.action === target.action && runsBefore(access.segmentId, segmentId) &&
+      (target.behindLink === undefined || target.behindLink.includes(access.segmentId)) &&
+      (!makesLinks || access.segmentId === CARRIED_SEGMENT_ID || commandOf(access.segmentId) === "ln")));
+  const changedElsewhere = (path: string, segmentId: number) => changedBefore(path, segmentId);
+  const amongProjectFiles = async (folder: string) => {
+    const real = await realpath(folder).catch(() => undefined);
+    return real !== undefined && isPathInside(projectRoot, real) && await holdsFiles(real);
+  };
+  const madeByAnotherCommand = (folder: string, segmentId: number) => changedBefore(folder, segmentId, true);
+  const follow = linkFollower(made.links, made.copies);
+  const behindFor = (segmentId: number) => async (folder: string) => made.links.length === 0 && made.copies.length === 0
+    ? [] : (await follow.places(folder, { users: [segmentId], asFolder: true })).map(({ place }) => place);
+  const isHidden = async (folder: string, segmentId: number) => madeByAnotherCommand(folder, segmentId) && (await behindFor(segmentId)(folder)).length === 0;
+  const isFreshFor = (segmentId: number) => async (folder: string) => !(await holdsFiles(folder)) && !madeByAnotherCommand(folder, segmentId);
+  const needsPerson = async (folder: string, segmentId: number) => madeByAnotherCommand(folder, segmentId) || await amongProjectFiles(folder);
+  const MADE_IN_THIS_CALL = "can be a link that this call makes, so GuardMe cannot tell where its files land. Make the link in a call of its own.";
+
+  const walked = new Set<string>();
+  for (const { target, access } of wholeFolders) {
+    const { absolutePath = "", canonicalPath = absolutePath, raw } = target;
+    const { action, tree: plan } = access;
+    const runsIn = startFolderOf(target, base);
+    const key = `${canonicalPath}\0${action}\0${runsIn}`;
+    if (walked.has(key)) continue;
+    walked.add(key);
+    try {
+      const behind = behindFor(access.segmentId);
+      const landing = plan?.kind === "copy" && target.exists && plan.wholeFolders !== false ? await copyDestinationRoots(plan, target, runsIn, options.homeDir, behind) ?? [] : [];
+      if ((await Promise.all(landing.map((root) => isHidden(root, access.segmentId)))).some(Boolean)) {
+        review ??= `'${redactSensitiveText(plan?.kind === "copy" ? plan.destination : raw)}' ${MADE_IN_THIS_CALL}`;
+      }
+      if (!target.exists || changedElsewhere(absolutePath, access.segmentId)) {
+        const roots = plan?.kind === "copy" && plan.wholeFolders !== false ? await copyDestinationRoots(plan, target, runsIn, options.homeDir, behind) ?? [] : [];
+        for (const root of roots) {
+          if (await needsPerson(root, access.segmentId)) {
+            review ??= `GuardMe cannot see what '${redactSensitiveText(raw)}' will hold when this call copies it, and '${redactSensitiveText(plan?.kind === "copy" ? plan.destination : root)}' already holds files. Copy it in a call of its own once its files exist, or copy it into a new folder.`;
+          }
+        }
+      } else if (plan && (!REMOVAL_ACTIONS.has(action) || !(await isFolder(canonicalPath)))) {
+        const copiesProject = plan.kind === "copy" && action === "read" && canonicalPath === projectRoot;
+        const expanded = await expandTreeAccess(plan, { ...target, action }, runsIn, options.homeDir, { budget, isFresh: isFreshFor(access.segmentId), behind })
+          .catch((error: unknown) => copiesProject && error instanceof TreeCoverageError ? [] : Promise.reject(error));
+        reached.push(...(copiesProject ? expanded.map((found) => found.action === "read" ? { ...found, wholeProject: true as const } : found) : expanded));
+      } else if (await isFolder(canonicalPath)) {
+        const walk = await walkTree(canonicalPath, budget);
+        reached.push(...walk.entries.map(({ path }) => reachedTarget(path, action, projectRoot, true)));
+        if (walk.complete && plan?.kind === "copy") {
+          reached.push(...await copiedTargets(plan, target, walk.entries, runsIn, options.homeDir, isFreshFor(access.segmentId), behind));
+        } else if (!walk.complete) {
+          const roots = plan?.kind === "copy" ? await copyDestinationRoots(plan, target, runsIn, options.homeDir, behind) ?? [] : [];
+          partialTrees.push({ ...target, action }, ...roots.map((root) => reachedTarget(root, "write", projectRoot, false)));
+        }
+      } else if (SCRIPT_GLOB_CHARACTERS.test(access.rawPath)) {
+        reached.push(reachedTarget(canonicalPath, action, projectRoot, true, false));
+      }
+    } catch (error) {
+      if (!(error instanceof TreeCoverageError)) throw error;
+      review ??= error.message;
+    }
+  }
+
+  const listings = new Map<string, Promise<ArchiveListing>>();
+  const settle = pathSettler();
+  for (const { call, segmentId, folders } of extractions) {
+    if (call.toStdout && (call.archive === undefined || call.unknown !== undefined)) continue;
+    const namesItsMembers = call.picks.length > 0 && !call.patternPicks;
+    for (const folder of folders) {
+      const landsIn = call.folder === undefined ? folder : /[$`]/u.test(call.folder) ? undefined : resolvePath(folder, expandHome(call.folder, options.homeDir));
+      if (landsIn === undefined) continue;
+      const listing = await archiveListing(call, folder, options.homeDir, listings, (file) => changedElsewhere(file, segmentId));
+      const led = await behindFor(segmentId)(landsIn);
+      if (!call.toStdout && led.length === 0 && madeByAnotherCommand(landsIn, segmentId)) {
+        review ??= `'${redactSensitiveText(call.folder ?? landsIn)}' ${MADE_IN_THIS_CALL}`;
+      }
+      if ("members" in listing) {
+        const { writes, reads, links: unpacked } = extractedPaths(call, listing.members);
+        const freshRootOf = freshRootFinder(settle, isFreshFor(segmentId));
+        for (const place of [landsIn, ...led]) {
+          for (const { path, target } of unpacked) {
+            const link = resolvePath(place, path);
+            links.push({ link, target: resolvePath(dirname(link), target), madeBy: segmentId });
+          }
+          for (const path of writes) {
+            const { canonical, exists } = await settle(resolvePath(place, path));
+            reached.push(landedTarget(canonical, projectRoot, exists, await freshRootOf(place, canonical)));
+          }
+          for (const path of reads) {
+            const { canonical, exists } = await settle(resolvePath(place, path));
+            reached.push(reachedTarget(canonical, "read", projectRoot, exists, false));
+          }
+        }
+      } else if (!call.toStdout && !namesItsMembers && (led.length === 0 ? await needsPerson(landsIn, segmentId) : (await Promise.all(led.map(amongProjectFiles))).some(Boolean))) {
+        const archive = call.archive === undefined ? "the archive" : `'${redactSensitiveText(call.archive)}'`;
+        review ??= `GuardMe cannot see what ${archive} holds (${listing.unknown}), and the folder it is unpacked into already holds files. Unpack it into a new folder, or save it as a .tar, .tar.gz or .zip file and unpack that in a call of its own.`;
+      }
+    }
+  }
+  return { reached, partialTrees, links, ...(review === undefined ? {} : { review }) };
+}
+
+const CARRIED_SEGMENT_ID = -1;
+const CARRIED_USER_ID = -2;
+
+async function archiveListing(
+  call: ArchiveCall,
+  folder: string,
+  homeDir: string | undefined,
+  listings: Map<string, Promise<ArchiveListing>>,
+  changes: (file: string) => boolean,
+): Promise<ArchiveListing> {
+  if (call.unknown !== undefined) return { unknown: call.unknown };
+  if (call.archive === undefined) return { unknown: "it comes from another command" };
+  const read = (path: string) => {
+    const known = listings.get(path) ?? listArchive(path);
+    listings.set(path, known);
+    return known;
+  };
+  const named = expandHome(call.archive, homeDir);
+  if (SCRIPT_GLOB_CHARACTERS.test(named)) {
+    const files = (await expandGlob(named, folder, 16)).map((match) => resolvePath(folder, match));
+    if (files.length === 0 || files.length > 8 || files.some(changes)) return { unknown: "the call names it with a pattern GuardMe cannot follow yet" };
+    const lists = await Promise.all(files.map(read));
+    return lists.find((list) => "unknown" in list) ?? { members: lists.flatMap((list) => "members" in list ? list.members : []) };
+  }
+  const file = resolvePath(folder, named);
+  if (changes(file)) return { unknown: "this call writes it first" };
+  const listing = await read(file);
+  return "unknown" in listing && !file.toLowerCase().endsWith(".zip") && !(await stat(file).then(() => true, () => false)) ? read(`${file}.zip`) : listing;
+}
+
 async function outsideSearchTargets(
   targets: readonly PathTarget[],
   roots: readonly RecursiveSearchRoot[],
@@ -2048,7 +2882,6 @@ async function outsideSearchTarget(
   }
   const marked = { ...target, recursiveSearch: true, searchIncludesHidden: root.includesHidden };
   const protectedRoot = [target.raw, target.absolutePath, target.canonicalPath].some((path) => path !== undefined && isProcessEnvironmentSearchRoot(path));
-  // The evaluator denies protected roots outright. Do not start discovery there.
   const descendants = target.isInsideProject || protectedRoot ? [] : await protectedSearchDescendantTargets(target, root.includesHidden);
   return { target: marked, descendants };
 }
@@ -2106,9 +2939,6 @@ async function protectedMutationTargetDescendants(action: PolicyAction, target: 
   return protectedTargets;
 }
 
-// Broad search commands themselves are allowed; only searches that hunt for
-// credential-like file names (e.g. `find -name '.env*'`, a grep glob of
-// `*secret*`) are flagged, and the evaluator approval-gates them.
 function protectedShellDiscoveryTargets(segments: readonly ExecutableCommandSegment[]): readonly PathTarget[] {
   const protectedTargets: PathTarget[] = [];
   for (const segment of segments) {
@@ -2159,7 +2989,6 @@ async function protectedMutationDescendantPaths(directoryPath: string): Promise<
     scannedEntries: 0,
   };
 
-  // Each directory updates the shared queue and entry budget before the next is selected.
   for await (const _ of scanProtectedMutationDirectories(scan)) {
     // Consume the bounded sequential traversal.
   }
@@ -2198,7 +3027,7 @@ function recordProtectedMutationEntry(
   scan: ProtectedMutationScan,
 ): void {
   const childPath = join(current.path, entry.name);
-  if (isProtectedMutationEntry(entry.name)) {
+  if (isProtectedMutationEntry(entry.name) || (current.depth === 0 && entry.name === ".pi" && entry.isDirectory())) {
     scan.protectedPaths.push(childPath);
     return;
   }

@@ -7,7 +7,7 @@ import { outsideRoot } from "./support/outside-root.mjs";
 import { evaluateGuardedToolCall } from "../src/events/register-guard.ts";
 import { startGuardMeSession, stopGuardMeSession } from "../src/events/register-lifecycle.ts";
 import { extractExecutableCommandSegments, tokenizeShellCommand } from "../src/policy/commands.ts";
-import { analyzeInterpreterScript, detectInterpreterScriptExecutions, interpreterScriptLanguage } from "../src/policy/interpreter-scripts.ts";
+import { analyzeInterpreterScript, detectInlineInterpreterPrograms, detectInterpreterScriptExecutions, interpreterScriptLanguage } from "../src/policy/interpreter-scripts.ts";
 
 function summary(code, language) {
   const result = analyzeInterpreterScript(code, language, "/p/script");
@@ -230,6 +230,99 @@ test("interpreter scripts are inspected by the guard before they run", async () 
     }
     for (const command of ["python3 dump.py", "python3 aws.py", "python3 dyn.py", "node wipe.mjs", "node lib", "./tool", "python3 missing.py", "node --test *.mjs", "npx tsx wipe.mjs"]) {
       assert.equal((await evaluateGuardedToolCall({ toolName: "bash", input: { command } }, ctx))?.block, true, command);
+    }
+  } finally {
+    stopGuardMeSession(ctx);
+  }
+});
+
+test("inline code I1: a call through require() or import() of child_process is read like one through a variable", () => {
+  const commands = (code) => analyzeInterpreterScript(code, "javascript", "inline code").commands.map(({ command }) => command);
+  assert.deepEqual(commands("require('child_process').execSync('git status')"), ["git status"]);
+  assert.deepEqual(commands('require("node:child_process").spawnSync("npm", ["test"])'), ["npm test"]);
+  assert.deepEqual(commands("(await import('node:child_process')).execSync('ls -l')"), ["ls -l"]);
+  assert.deepEqual(commands("const cp = require('child_process'); cp.execSync('ls')"), ["ls"]);
+  assert.deepEqual(commands("const { execSync } = require('child_process'); execSync('ls')"), ["ls"]);
+  assert.deepEqual(commands("const cp = require('child_process'); /a/.exec('git status')"), []);
+});
+
+test("inline code I2: a write to GuardMe's own files or the internals of git is reported by a relative name too", () => {
+  const writes = (code, language = "javascript") => analyzeInterpreterScript(code, language, "inline code").pathAccesses.map(({ path, action }) => `${action} ${path}`);
+  assert.deepEqual(writes("require('fs').writeFileSync('.pi/guardme.yaml', 'x')"), ["write .pi/guardme.yaml"]);
+  assert.deepEqual(writes("fs.rmSync('.pi/agent/guardme-settings.json')"), ["delete .pi/agent/guardme-settings.json"]);
+  assert.deepEqual(writes("fs.writeFileSync('.git/hooks/pre-commit', 'x')"), ["write .git/hooks/pre-commit"]);
+  assert.deepEqual(writes("open('sub/.pi/guardme.yaml', 'w').write('x')", "python"), ["write sub/.pi/guardme.yaml"]);
+  assert.deepEqual(writes("fs.copyFileSync(source, '.pi/guardme.yaml')"), ["write .pi/guardme.yaml"]);
+  assert.deepEqual(writes("fs.rmSync('.pi', { recursive: true })"), ["delete .pi"]);
+  assert.deepEqual(writes("await writeFile(join(cwd, '.pi', 'guardme.yaml'), 'version: 1')"), []);
+  assert.deepEqual(writes("await mkdir(join(root, '.git', 'hooks'), { recursive: true })"), []);
+  assert.deepEqual(writes("fs.writeFileSync(path.join(dir, '.pi/guardme.yaml'), text)"), []);
+  assert.deepEqual(writes("open(os.path.join(tmp, '.git', 'config'), 'w').write('x')", "python"), []);
+  assert.deepEqual(writes("fs.mkdirSync('.git')"), []);
+  assert.deepEqual(writes("fs.writeFileSync('.git/HEAD', 'ref: refs/heads/main')"), []);
+  assert.deepEqual(writes("fs.appendFileSync('.gitignore', '.pi/\\n')"), []);
+  assert.deepEqual(writes("fs.writeFileSync('out/report.json', '{}')"), []);
+  assert.deepEqual(writes("fs.writeFileSync('.gitignore', 'dist')"), []);
+  assert.deepEqual(writes("fs.readFileSync('.pi/guardme.yaml', 'utf8')"), []);
+});
+
+test("inline code I5: the file of a process environment counts as the environment, in a script and in inline code", async () => {
+  for (const [code, language] of [
+    ["console.log(require('fs').readFileSync('/proc/self/environ', 'utf8'))", "javascript"], ["data = open('/proc/1/environ', 'rb').read()", "python"],
+    ["puts File.read('/proc/self/task/7/environ')", "ruby"], ["echo file_get_contents('/proc/thread-self/environ');", "php"],
+  ]) {
+    assert.deepEqual(summary(code, language).findings, ["hard:env-dump"], code);
+  }
+  for (const code of ["fs.readFileSync('/proc/self/status', 'utf8')", "fs.readFileSync('/proc/cpuinfo')", "const note = 'see /proc/self/environment.md'", "// never read /proc/self/environ"]) {
+    assert.deepEqual(summary(code, "javascript").findings, [], code);
+  }
+  const { classifyShellCommand } = await import("../src/policy/commands.ts");
+  for (const command of ["node -e \"console.log(require('fs').readFileSync('/proc/self/environ', 'utf8'))\"", "ruby -e \"puts File.read('/proc/1/environ')\"", "perl -e 'open(F, \"/proc/self/environ\"); print <F>'"]) {
+    assert.equal(classifyShellCommand(command).hardDenied, true, command);
+  }
+  assert.equal(classifyShellCommand("node -e \"console.log(require('fs').readFileSync('/proc/self/status', 'utf8'))\"").hardDenied, false);
+});
+
+test("inline code I3: the code of -e and -c is found with its language, also behind a runner", () => {
+  const found = (command) => detectInlineInterpreterPrograms(command).map(({ language, code }) => `${language}: ${code}`);
+  assert.deepEqual(found("node -e 'console.log(1)'"), ["javascript: console.log(1)"]);
+  assert.deepEqual(found("python3 -c 'print(1)'"), ["python: print(1)"]);
+  assert.deepEqual(found("uv run python -c 'print(2)'"), ["python: print(2)"]);
+  assert.deepEqual(found("ruby -e 'puts 1' && php -r 'echo 1;'"), ["ruby: puts 1", "php: echo 1;"]);
+  assert.deepEqual(found("node script.js"), []);
+  assert.deepEqual(found("echo \"node -e 'x'\""), []);
+});
+
+test("inline code I4: the guard checks inline code like a script file before it runs", async () => {
+  const root = outsideRoot("guardme-inline-code-");
+  const cwd = join(root, "project");
+  await mkdir(join(cwd, ".pi"), { recursive: true });
+  await writeFile(join(cwd, "package.json"), '{ "name": "sample" }\n', "utf8");
+  const ctx = { cwd, hasUI: false, mode: "print", isProjectTrusted: () => true, ui: { setStatus() {}, notify() {} } };
+  await startGuardMeSession(ctx, { homeDir: join(root, "home"), environment: {} });
+  const call = async (command) => evaluateGuardedToolCall({ toolName: "bash", input: { command } }, ctx);
+  try {
+    const refused = {
+      "node -e \"require('child_process').execSync('sudo ls')\"": /Privilege escalation/u,
+      "python3 -c \"import os; os.system('sudo ls')\"": /Privilege escalation/u,
+      "uv run python -c \"import subprocess; subprocess.run(['sudo', 'ls'])\"": /Privilege escalation/u,
+      "node -e \"require('fs').writeFileSync('.pi/guardme.yaml', 'x')\"": /would write '\.pi\/guardme\.yaml'/u,
+      "python3 -c \"open('.pi/guardme.yaml', 'a').write('x')\"": /would write '\.pi\/guardme\.yaml'/u,
+      "node -e \"require('fs').writeFileSync('.git/hooks/pre-commit', 'x')\"": /would write '\.git\/hooks\/pre-commit'/u,
+      "node -e \"require('fs').writeFileSync('/etc/guardme-test', 'x')\"": /would write '\/etc\/guardme-test'/u,
+      "node -e \"require('child_process').execSync(process.argv[1])\" ls": /cannot read/u,
+      "python3 -c 'import os; print(os.getenv(\"HOME\"))'": /reads process environment variables/u,
+      "ruby -e 'puts ENV.to_h'": /reads process environment variables/u,
+      "php -r 'print_r(getenv());'": /reads process environment variables/u,
+    };
+    for (const [command, reason] of Object.entries(refused)) {
+      assert.match((await call(command))?.reason ?? "", reason, command);
+    }
+    for (const command of [
+      "node -e \"require('child_process').execSync('git status')\"", "python3 -c \"import subprocess; subprocess.run(['git', 'status'])\"", "python3 -c 'print(1 + 1)'",
+      "node -e \"require('fs').writeFileSync('out.txt', 'x')\"", "node -p \"require('./package.json').name\"", "python3 -c 'env = {}; print(env)'", "ruby -e 'puts 1'",
+    ]) {
+      assert.equal(await call(command), undefined, command);
     }
   } finally {
     stopGuardMeSession(ctx);

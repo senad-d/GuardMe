@@ -39,8 +39,6 @@ jobs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
 
     steps:
-      # Actions expression string comparisons are case-insensitive. Require the exact
-      # ref in Bash before checkout and use its successful result in both job gates.
       - name: Verify default branch
         id: branch
         env:
@@ -65,7 +63,6 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          # Use the same bundled npm version for packing and publishing.
           node-version: 24.24.0
           package-manager-cache: false
 
@@ -278,7 +275,6 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          # Bundles npm 11.21.3 with trusted publishing support.
           node-version: 24.24.0
           package-manager-cache: false
 

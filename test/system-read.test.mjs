@@ -24,7 +24,6 @@ async function evaluate(toolName, input, cwd, policy = policyWith()) {
 
 const shell = (command, cwd, policy) => evaluate("bash", { command }, cwd, policy);
 
-// This string never reaches the mapper or the filesystem. Only the evaluator sees it.
 const protectedIdentity = "/proc/thread-self/environ";
 
 function substituteIdentity(request, raw, canonicalPath) {

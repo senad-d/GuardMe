@@ -29,6 +29,7 @@ export function createRpcChildEnv(options, sourceEnv = processEnv) {
     PI_TELEMETRY: "0",
     NO_COLOR: "1",
     PATH: SAFE_RPC_PATH,
+    ...options.environment,
   };
   delete childEnvironment.GUARDME_APPROVAL_MODE;
   if (options.approvalMode !== undefined) {

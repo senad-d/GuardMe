@@ -36,10 +36,8 @@ export interface PersistUserDecisionRuleOptions {
   readonly scope: PolicyWriteScope;
   readonly decision: UserDecision;
   readonly request: PolicyRequest;
-  /** Other command patterns covered by the same saved allow. */
   readonly additionalCommandRules?: readonly string[];
   readonly hardDenied?: boolean;
-  /** Save the path as written instead of its directory. */
   readonly exactPath?: boolean;
   readonly reason?: string;
 }
@@ -402,7 +400,6 @@ function policyWriteScopeRoot(options: PolicyWriteTargetValidationOptions, targe
   if (options.scope === "global") {
     return resolve(options.homeDir ?? homedir());
   }
-  // The session file is wherever the orchestrator put it.
   return options.scope === "session" ? dirname(targetPath) : projectPolicyRoot(options.cwd);
 }
 
@@ -525,8 +522,6 @@ function renderRuleYamlLines(rule: GuardMeRule): string[] {
 
 function findLastSectionIndex(lines: readonly string[], section: WritableRuleSection): number {
   let foundIndex = -1;
-  // Match only top-level (column-0) section headers: an indented rule property
-  // whose key equals a section name must not become an append target.
   const sectionPattern = new RegExp(String.raw`^${section}:\s*(?:#.*)?$`);
   for (const [index, line] of lines.entries()) {
     if (sectionPattern.test(line)) {
@@ -593,13 +588,10 @@ function policyPathForScope(scope: PolicyWriteScope, cwd: string, homeDir?: stri
 const SESSION_MEMORY_PATH = "<session memory>";
 
 export interface ApprovalRule {
-  /** What a saved choice writes. */
   readonly pattern: string;
   readonly covers: string;
-  /** True when the pattern is the literal request and could not be generalised. */
   readonly exact: boolean;
   readonly scopes: readonly ApprovalScope[];
-  /** Rules for the other unapproved segments of the command; a saved allow writes them too. */
   readonly alsoAllows?: readonly string[];
 }
 export type ApprovalScope = "once" | "session" | "project" | "global";
@@ -616,13 +608,11 @@ export function commandApprovalPersistenceRefusal(request: PolicyRequest, decisi
   return undefined;
 }
 
-/** The rule an approval of this request saves, and the scopes it may be saved in. */
 export function approvalRule(request: PolicyRequest, decision: PolicyDecision, projectTrusted: boolean): ApprovalRule {
   const saveScopes: readonly ApprovalScope[] = projectTrusted ? ["once", "session", "project", "global"] : ["once", "session", "global"];
   if (request.command) {
     const pattern = commandSeparatorSpelling(decision.suggestedCommandRule ?? request.command);
     const exact = !hasCommandGlob(pattern);
-    // A command with secret-like values is never written to a policy file.
     const alsoAllows = (decision.additionalCommandRules ?? []).map(commandSeparatorSpelling);
     const secret = [pattern, ...alsoAllows].some((rule) => redactSensitiveText(rule) !== rule);
     return {
@@ -644,7 +634,6 @@ export function approvalRule(request: PolicyRequest, decision: PolicyDecision, p
   };
 }
 
-// A file inside the project is saved as its directory, anything else as the exact path.
 function pathRulePattern(target: PathTarget, exactOnly: boolean): string {
   const directory = target.isInsideProject && target.projectRelativePath ? posix.dirname(target.projectRelativePath.replaceAll("\\", "/")) : ".";
   return exactOnly || directory === "." ? target.raw : `${directory}/**`;
@@ -750,8 +739,6 @@ async function writePolicyTextAtomically(
     throw new Error(safety.reason ?? "Unsafe GuardMe policy write target.");
   }
   await writeTextAtomically(path, text, ".guardme");
-  // A saved project rule must not show up in git status, unless the project
-  // chose to commit its policy. The repository's root .gitignore is not touched.
   if (options.scope === "local" && (await gitLsFiles(directory, basename(path))).length === 0) {
     await ensureGitIgnoreEntries(directory, [".gitignore", basename(path)]);
   }

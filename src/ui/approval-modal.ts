@@ -20,7 +20,6 @@ export interface ApprovalUiContext {
     readonly custom?: <T>(factory: (...args: any[]) => unknown, options?: Record<string, unknown>) => Promise<T>;
     readonly select?: (title: string, options: readonly string[]) => Promise<string | undefined>;
   };
-  /** The rule a saved choice writes; limits and orders the choices. */
   readonly rule: ApprovalRule;
 }
 
@@ -31,7 +30,6 @@ export interface ApprovalChoice {
   readonly description: string;
 }
 
-// Orchestrators answer by these labels; keep them fixed.
 export const APPROVAL_CHOICES: readonly ApprovalChoice[] = [
   { decision: "allow-once", scope: "once", label: "Allow once", description: "Run this call only; do not save a rule." },
   { decision: "allow-session", scope: "session", label: "Allow for session", description: "Run now and allow the rule until this session ends." },
@@ -43,11 +41,6 @@ export const APPROVAL_CHOICES: readonly ApprovalChoice[] = [
   { decision: "deny-global", scope: "global", label: "Deny globally", description: "Block now and save a deny rule in ~/.pi/agent/guardme.yaml." },
 ];
 
-/**
- * The choices of one prompt in drawn order. The first row is where the cursor
- * starts, so the deny group leads unless the risk is low: a stray Enter must
- * not approve.
- */
 export function approvalChoices(risk: PolicyDecision["risk"], scopes: readonly ApprovalScope[]): readonly ApprovalChoice[] {
   const offered = APPROVAL_CHOICES.filter((choice) => scopes.includes(choice.scope));
   const allows = offered.filter((choice) => isAllowDecision(choice.decision));
@@ -55,7 +48,6 @@ export function approvalChoices(risk: PolicyDecision["risk"], scopes: readonly A
   return risk === "low" ? [...allows, ...denies] : [...denies, ...allows];
 }
 
-/** "Saves: ..." line of the prompt. */
 export function savedRuleSummary(rule: ApprovalRule): string {
   if (rule.scopes.length <= 1) {
     return "Saves: nothing, this request can only be answered once";
@@ -104,7 +96,6 @@ export function resolveApprovalUi(ctx: ApprovalUiContext): ApprovalUiResolution 
       reason: "GuardMe requires user approval for this action, but this Pi session has no UI. Blocking by default.",
     };
   }
-  // "list": a plain list an orchestrator can answer with arrow keys, without reading a drawn box.
   if (ctx.approvalMode !== "list" && ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
     return { kind: "custom" };
   }
@@ -145,10 +136,6 @@ export async function requestApprovalDecision(
   }
 }
 
-/**
- * Compact agent-facing block notification for approvalMode 'agent': what was
- * blocked, why, and what to do instead — no interactive approval involved.
- */
 export function formatAgentModeBlockReason(
   request: PolicyRequest,
   decision: PolicyDecision,
@@ -232,7 +219,6 @@ export function approvalSelectTitle(request: PolicyRequest, decision: PolicyDeci
   ].join("\n");
 }
 
-/** The failing shell segment, when it is only a part of the command. */
 function blockedSegment(request: PolicyRequest, decision: PolicyDecision): string | undefined {
   const whole = request.command?.trim().replaceAll(/\s+/g, " ");
   return decision.commandSegment && decision.commandSegment !== whole ? decision.commandSegment : undefined;
@@ -272,7 +258,6 @@ function createApprovalComponent(
   decision: PolicyDecision,
   rule: ApprovalRule,
 ): { render: (width: number) => string[]; invalidate: () => void; handleInput: (data: string) => void } {
-  // Low-risk prompts start on "Allow once"; everything else starts on "Deny once".
   const choices = approvalChoices(decision.risk, rule.scopes);
   let selectedIndex = 0;
   let cachedWidth: number | undefined;
@@ -383,7 +368,6 @@ function buildFullApprovalLines(options: FullApprovalLineOptions): string[] {
     framedLine("Esc = Deny once • ↑↓/j/k choose • Enter select", innerWidth, theme, "dim"),
     buildApprovalBottomBorder(width, theme),
   ];
-  // The cursor position stays out of the title: orchestrators read the title as the question.
   const topTitle = width >= 60 ? "GuardMe approval required" : "GuardMe";
   return [buildApprovalTopBorder(width, topTitle, "Decision", theme), ...rows].slice(0, budget);
 }

@@ -261,7 +261,6 @@ export async function collectCustomRuleAdditions(
   }
 
   let config = initialConfig ? clonePolicyConfig(initialConfig) : createEmptyPolicyConfig();
-  // Consume interactive selections sequentially: each rule prompt must finish first.
   for await (const section of collectCustomRuleSections(ctx, scope)) {
     if (!section) return undefined;
     const rule = await promptForRule(ctx, section, scope);

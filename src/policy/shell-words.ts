@@ -7,6 +7,7 @@ export interface ShellWord {
   readonly end: number;
   readonly dynamic: boolean;
   readonly processSubstitution?: true;
+  readonly groupPattern?: true;
 }
 
 export interface Redirect {
@@ -24,10 +25,9 @@ type RedirectOperator = { readonly token: string; readonly nextIndex: number };
 type SyntaxError = { readonly error: string };
 
 const REDIRECT_OPERATORS = ["<<<", "<<-", "<<", "<>", "<&", ">>", ">|", ">&", "&>>", "&>", "<", ">"] as const;
-const DESCRIPTOR_PREFIX = /^(?:[0-9]+|\{[a-zA-Z_]\w*\})(?=[<>])/u;
-const FD_OPERAND = /^([0-9])(-?)$/u;
+const DESCRIPTOR_PREFIX = /^(?:\d+|\{[a-zA-Z_]\w*\})(?=[<>])/u;
+const FD_OPERAND = /^(\d)(-?)$/u;
 
-/** Read one whole operator at a lexical boundary; do not salvage an invalid run. */
 export function readRedirectOperator(source: string, index: number): RedirectOperator | SyntaxError | undefined {
   const descriptor = /^[0-9{]/u.test(source[index] ?? "") ? DESCRIPTOR_PREFIX.exec(source.slice(index))?.[0] ?? "" : "";
   if (descriptor.length > 1) return { error: "Unsupported shell redirection descriptor." };
@@ -47,9 +47,8 @@ type RedirectEffect =
   | { readonly kind: "document" | "here-string" | "close" | "unknown"; readonly fd: number }
   | { readonly kind: "copy" | "move"; readonly fd: number; readonly from: number };
 
-/** Interpret an already validated operator/target pair. */
 export function redirectEffect({ operator, target }: Redirect): RedirectEffect | SyntaxError {
-  const explicitFd = /^[0-9]/u.test(operator);
+  const explicitFd = /^\d/u.test(operator);
   const form = explicitFd ? operator.slice(1) : operator;
   const combinedOutput = form === "&>" || form === "&>>";
   const fd = explicitFd ? Number(operator[0]) : Number(combinedOutput || form.startsWith(">"));
@@ -64,7 +63,7 @@ export function redirectEffect({ operator, target }: Redirect): RedirectEffect |
   if (target.value === "-") return { kind: "close", fd };
   const descriptor = FD_OPERAND.exec(target.value);
   if (descriptor) return { kind: descriptor[2] ? "move" : "copy", fd, from: Number(descriptor[1]) };
-  if (operator === ">&" && target.value !== "" && !/^[0-9]+-?$/u.test(target.value)) {
+  if (operator === ">&" && target.value !== "" && !/^\d+-?$/u.test(target.value)) {
     return { kind: "file", fd, read: false, write: true, stderr: true };
   }
   return { error: "Unsupported shell redirection descriptor operand." };
@@ -74,7 +73,6 @@ type StdinBinding =
   | { readonly kind: "none" | "unknown" | "file" }
   | { readonly kind: "document" | "here-string"; readonly redirect: Redirect };
 
-/** A duplication snapshots the current open binding, not the descriptor number. */
 export function stdinBinding(redirects: readonly Redirect[]): StdinBinding {
   const descriptors = new Map<number, StdinBinding>();
   for (const redirect of redirects) {
@@ -101,25 +99,25 @@ export function stdinBinding(redirects: readonly Redirect[]): StdinBinding {
   return descriptors.get(0) ?? { kind: "none" };
 }
 
-/** Select a program from exec's role-separated arguments, not its redirects. */
 export function execProgramIndex(args: readonly string[]): number | "unknown" | undefined {
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? "";
-    if (arg === "--") {
-      const program = args[index + 1];
-      if (program === undefined) return undefined;
-      return program === "" ? "unknown" : index + 1;
-    }
+    if (arg === "--") return explicitExecProgramIndex(args, index + 1);
     if (arg === "") return "unknown";
     if (!arg.startsWith("-") || arg === "-") return index;
     const labelIndex = arg.indexOf("a", 1);
     if (!/^[cl]*$/u.test(arg.slice(1, labelIndex < 0 ? arg.length : labelIndex))) return "unknown";
-    if (labelIndex === arg.length - 1) {
-      index += 1;
-      if (index >= args.length) return "unknown";
-    }
+    if (labelIndex !== arg.length - 1) continue;
+    index += 1;
+    if (index >= args.length) return "unknown";
   }
   return undefined;
+}
+
+function explicitExecProgramIndex(args: readonly string[], index: number): number | "unknown" | undefined {
+  const program = args[index];
+  if (program === undefined) return undefined;
+  return program === "" ? "unknown" : index;
 }
 
 export function splitInvocation(tokens: readonly ShellWord[]): InvocationWords | SyntaxError {
@@ -143,7 +141,10 @@ export function splitInvocation(tokens: readonly ShellWord[]): InvocationWords |
     redirects.push(redirect);
     index += 1;
   }
+  return { words, redirects, stdin: invocationStdin(redirects) };
+}
+
+function invocationStdin(redirects: readonly Redirect[]): InvocationWords["stdin"] {
   const binding = stdinBinding(redirects).kind;
-  const stdin = binding === "document" || binding === "file" ? "data" : binding;
-  return { words, redirects, stdin };
+  return binding === "document" || binding === "file" ? "data" : binding;
 }

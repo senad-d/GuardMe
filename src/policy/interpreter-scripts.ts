@@ -1,6 +1,7 @@
 import { basename, extname } from "node:path";
 
 import {
+  PROCESS_ENVIRONMENT_FILE,
   containsCredentialStoreLiteral,
   containsProtectedEnvReference,
   extractExecutableCommandSegments,
@@ -9,14 +10,6 @@ import {
 } from "./commands.ts";
 import type { ExtractedScriptCommand } from "./script-content.ts";
 import { collapseByCharacter } from "./text-utils.ts";
-
-// Script files run by an interpreter (`python3 x.py`, `node x.js`, `./x.py`)
-// skip every shell check unless GuardMe reads them first. This module finds
-// such executions and reports what a script would do that GuardMe guards:
-// shell commands it spawns, environment dumps, credential-store paths,
-// writes or deletes on literal paths, and decode-then-execute tricks.
-// Ordinary application code (named `process.env.PORT` reads, project file
-// I/O, test cleanup) produces no finding.
 
 export type ScriptLanguage = "javascript" | "python" | "ruby" | "perl" | "php";
 
@@ -37,7 +30,7 @@ export interface ScriptFinding {
   readonly marker: string;
 }
 
-export type ScriptPathAction = "write" | "delete";
+export type ScriptPathAction = "write" | "delete" | "read";
 
 export interface ScriptPathAccess {
   readonly path: string;
@@ -50,6 +43,7 @@ export interface InterpreterScriptAnalysis {
   readonly findings: readonly ScriptFinding[];
   readonly commands: readonly ExtractedScriptCommand[];
   readonly pathAccesses: readonly ScriptPathAccess[];
+  readonly relativeAccesses: readonly ScriptPathAccess[];
 }
 
 interface SourceLine {
@@ -60,7 +54,6 @@ interface SourceLine {
 interface CallMatch {
   readonly api: string;
   readonly argsStart: number;
-  /** False for `system "ls"`: the argument list ends at the line end. */
   readonly parenthesized: boolean;
 }
 
@@ -77,16 +70,13 @@ const EXTENSION_LANGUAGES: Readonly<Record<string, ScriptLanguage>> = {
   ".rb": "ruby", ".pl": "perl", ".pm": "perl", ".php": "php",
 };
 
-// Options whose next word is a value, not the script path.
 const VALUE_OPTIONS = new Set([
   "-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "--conditions", "-C", "--title",
   "--input-type", "--stack-size", "--max-old-space-size", "-X", "-W", "--config", "-c", "--cwd",
 ]);
-// Options that mean the code comes from somewhere other than a script file.
 const INLINE_OPTIONS = new Set(["-e", "-E", "-p", "--eval", "--print", "-m", "-r", "-c"]);
 const RUN_SUBCOMMANDS = new Set(["run", "exec", "x"]);
 const MULTI_FILE_FLAGS = new Set(["--test"]);
-// For bun a bare word after `bun`/`bun run` is a package.json script name.
 const EXTENSION_REQUIRED_INTERPRETERS = new Set(["bun"]);
 const MAX_CALL_ARGUMENT_CHARS = 4000;
 const STRING_LITERAL = /(["'`])((?:\\.|(?!\1)[^\\\n])*)\1/gu;
@@ -96,6 +86,24 @@ export function detectInterpreterScriptExecutions(command: string): readonly Int
     const argv = segment.runnerInterpreter?.words.map(({ value }) => value) ?? segment.argv;
     const source = segment.runnerInterpreter?.source ?? segment.programSource;
     return interpreterExecutionsFromTokens(argv, source, segment.segmentId);
+  });
+}
+
+export interface InlineInterpreterProgram {
+  readonly segmentId: number;
+  readonly code: string;
+  readonly invocation: string;
+  readonly language: ScriptLanguage;
+}
+
+export function detectInlineInterpreterPrograms(command: string): readonly InlineInterpreterProgram[] {
+  return extractExecutableCommandSegments(command).flatMap((segment) => {
+    const argv = segment.runnerInterpreter?.words.map(({ value }) => value) ?? segment.argv;
+    const source = segment.runnerInterpreter?.source ?? segment.programSource;
+    const interpreter = basename(argv[0] ?? "").toLowerCase();
+    const language = INTERPRETER_LANGUAGES[interpreter] ?? INTERPRETER_LANGUAGES[interpreter.replace(/(?<=[a-z])[\d.]+$/u, "")];
+    if (source.kind !== "inline" || !language) return [];
+    return [{ segmentId: segment.segmentId, code: source.words.map(({ value }) => value).join("\n"), invocation: argv.map(quoteCommandToken).join(" "), language }];
   });
 }
 
@@ -121,8 +129,6 @@ function interpreterExecutionsFromTokens(tokens: readonly string[], source: Prog
     .map((rawPath) => ({ segmentId, rawPath, invocation, language: EXTENSION_LANGUAGES[extname(rawPath).toLowerCase()] ?? language }));
 }
 
-// `-r` means --require for node but a one-liner for ruby; `-c` is a config
-// value for deno/bun but inline code for python.
 function isInlineOption(arg: string, language: ScriptLanguage): boolean {
   if (arg === "-r") {
     return language === "php";
@@ -161,7 +167,6 @@ function hasScriptExtension(path: string): boolean {
   return Object.hasOwn(EXTENSION_LANGUAGES, extname(path).toLowerCase());
 }
 
-/** Language of a directly executed file from its extension or shebang, if it is an interpreter script. */
 export function interpreterScriptLanguage(path: string, content: string): ScriptLanguage | undefined {
   const byExtension = EXTENSION_LANGUAGES[extname(path).toLowerCase()];
   if (byExtension) {
@@ -181,10 +186,12 @@ export function analyzeInterpreterScript(content: string, language: ScriptLangua
   const findings: ScriptFinding[] = [];
   const commands: ExtractedScriptCommand[] = [];
   const pathAccesses: ScriptPathAccess[] = [];
+  const relativeAccesses: ScriptPathAccess[] = [];
   const subprocessContext = hasSubprocessContext(content, language);
   for (const [index, line] of lines.entries()) {
     findings.push(...envDumpFindings(lines, index, language), ...credentialFindings(line));
     pathAccesses.push(...literalPathAccesses(line, language));
+    relativeAccesses.push(...relativePathAccesses(line, language));
   }
   for (const call of subprocessCalls(content, language, subprocessContext)) {
     const line = lineNumberAt(content, call.argsStart);
@@ -199,11 +206,9 @@ export function analyzeInterpreterScript(content: string, language: ScriptLangua
     commands.push(extractedCommand(backtick.command, lineNumberAt(content, backtick.offset), sourcePath));
   }
   findings.push(...obfuscatedExecutionFindings(content, language));
-  return { findings, commands, pathAccesses };
+  return { findings, commands, pathAccesses, relativeAccesses };
 }
 
-// Whole-line comments are dropped so documentation such as `# never run
-// rm -rf ~` does not count as code.
 const COMMENT_PREFIXES: Readonly<Record<ScriptLanguage, readonly string[]>> = {
   javascript: ["//", "*", "/*"], php: ["//", "#", "*", "/*"], python: ["#"], ruby: ["#"], perl: ["#"],
 };
@@ -216,7 +221,6 @@ function codeLines(content: string, language: ScriptLanguage): readonly SourceLi
     .filter((line) => !commentPrefixes.some((prefix) => line.text.trimStart().startsWith(prefix)));
 }
 
-// Printing or serializing the whole environment is always a dump.
 const ENV_DUMP_SINKS: Readonly<Record<ScriptLanguage, readonly RegExp[]>> = {
   javascript: [
     /JSON\.stringify\(\s*(?:process\.env|Bun\.env)\s*[,)]/u,
@@ -230,9 +234,6 @@ const ENV_DUMP_SINKS: Readonly<Record<ScriptLanguage, readonly RegExp[]>> = {
   php: [/\bgetenv\(\s*\)/u, /\b(?:print_r|var_dump|var_export|json_encode)\(\s*\$_(?:ENV|SERVER)\b/u],
 };
 
-// Enumerating the environment is also how child-process environments are
-// built (`Object.entries(process.env).filter(...)`), so it counts only when
-// output follows within a few lines.
 const ENV_ENUMERATIONS: Readonly<Record<ScriptLanguage, readonly RegExp[]>> = {
   javascript: [
     /Object\.(?:keys|values|entries|getOwnPropertyNames)\(\s*(?:process\.env|Bun\.env)\s*\)/u,
@@ -249,7 +250,7 @@ const ENUMERATION_SINK_WINDOW = 2;
 
 function envDumpFindings(lines: readonly SourceLine[], index: number, language: ScriptLanguage): readonly ScriptFinding[] {
   const line = lines[index]!;
-  const direct = ENV_DUMP_SINKS[language].some((pattern) => pattern.test(line.text.trimEnd()));
+  const direct = ENV_DUMP_SINKS[language].some((pattern) => pattern.test(line.text.trimEnd())) || stringLiterals(line.text).some((literal) => PROCESS_ENVIRONMENT_FILE.test(literal));
   const enumerated = ENV_ENUMERATIONS[language].some((pattern) => pattern.test(line.text))
     && lines.slice(index, index + ENUMERATION_SINK_WINDOW + 1).some((candidate) => OUTPUT_SINKS.test(candidate.text));
   return direct || enumerated
@@ -262,9 +263,6 @@ const FILE_READ_MARKERS = [
   /config\(\s*\{\s*path|File\.read|IO\.read|File\.open|file_get_contents|fopen|parse_ini_file|copyFile|cpSync|shutil\.copy/u,
 ];
 
-// A credential-store path anchored at / or ~ (or joined onto the home
-// directory) is a target; a relative mention such as '.aws/credentials' in
-// test data counts only when the same line reads a file.
 function credentialFindings(line: SourceLine): readonly ScriptFinding[] {
   const literals = stringLiterals(line.text);
   const reads = FILE_READ_MARKERS.some((pattern) => pattern.test(line.text));
@@ -314,19 +312,60 @@ function hasHomeExpression(text: string): boolean {
   return HOME_EXPRESSIONS.some((pattern) => pattern.test(text));
 }
 
-// Writes and deletes are judged by the path policy later; only literal paths
-// that leave the project (absolute or ~) or the home directory itself are
-// reported, so project-relative file handling stays silent.
+const CONTROL_FILE = /(?:^|\/)\.pi\/(?:guardme\.yaml|agent\/guardme-(?:settings\.json|state\.jsonl))$|(?:^|\/)\.git\/(?:hooks\/[^/]+|config)$/u;
+const CONTROL_FOLDER = /(?:^|\/)\.pi(?:\/agent)?\/?$/u;
+
+const FILE_CHANGE_CALLS: Readonly<Record<ScriptLanguage, RegExp>> = {
+  javascript: /(?:writeFile|appendFile|createWriteStream|copyFile|cp|rename|mkdir|symlink|chmod|chown|rm|rmdir|unlink|truncate|remove|emptyDir)(?:Sync)?$/u,
+  python: /(?:open|rename|replace|remove|unlink|rmdir|rmtree|copy\w*|move|makedirs|mkdir|symlink|chmod|chown)$/u,
+  ruby: /(?:write|open|delete|unlink|rm\w*|cp\w*|mv|mkdir_p|touch)$/u,
+  perl: /(?:open|unlink|rmdir|rmtree|remove_tree)$/u,
+  php: /(?:file_put_contents|fopen|unlink|rmdir|copy|rename|mkdir|symlink|chmod)$/u,
+};
+
+function isDirectFileArgument(line: string, literal: string, language: ScriptLanguage): boolean {
+  for (let at = line.indexOf(literal); at >= 0; at = line.indexOf(literal, at + 1)) {
+    let depth = 0;
+    for (let index = at - 1; index >= 0; index -= 1) {
+      const character = line[index];
+      if (character === ")") depth += 1;
+      else if (character === "(" && depth > 0) depth -= 1;
+      else if (character === "(") {
+        const callee = /[\w$.]+$/u.exec(line.slice(0, index).trimEnd())?.[0] ?? "";
+        if (FILE_CHANGE_CALLS[language].test(callee)) return true;
+        break;
+      }
+    }
+  }
+  return false;
+}
+
 function literalPathAccesses(line: SourceLine, language: ScriptLanguage): readonly ScriptPathAccess[] {
   const action = scriptPathAction(line.text, language);
   if (!action) {
     return [];
   }
-  const paths = stringLiterals(line.text).filter((literal) => literal.startsWith("/") || literal === "~" || literal.startsWith("~/"));
+  const isControlPath = (literal: string) => CONTROL_FILE.test(literal) || (action === "delete" && CONTROL_FOLDER.test(literal));
+  const paths = stringLiterals(line.text).filter((literal) => literal.startsWith("/") || literal === "~" || literal.startsWith("~/") ||
+    (isControlPath(literal) && isDirectFileArgument(line.text, literal, language)));
   if (hasHomeExpression(line.text) && !paths.some((path) => path.startsWith("~"))) {
     paths.push("~");
   }
   return paths.map((path) => ({ path, action, line: line.number, preview: line.text.trim().slice(0, 160) }));
+}
+
+export function isControlPath(path: string, action: ScriptPathAction): boolean {
+  return CONTROL_FILE.test(path) || (action === "delete" && CONTROL_FOLDER.test(path));
+}
+
+function relativePathAccesses(line: SourceLine, language: ScriptLanguage): readonly ScriptPathAccess[] {
+  const action = scriptPathAction(line.text, language);
+  if (!action) {
+    return [];
+  }
+  return stringLiterals(line.text)
+    .filter((literal) => /^[^/~\s$`*?{}<>|][^\s$`*?{}<>|]*$/u.test(literal) && !isControlPath(literal, action) && isDirectFileArgument(line.text, literal, language))
+    .map((path) => ({ path, action, line: line.number, preview: line.text.trim().slice(0, 160) }));
 }
 
 function scriptPathAction(text: string, language: ScriptLanguage): ScriptPathAction | undefined {
@@ -353,6 +392,8 @@ const SUBPROCESS_CALLS: Readonly<Record<ScriptLanguage, readonly RegExp[]>> = {
     /(?<![\w.$])(execSync|execFileSync|spawnSync|execFile|exec|spawn|execa|execaSync|execaCommand|execaCommandSync)\s*\(/gu,
     /\b(?:child_process|childProcess|cp)\.(execSync|execFileSync|spawnSync|execFile|exec|spawn|execa|execaSync|execaCommand|execaCommandSync)\s*\(/gu,
     /Bun\.(spawn|spawnSync)\s*\(|new\s+Deno\.(Command)\s*\(/gu,
+    /\b(?:require|import)\(\s*["'](?:node:)?child_process["']\s*\)\s*\)?\s*\.\s*(execSync|execFileSync|spawnSync|execFile|exec|spawn)\s*\(/gu,
+    /\.\s*(execSync|execFileSync|spawnSync)\s*\(/gu,
   ],
   python: [
     /\bsubprocess\.(run|call|check_call|check_output|Popen|getoutput|getstatusoutput)\s*\(/gu,
@@ -367,7 +408,6 @@ const SUBPROCESS_CALLS: Readonly<Record<ScriptLanguage, readonly RegExp[]>> = {
   php: [/(?<![\w$>])(shell_exec|exec|system|passthru|proc_open|popen)\s*\(/gu],
 };
 
-// `from subprocess import run` then `run([...])`.
 const PYTHON_IMPORTED_CALLS = /(?<![\w.])(run|call|check_call|check_output|Popen|getoutput)\s*\(/gu;
 
 function subprocessCalls(content: string, language: ScriptLanguage, subprocessContext: boolean): readonly CallMatch[] {
@@ -377,12 +417,15 @@ function subprocessCalls(content: string, language: ScriptLanguage, subprocessCo
   const calls: CallMatch[] = [];
   const masked = maskComments(content, language);
   const matches = SUBPROCESS_CALLS[language].flatMap((pattern) => [...masked.matchAll(pattern)]).sort((a, b) => a.index - b.index);
+  const seen = new Set<number>();
   for (const match of matches) {
-    if (isDefinitionAt(masked, match.index ?? 0, match[0].length)) {
+    const argsStart = (match.index ?? 0) + match[0].length;
+    if (seen.has(argsStart) || isDefinitionAt(masked, match.index ?? 0, match[0].length)) {
       continue;
     }
+    seen.add(argsStart);
     const api = match.slice(1).find((group) => group !== undefined) ?? match[0];
-    calls.push({ api, argsStart: (match.index ?? 0) + match[0].length, parenthesized: match[0].trimEnd().endsWith("(") });
+    calls.push({ api, argsStart, parenthesized: match[0].trimEnd().endsWith("(") });
   }
   if (language === "python" && /from\s+subprocess\s+import/u.test(content)) {
     for (const match of masked.matchAll(PYTHON_IMPORTED_CALLS)) {
@@ -392,7 +435,6 @@ function subprocessCalls(content: string, language: ScriptLanguage, subprocessCo
   return calls;
 }
 
-// `async exec(command, args) {` or `exec() {` defines a method; it runs nothing.
 function isDefinitionAt(content: string, offset: number, length: number): boolean {
   const lineStart = content.lastIndexOf("\n", offset) + 1;
   const before = content.slice(lineStart, offset).trimEnd();
@@ -401,7 +443,6 @@ function isDefinitionAt(content: string, offset: number, length: number): boolea
   return /\b(?:async|function|def|get|set)$/u.test(before) || /^[^()]*\)\s*(?:\{|=>)/u.test(after);
 }
 
-// Ruby, Perl and PHP run backtick and %x()/qx() strings through the shell.
 const BACKTICK_COMMANDS = /`([^`\n]*)`|%x\(([^)\n]*)\)|qx\(([^)\n]*)\)|qx\{([^}\n]*)\}/gu;
 
 function backtickCommands(content: string, language: ScriptLanguage): readonly { readonly command: string; readonly offset: number }[] {
@@ -419,8 +460,6 @@ function maskComments(content: string, language: ScriptLanguage): string {
   return content.split("\n").map((line) => prefixes.some((prefix) => line.trimStart().startsWith(prefix)) ? " ".repeat(line.length) : line).join("\n");
 }
 
-// Builds the shell command a call would run from literal arguments. Returns
-// undefined when the command itself is computed.
 function subprocessCommand(content: string, call: CallMatch, language: ScriptLanguage): string | undefined {
   const window = content.slice(call.argsStart, call.argsStart + MAX_CALL_ARGUMENT_CHARS);
   const args = topLevelArguments(call.parenthesized ? window : window.split("\n")[0] ?? "");
@@ -431,7 +470,6 @@ function subprocessCommand(content: string, call: CallMatch, language: ScriptLan
   const programList = first.startsWith("[");
   const list = programList ? first : args[1]?.trim();
   if (!list?.startsWith("[")) {
-    // exec("...") and run("...", shell=True) already contain shell text.
     return literalText(first) ?? EXECUTABLE_EXPRESSIONS.get(first);
   }
   if (!list.endsWith("]")) return undefined;
@@ -442,8 +480,6 @@ function subprocessCommand(content: string, call: CallMatch, language: ScriptLan
     words.unshift(executable);
   }
   if (!words[0]) return undefined;
-  // With a shell, argv is not necessarily a list of literal shell words.
-  // Python runs its first element as shell text; Node joins them with spaces.
   const shell = subprocessShellMode(language, args.slice(programList ? 1 : 2));
   if (shell === undefined) return undefined;
   if (shell) return language === "python" ? words[0] : words.join(" ");
@@ -452,8 +488,6 @@ function subprocessCommand(content: string, call: CallMatch, language: ScriptLan
 
 const EXECUTABLE_EXPRESSIONS = new Map([["process.execPath", "node"], ["sys.executable", "python3"]]);
 
-// An opaque options object can enable shell parsing too. When we can't tell
-// which representation to inspect, use the existing uninspectable-call path.
 function subprocessShellMode(language: ScriptLanguage, options: readonly string[]): boolean | undefined {
   if (language === "python") return pythonSubprocessShellMode(options);
   const object = options[0]?.trim();
@@ -476,8 +510,6 @@ function javascriptSubprocessShellMode(object: string): boolean | undefined {
   if (!object.startsWith("{") || !object.endsWith("}")) return undefined;
   let shell = false;
   for (const entry of topLevelArguments(object.slice(1, -1)).map((value) => value.trim()).filter(Boolean)) {
-    // Simple named properties and shorthand only: a spread, computed key or
-    // accessor may supply a shell option we cannot resolve statically.
     const colon = entry.indexOf(":");
     const key = colon < 0 ? entry : entry.slice(0, colon).trimEnd();
     const name = /^["']?([\w$]+)["']?$/u.exec(key)?.[1];
@@ -499,8 +531,6 @@ function literalArgvWord(argument: string, language: ScriptLanguage): string | u
   return EXECUTABLE_EXPRESSIONS.get(argument) ?? literalText(argument, language);
 }
 
-// A quoted literal, an f-string or a template literal with placeholders
-// replaced by $ARG; anything else is computed.
 function literalText(argument: string, argvLanguage?: ScriptLanguage): string | undefined {
   const match = /^[fFrRbBuU]{0,2}(["'`])([\s\S]*)\1$/u.exec(argument);
   if (!match) {
@@ -508,7 +538,6 @@ function literalText(argument: string, argvLanguage?: ScriptLanguage): string | 
   }
   const body = match[2] ?? "";
   if (!argvLanguage) return replaceBracedInterpolations(body, ["$", ""]).replaceAll(String.raw`\n`, "\n");
-  // Braces in regular Python/JS strings (e.g. inline code) are literal.
   const plain = (argvLanguage === "python" && !/^[rbfu]*f/iu.test(argument)) || (argvLanguage === "javascript" && match[1] !== "`");
   const prefixes = argvLanguage === "javascript" ? ["$"] : ["$", ""];
   const text = plain ? body : replaceBracedInterpolations(body, prefixes);
@@ -519,8 +548,6 @@ function literalText(argument: string, argvLanguage?: ScriptLanguage): string | 
   });
 }
 
-// Scan each placeholder once, including malformed/nested input, without
-// retrying an unbounded regex at every opening brace.
 function replaceBracedInterpolations(value: string, prefixes: readonly string[]): string {
   let output = "";
   let cursor = 0;
@@ -611,7 +638,7 @@ function obfuscatedExecutionFindings(content: string, language: ScriptLanguage):
   return [finding("dangerous", "Script decodes data and executes it as code, which hides what it runs", line, lineText(content, line), "decode-exec")];
 }
 
-function extractedCommand(command: string, line: number, sourcePath: string): ExtractedScriptCommand {
+export function extractedCommand(command: string, line: number, sourcePath: string): ExtractedScriptCommand {
   const preview = collapseByCharacter(command, (character) => /\s/u.test(character)).slice(0, 160);
   return {
     command,

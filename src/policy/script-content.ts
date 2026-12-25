@@ -268,7 +268,6 @@ function extractMakefileRecipes(content: string, sourcePath: string | undefined)
   });
 }
 
-// `VAR := $(shell ...)` runs at Makefile parse time, before any recipe.
 function findMakefileShellExpansionStart(line: string, searchIndex: number): number | undefined {
   let start = line.indexOf("$(shell", searchIndex);
   while (start >= 0) {
@@ -405,7 +404,6 @@ function parseCiRunHeader(line: string): { readonly indent: number; readonly val
   return { indent, value: line.slice(valueStart).trim() };
 }
 
-// Accepts `run:`, `run :`, `"run":`, and `'run':` — all YAML-legal step keys.
 function parseCiRunKeyEnd(line: string, cursor: number): number | undefined {
   let index = cursor;
   const quote = line[index];
@@ -464,7 +462,6 @@ function extractShellScriptCommands(
   const commands: ExtractedScriptCommand[] = [];
   const heredocs = prepareShellHeredocs(content);
   if (heredocs.error) {
-    // Preserve the full malformed/unsupported construct for fail-closed policy evaluation.
     return [commandRecord(content, lineOffset, context, label, sourcePath)];
   }
   const heredocRanges = (heredocs.ranges ?? []).map((range) => ({
@@ -645,7 +642,6 @@ function normalizeCommand(command: string): string {
   return collapseWhitespace(command.trim());
 }
 
-/** Shell text by its shebang, its extension, or the shell that runs it (`sh x`). */
 export function isShellScript(pathValue: string, content: string, shellHint: boolean): boolean {
   return shellHint || hasShellShebang(content) || isShellPath(pathValue);
 }

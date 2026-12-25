@@ -307,7 +307,6 @@ test("approval flow offers no saved rule for a command with secret-like values",
     environment: { GUARDME_APPROVAL_MODE: "interactive" },
   });
 
-  // "kubectl --token ..." has no subcommand to generalise to, so the rule would be the literal command.
   await evaluateGuardedToolCall({ toolName: "bash", input: { command: "kubectl --token secret-value" } }, ctx);
   const second = await evaluateGuardedToolCall({ toolName: "bash", input: { command: "kubectl --token secret-value" } }, ctx);
 
@@ -496,7 +495,6 @@ test("guard does not offer project rules in untrusted projects", async () => {
   await evaluateGuardedToolCall({ toolName: "bash", input: { command: "find build -delete" } }, ctx);
   const second = await evaluateGuardedToolCall({ toolName: "bash", input: { command: "find build -delete" } }, ctx);
 
-  // The project scope is not offered, so the answer counts as a cancelled prompt.
   assert.equal(offered.includes(label), false);
   assert.match(second.reason, /deny-once/);
   await assert.rejects(readFile(paths.localPolicyPath, "utf8"));

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -268,7 +268,6 @@ test("read-only path grants outside the project require anchored patterns", asyn
 
   assert.equal(piAuth.outcome, "deny");
   assert.equal(piAuth.hard, true);
-  // Reads are open across the system once credential rules pass.
   assert.equal(otherProjectPi.outcome, "allow");
   assert.equal(otherProjectGit.outcome, "allow");
   assert.equal(globalPolicyRead.outcome, "allow");
@@ -426,7 +425,6 @@ test("path identity: path and command grants and a warned retry cannot override 
 });
 
 test("path identity: inspection and edit read effects hard-block even with an explicit grant", () => {
-  // Model only the policy records consumed before inspection; no script or pseudo-file is opened.
   const cases = [
     { label: "local script", raw: "run.sh", target: {}, request: { toolName: "bash", fingerprintSeed: "local-script-read:run.sh" } },
     { label: "package manifest", raw: "package.json", target: { directoryChange: true }, request: { toolName: "bash", fingerprintSeed: "package-script-read:demo" } },
@@ -582,30 +580,69 @@ test("path identity: scratch removal review cannot be waived by a different patt
   assert.equal(decide(scratchFile, scratchFile), "allow");
 });
 
-test("path identity: an unmodeled cut input is refused before command grants", async () => {
+const ENVIRONMENT_READS = [
+  "ls -l /proc/self/environ; sort /proc/self/environ", "test -r /proc/self/environ && nl /proc/self/environ",
+  "sort /proc/1/environ", "sort -z /proc/self/environ", "nl /proc/1/environ", "jq -R . /proc/1/environ", "sort /proc/thread-self/environ", "sort /proc/1/task/2/environ",
+  "uniq /proc/self/environ", "paste /proc/self/environ", "tac /proc/self/environ", "column /proc/self/environ", "diff /proc/self/environ /dev/null",
+  "cut -d '' -f1 /proc/self/environ", "cut -c1-80 /proc/1/environ", "cut --output-delimiter=x -f1 /proc/self/environ", "sort --files0-from=/proc/self/environ",
+  "node tool.js /proc/self/environ", 'f=/proc/self/environ; sort "$f"', "sort notes.txt /proc/self/environ", "true && sort /proc/self/environ", "timeout 5 sort /proc/self/environ",
+];
+const ENVIRONMENT_PATTERNS = [
+  "sort /proc/*/environ", "sort /proc/[0-9]*/environ", "sort /proc/s?lf/environ", "sort /proc/self/env*", "sort /proc/{self,1}/environ", "sort /proc/*/task/*/environ",
+  "sort /pro?/1/environ", "cut -c1-80 /proc/4242*/environ", "nl /proc/*/e*",
+];
+
+test("path identity: a process environment is refused as a word of any command, under no command grant", async () => {
   const cwd = outsideRoot("guardme-identity-reader-");
   await writeFile(join(cwd, "notes.txt"), "note");
-  const command = "cut -c 1 notes.txt";
-  const compound = "printf note | command cut -c 1 notes.txt > generated.txt";
+  const commands = [...ENVIRONMENT_READS, ...ENVIRONMENT_PATTERNS];
   const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy()),
-    sourcePolicyConfig("local", { ...createEmptyPolicyConfig(), allowCommands: [{ pattern: command }, { pattern: compound }] })]).config;
-  for (const text of [command, compound, "cat notes.txt"]) {
-    const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command: text } }, cwd);
-    assert.ok("request" in mapped);
+    sourcePolicyConfig("local", { ...createEmptyPolicyConfig(), allowCommands: commands.map((pattern) => ({ pattern })), allowPaths: [{ pattern: "/proc/**" }] })]).config;
+  for (const command of commands) {
+    const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
+    assert.ok("request" in mapped, command);
     const decision = evaluatePolicyRequest({ policy, ...mapped });
-    if (text.startsWith("cat")) {
-      assert.equal(decision.outcome, "allow");
-    } else {
-      assert.deepEqual(decisionFlags(decision), hardBlock);
-      assert.match(decision.reason, /file inputs/);
-      const mockRead = { ...mapped.request, targets: [{ kind: "path", raw: "notes.txt", canonicalPath: processIdentity, action: "read" }] };
-      const retry = evaluatePolicyRequest({
-        policy, request: mockRead, commandClassification: mapped.commandClassification,
-        warnedFingerprints: new Set([createPolicyFingerprint(mockRead)]),
-      });
-      assert.deepEqual(decisionFlags(retry), hardBlock);
-    }
+    assert.deepEqual(decisionFlags(decision), hardBlock, command);
+    assert.match(decision.reason, /process or thread environment/u, command);
+    const retry = evaluatePolicyRequest({ policy, ...mapped, warnedFingerprints: new Set([createPolicyFingerprint(mapped.request)]) });
+    assert.deepEqual(decisionFlags(retry), hardBlock, command);
   }
+});
+
+test("path identity: a name, a test, a text and another file of a process stay as they are", async () => {
+  const cwd = outsideRoot("guardme-identity-reader-");
+  const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
+  for (const command of [
+    "ls -l /proc/self/environ", "stat /proc/self/environ", "test -r /proc/self/environ && echo yes", "echo /proc/self/environ", "printf '%s\\n' /proc/self/environ",
+    "sort /proc/cpuinfo", "sort /proc/self/status", "cut -d: -f1 /proc/self/status", "nl /proc/meminfo", "sort /proc/*/status", "sort /process/1/environ", "sort data/proc/1/environ",
+    "git commit -m 'read /proc/self/environ no more'",
+  ]) {
+    const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
+    assert.ok("request" in mapped, command);
+    assert.equal(evaluatePolicyRequest({ policy, ...mapped }).outcome, "allow", command);
+  }
+});
+
+test("path identity: cut follows the rules of every other text utility", async () => {
+  const { cwd, decide } = await keyFileProject(() => ["vault/**"]);
+  await writeFile(join(cwd, "notes.txt"), "note");
+  for (const command of [
+    "git log --oneline | cut -c1-80", "cut -c 1 notes.txt", "cut -d: -f1 /etc/passwd", "echo a,b | cut -d, -f2", "cut --version", "printf note | command cut -c 1 notes.txt > generated.txt",
+    "cut -d, -f1 src/*.ts", "cut -f1 plain.txt | sort -u",
+  ]) {
+    assert.equal((await decide(command)).decision.outcome, "allow", command);
+  }
+  const refused = {
+    "cut -f1 vault/one.txt": "zeroAccessPaths", "cut -f1 vault/*.txt": "zeroAccessPaths", "cut -f1 < vault/one.txt": "zeroAccessPaths", "cut -f1 \"$(cat vault/one.txt)\"": "zeroAccessPaths",
+    "ls vault | xargs cut -f1": "zeroAccessPaths", "cut --output-delimiter=x -f1 vault/one.txt": "zeroAccessPaths", "cd vault && cut -f1 one.txt": "zeroAccessPaths",
+    "cut -c1-80 .env": "hardDeny", "cut -c1-80 ~/.aws/credentials": "hardDeny", "cut -f1 /proc/self/environ": "hardDeny", "cut -f1 < /proc/self/environ": "hardDeny",
+  };
+  for (const [command, category] of Object.entries(refused)) {
+    const { decision } = await decide(command);
+    assert.deepEqual([decision.outcome, decision.matchedRules[0]?.category], ["deny", category], command);
+  }
+  const { decision } = await decide("cut -f1 src/closed/x", { denyPaths: [{ pattern: "src/closed/**" }] });
+  assert.deepEqual([decision.outcome, decision.matchedRules[0]?.category], ["deny", "denyPaths"]);
 });
 
 test("path identity: an exactly allowed cut version query follows ordinary policy", () => {
@@ -691,7 +728,7 @@ test("inside-project reads and writes are allowed by default when no deny or pro
 });
 
 test("outside-project reads are allowed by default and readOnlyPaths still match first", async () => {
-  const root = await mkdtemp(join(tmpdir(), "guardme-eval-outside-read-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "guardme-eval-outside-read-")));
   const cwd = join(root, "project");
   const outside = join(root, "outside.txt");
   await mkdir(cwd, { recursive: true });
@@ -901,7 +938,7 @@ test("security scanner defaults allow bare, version and scan commands without we
 });
 
 test("outside-project mutations require explicit allow and no protection", async () => {
-  const root = await mkdtemp(join(tmpdir(), "guardme-eval-outside-write-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "guardme-eval-outside-write-")));
   const cwd = join(root, "project");
   const outside = join(root, "outside.txt");
   await mkdir(cwd, { recursive: true });
@@ -1015,7 +1052,6 @@ test("allowed command families can discard output through /dev/null", async () =
   }
 });
 
-// A detached server's empty stdin: the live guard tags the redirect target as a read.
 test("allowed commands can read stdin from /dev/null", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "guardme-eval-null-stdin-"));
   const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
@@ -1238,7 +1274,6 @@ test("generic shell commands default-deny as policy-missing and prompt on repeat
 test("script-content command requests require exact command allows", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "guardme-eval-script-content-exact-"));
   const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [{ pattern: "*", reason: "too broad" }] });
-  // Not a built-in harmless segment (echo, set, test, cd, project scripts pass without a rule).
   const { request, classified } = shellRequest(cwd, "make build");
 
   const decision = evaluatePolicyRequest({
@@ -1457,8 +1492,6 @@ test("shell function definitions and trap bodies are classified by what they run
   assert.notEqual(decide("trap 'frobnicate --now' EXIT").outcome, "allow");
 });
 
-// Commands agents run on the container/EC2 image and in Electron and Android
-// projects; wrappers stay checked by the command they launch.
 test("built-in rules cover lookups, image tools, Electron and Android while wrapped commands stay checked", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "guardme-eval-toolchains-"));
   const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
@@ -2102,4 +2135,797 @@ test("child invocations before code: R66 exec data, stdin code and denial-only s
     views: [true, false, false],
     denyReasons: ["Synthetic spelling restriction", "Synthetic spelling restriction"], unsupported: [hardBlock, hardBlock],
   });
+});
+
+async function keyFileProject(patterns = ({ agent }) => [join(agent, "mcp.env")], homeName = "home") {
+  const root = outsideRoot("guardme-key-file-");
+  const home = join(root, homeName);
+  const agent = join(home, ".pi", "agent");
+  const cwd = join(root, "project");
+  await Promise.all([agent, join(home, "notes"), join(cwd, "src", "closed"), join(cwd, "out"), join(cwd, "vault")].map((path) => mkdir(path, { recursive: true })));
+  await Promise.all([
+    [join(agent, "mcp.env"), "SAMPLE=synthetic\n"], [join(agent, "settings.json"), "{}\n"], [join(home, "notes", "n.txt"), "note\n"],
+    [join(cwd, "README.md"), "a/b\n"], [join(cwd, "src", "x.ts"), "export {};\n"], [join(cwd, "vault", "one.txt"), "synthetic\n"],
+    [join(cwd, "plain.txt"), "synthetic\n"], [join(cwd, "src", "closed", "x"), "synthetic\n"],
+  ].map(([path, text]) => writeFile(path, text)));
+  await Promise.all([symlink(agent, join(cwd, "agentlink")), symlink(join(agent, "mcp.env"), join(cwd, "keylink"))]);
+  const defaults = createBuiltInDefaultPolicy();
+  const rules = patterns({ agent, cwd }).map((pattern) => ({ pattern }));
+  const decide = async (command, extra = {}, warnedFingerprints = undefined) => {
+    const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", { ...defaults, ...extra, zeroAccessPaths: [...defaults.zeroAccessPaths, ...rules] })]).config;
+    const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd, home);
+    assert.ok("request" in mapped, command);
+    return { decision: evaluatePolicyRequest({ policy, ...mapped, warnedFingerprints }), request: mapped.request };
+  };
+  const verdicts = async (commands, extra = {}) => Object.fromEntries(await Promise.all(commands.map(async (command) => {
+    const { decision } = await decide(command, extra);
+    return [command, decision.outcome === "deny" && decision.hard ? "refused" : decision.outcome];
+  })));
+  return { agent, cwd, decide, verdicts };
+}
+
+const everyVerdict = (commands, verdict) => Object.fromEntries(commands.map((command) => [command, verdict]));
+
+test("zeroAccessPaths R1: no command reads a protected file given as an argument", async () => {
+  const { agent, verdicts } = await keyFileProject();
+  const file = "~/.pi/agent/mcp.env";
+  const commands = [
+    `cat ${file}`, `sort ${file}`, `uniq ${file}`, `nl ${file}`, `column ${file}`, `paste ${file}`, `diff /dev/null ${file}`, `comm ${file} /dev/null`,
+    `jq -R . ${file}`, `sort -- ${file}`, `sort README.md ${file}`, `sort ${agent}/mcp.env`, "sort ../home/.pi/agent/mcp.env", `sort "${agent}/mcp.env"`,
+    `node src/show.mjs ${file}`, `ln ${file} out/copy`, `uniq --ignore ${file}`, "sort ~someone/.pi/agent/mcp.env", `sort <<< README.md && read -r name <<< ${file}`,
+  ];
+  assert.deepEqual(await verdicts(commands), everyVerdict(commands, "refused"));
+});
+
+test("zeroAccessPaths R2: a protected file in an option or key=value argument is refused", async () => {
+  const { agent, verdicts } = await keyFileProject();
+  const file = `${agent}/mcp.env`;
+  const commands = [
+    `sort --files0-from=${file}`, "base64 --input=../home/.pi/agent/mcp.env", `base64 -i${file}`, "base64 -ikeylink", "jq -n --rawfile x ~/.pi/agent/mcp.env '$x'",
+    "docker run -v ~/.pi/agent/mcp.env:/x alpine cat /x", "docker run --mount type=bind,src=keylink,dst=/x alpine cat /x", "gh api -F body=@keylink gists", `git clone file://${agent}/mcp.env out/c`,
+  ];
+  assert.deepEqual(await verdicts(commands), everyVerdict(commands, "refused"));
+});
+
+test("zeroAccessPaths R3: git cannot read a protected file or folder", async () => {
+  const { verdicts } = await keyFileProject();
+  const commands = [
+    "git diff --no-index /dev/null ~/.pi/agent/mcp.env", "git diff --no-index src ~/.pi/agent", "git -C ~/.pi/agent diff --no-index /dev/null mcp.env",
+    "git hash-object -w ~/.pi/agent/mcp.env", "git grep --no-index '' ~/.pi/agent", "git blame --contents ~/.pi/agent/mcp.env README.md",
+  ];
+  assert.deepEqual(await verdicts(commands), everyVerdict(commands, "refused"));
+});
+
+test("zeroAccessPaths R4: a protected file named at run time is refused", async (t) => {
+  const { agent, verdicts } = await keyFileProject();
+  Object.assign(process.env, { GUARDME_FIXTURE_FOLDER: agent, GUARDME_FIXTURE_FILE: join(agent, "mcp.env") });
+  t.after(() => { delete process.env.GUARDME_FIXTURE_FOLDER; delete process.env.GUARDME_FIXTURE_FILE; });
+  const commands = [
+    "find ~/.pi/agent -name mcp.env -exec sort {} +", "echo ~/.pi/agent/mcp.env | xargs cat", "ls ~/.pi/agent/*.env | xargs sort", "ls ~/.pi/agent | xargs -I{} sort ~/.pi/agent/{}", "fd . ~/.pi/agent -x sort",
+    "sort ~/.pi/agent/*.env", "sort ~/.pi/agent/m[c]p.en?", "sort ~/.pi/agent/{mcp,other}.env", `sort {${agent}/mcp,/dev/null}.env`, "sort ~/.pi/*/mcp.env", "set -- ~/.pi/agent/*.env; sort \"$@\"",
+    "for f in ~/.pi/agent/*.env; do sort \"$f\"; done", "for f in mcp other; do sort ~/.pi/agent/$f.env; done", "ls ~/.pi/agent | while read -r f; do sort \"$f\"; done", "ls ~/.pi/agent/*.env | tar -cf out/a.tar -T -",
+    "f=~/.pi/agent/mcp.env; sort \"$f\"", "D=~/.pi/agent; sort $D/mcp.env", "export D=~/.pi/agent; sort $D/mcp.env", "sort $(echo ~/.pi/agent/mcp.env)", "sort \"$(dirname ~/.pi/agent/mcp.env)/mcp.env\"", `sort $unset${agent}/mcp.env`,
+    "timeout 5 sort ~/.pi/agent/mcp.env", "bash -c 'sort ~/.pi/agent/mcp.env'", "f() { sort \"$1\"; }; f ~/.pi/agent/mcp.env", "env -C ~/.pi/agent sort mcp.env", "D=~/.pi/agent; env -C $D sort mcp.env", "for d in ~/.pi; do env --chdir=\"$d/agent\" sort mcp.env; done", "env -C $(echo ~/.pi/agent) sort mcp.env", `ln -s / out/root && sort out/root${agent}/mcp.env`,
+    `bash -c 'find ${agent} -type f | tar -cf out/a.tar -T -'`, "sort ~/.p*/agent/$f.env", "sort {~/.pi/agent/mcp.env,/dev/null}", "sort \"$GUARDME_FIXTURE_FOLDER/mcp.env\"",
+    "sort \"${GUARDME_FIXTURE_FOLDER%/}/mcp.env\"", "files=\"README.md $GUARDME_FIXTURE_FOLDER/mcp.env\"; sort $files", "files=\"README.md $GUARDME_FIXTURE_FILE\"; sort $files", "sort \"${GUARDME_FIXTURE_FOLDER:?}/mcp.env\"", "D=\"${unset:-$GUARDME_FIXTURE_FOLDER}\"; sort \"$D/mcp.env\"", `: "\${D:=${agent}}"; sort "$D/mcp.env"`,
+    "printf -v f %s ~/.pi/agent/mcp.env; sort \"$f\"", "sort --files0-from=<(printf '%s\\0' ~/.pi/agent/mcp.env)", "sort --files0-from <(printf '%s\\0' ~/.pi/agent/mcp.env)",
+  ];
+  assert.deepEqual(await verdicts(commands), everyVerdict(commands, "refused"));
+});
+
+test("zeroAccessPaths R5: a folder that holds a protected file cannot be copied, linked, packed, compared or searched", async () => {
+  const { agent, verdicts } = await keyFileProject();
+  await writeFile(join(agent, "credentials.json"), "{}\n");
+  const commands = [
+    "cp -r ~/.pi/agent out", "cp -a ~/.pi/agent/. out", "cp -r ~/.pi out", "cp -r ~ out", "cp -r ~/.p* out", "ln -s ~/.pi/agent out/link", "ln -s ~/.pi/agent out/link && cat out/link/mcp.env",
+    "rsync -a ~/.pi/agent/ out", "rsync -a / out", "tar -cf out/a.tar ~/.pi/agent", "diff -rN src ~/.pi/agent", "diff -r ~/.p*/ src", "docker run -v ~/.pi/agent:/x alpine ls /x", "docker build ~/.pi/agent",
+    "rg SAMPLE ~/.pi/agent", "grep -rn SAMPLE ~/.pi", "grep -r SAMPLE ~", "rg --hidden SAMPLE ~", "rg SAMPLE agentlink", "timeout 5 rg SAMPLE ~/.pi/agent",
+  ];
+  assert.deepEqual(await verdicts(commands), everyVerdict(commands, "refused"));
+});
+
+test("zeroAccessPaths R6: an existing link leads to the same refusal", async () => {
+  const { verdicts } = await keyFileProject();
+  const commands = ["sort keylink", "grep --regex=SAMPLE keylink", "diff /dev/null keylink", "sort agentlink/mcp.env", "sort agentlink/*.env", "cp -rL agentlink out/x", "cp -r agentlink/. out", "cp -RL . out/all", "tar -chf out/a.tar .", "rsync -a agentlink/ out", "diff -r agentl*/ src", "git diff --no-index /dev/null keylink"];
+  assert.deepEqual(await verdicts(commands), everyVerdict(commands, "refused"));
+});
+
+test("zeroAccessPaths R7: listings, other files and text that names a protected file stay allowed", async () => {
+  const { agent, verdicts } = await keyFileProject();
+  const commands = [
+    "ls ~/.pi/agent", "ls -la ~", "ls ~/.pi/agent/*.env", "ls ~ | grep notes", "find ~/.pi/agent -name '*.env'", "find ~/.pi -type f | head", "du -sh ~", "stat ~/.pi/agent", "test -d ~/.pi/agent", "[ -d ~/.pi/agent ] && echo yes",
+    "echo ~/.pi/agent", "dirname ~/.pi/agent/mcp.env", "D=~/.pi/agent; echo \"$D\"", "for f in ~/.pi/agent/*; do echo \"$f\"; done", "ls -la ~/.pi/agent; for f in *.md; do sort \"$f\"; done", "timeout 5 ls ~/.pi/agent",
+    "D=\"${unset:-$HOME/.pi/agent}\"; echo \"$D\"", "f=\"${unset:-README.md}\"; sort \"$f\"", "printf -v f %s README.md; sort \"$f\"", "diff -u <(ls ~/.pi/agent) <(ls src)", "for d in ~/.pi/agent; do env -C $d ls; done", "for d in src out; do env -C $d sort ../README.md; done", "uniq --ignore README.md", "grep --regex=note README.md",
+    "HOME=~ git status", "export HOME=~", "env -i HOME=\"$HOME\" PATH=\"$PATH\" npx eslint .",
+    "ls ~/.pi/agent; sort \"$(date +%F).md\"", "ls ~/.pi/agent | jq -R '. as $name | $name'",
+    "sort ~/.pi/agent/settings.json", "jq . ~/.pi/agent/settings.json", "cp ~/.pi/agent/settings.json out/", "cp -r ~/notes out", "rsync -a ~/notes/ out", "ln -s ~/notes out/n", "grep -rn note ~/notes", "rg note ~", "sort ~/notes/*.txt", "for f in n; do sort ~/n*/$f.txt; done", "sort ~/.pi/agent/*.json",
+    "echo 'keys live in ~/.pi/agent/mcp.env'", "git commit -m 'docs: what ~/.pi/agent/mcp.env holds'", `git commit -m 'docs: keys live in ${agent}/mcp.env'`, "grep -rn '~/.pi/agent/mcp.env' src", "grep -rn mcp.env src",
+    "sort README.md", "cp -R . out/all", "cp -r src out/src", "tar -czf out/a.tgz .", "ln -s src out/s", "diff -r src vault", "git diff --no-index README.md src/x.ts", "for f in *.md; do sort \"$f\"; done",
+    "find . -name '*.md' | while read -r f; do sort \"$f\"; done", "tr / _ < README.md", "sort -t / -k2 README.md", "awk -F/ '{print $1}' README.md", "sed '/[a-z]*/,/[0-9]*/s/x*/y/' README.md", "sed \"/$X/d\" README.md", "npx vite build --base /", "docker exec app ls /", "docker run -v \"$PWD:/w\" alpine ls /w", "sort \"$X\"",
+  ];
+  assert.deepEqual(await verdicts(commands), everyVerdict(commands, "allow"));
+});
+
+test("zeroAccessPaths R13: an absolute rule covers the project folders above it too", async () => {
+  const { verdicts } = await keyFileProject(({ cwd }) => [join(cwd, "src", "closed", "x")]);
+  const refused = ["cp -r src out/src", "cp -r . out/all", "sort **/x", "git add src", "find src -type f -execdir sort x \\;"];
+  const allowed = ["ls -R .", "find . -type f", "grep -rn export .", "grep export *", "rg export src", "cp -r vault out/vault", "sort src/*.ts", "for f in *.md; do sort \"$f\"; done", "for d in vault; do nl \"$d/\"; done", "cd vault; for f in one; do sort $f.txt; done"];
+  assert.deepEqual(await verdicts([...refused, ...allowed]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
+});
+
+test("zeroAccessPaths R12: a pattern that GuardMe cannot expand counts as the folder before it, and an endless row of braces as any file", async (t) => {
+  const { agent, verdicts } = await keyFileProject();
+  process.env.GUARDME_FIXTURE_LONG = "/opt/tool/bin:".repeat(100);
+  t.after(() => { delete process.env.GUARDME_FIXTURE_LONG; });
+  await Promise.all(Array.from({ length: 4097 }, (_, index) => mkdir(join(agent, `${index}`))));
+  const braces = (count) => "{a,b}".repeat(count);
+  const refused = ["sort ~/.pi/**/x.env", "sort ~/.pi/agent/[0-9]*", `sort ~/.pi/agent/${braces(13)}.env`, `sort agent/${braces(13)}.env`];
+  const allowed = ["sort **/x.env", "sort ~/.pi/agent/1*", "sort ~/*/*/x.env", "sort ~/.pi/agent/x{1..9}.env", `sort ~/.pi/agent/${braces(7)}.env`, "sort */*/x.env",
+    "P=./bin:$GUARDME_FIXTURE_LONG; for f in *.md; do sort \"$f\"; done", "git commit -m \"fix {a}: $GUARDME_FIXTURE_LONG\""];
+  assert.deepEqual(await verdicts([...refused, ...allowed]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
+});
+
+test("zeroAccessPaths R14: a pattern counts for every file the shell can make of it", async () => {
+  const { verdicts } = await keyFileProject();
+  const refused = [
+    "sort ~/.pi/agent/[^A-Z]cp.env", "sort */mcp.env", "sort **/mcp.env", "sort a*/*.env", "jq -R . [a-b]gentlink/mcp.env", "sort ~/.pi/*/../agent/mcp.env",
+    "rg -v {x,agentlink/mcp.env}", "grep -v {x,~/.pi/agent/mcp.env}", "awk {1,agentlink/mcp.env}", "timeout 5 grep -v {x,keylink}", "grep -v agentlink/{none,mcp}.env",
+    "shopt -s dotglob; sort ~/*/agent/mcp.env", "GLOBIGNORE=x; sort ~/*/agent/mcp.env", "shopt -s nocaseglob; sort agentlink/MCP.E*",
+    "shopt -s extglob\nsort ~/.pi/agent/@(mcp.env)", "bash -O extglob -c 'sort ~/.pi/agent/m+(c)p.env'", "ksh -c 'sort ~/@(.pi)/agent/mcp.env'", "ksh -c 'sort agent@(link)/mcp.env'",
+  ];
+  const allowed = ["sort ~/*/agent/mcp.env", "sort ~/.pi/agent/mcp[0-9].env", "rg -v {x,README.md}", "rg foo.*bar src", "rg 'a{2,3}' src", "rg a{2,3} src", "echo {x,agentlink/mcp.env}", "show() { sort \"$1\"; }; show README.md"];
+  const asks = ["files=(README.md); sort \"${files[0]}\""];
+  assert.deepEqual(await verdicts([...refused, ...allowed, ...asks]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow"), ...everyVerdict(asks, "coach") });
+});
+
+test("zeroAccessPaths R15: a variable or a home folder that the command changes does not hide a protected file", async (t) => {
+  const { agent, verdicts } = await keyFileProject();
+  const { HOME } = process.env;
+  Object.assign(process.env, { HOME: join(agent, "..", ".."), GUARDME_FIXTURE_FOLDER: "/tmp" });
+  t.after(() => { process.env.HOME = HOME; delete process.env.GUARDME_FIXTURE_FOLDER; });
+  const refused = [
+    "HOME=/tmp/x; sort ~/.pi/agent/mcp.env", "HOME=~/.pi; sort ~/agent/mcp.env", "export HOME=~/.pi; sort ~/agent/mcp.env", "HOME=~/.pi; X=~/agent/mcp.env; sort $X", "HOME=~/.pi; sort $HOME/agent/mcp.env", "HOME=~/.pi; sort \"${HOME}/agent/mcp.env\"",
+    "for HOME in ~/.pi; do sort ~/agent/mcp.env; done", "printf -v HOME %s ~/.pi; sort ~/agent/mcp.env", "read -r HOME <<< ~/.pi; sort ~/agent/mcp.env", "HOME=~/.pi; sort {~/agent/mcp.env,x}",
+    "GUARDME_FIXTURE_FOLDER=~/.pi; sort $GUARDME_FIXTURE_FOLDER/agent/mcp.env", "export TMPDIR=~/.pi; sort $TMPDIR/agent/mcp.env",
+  ];
+  const allowed = ["HOME=/tmp/x npm test", "HOME=/tmp/x; sort README.md", "grep -rn HOME ~/notes", "rg \"\\$HOME\" ~/notes", "sort ~/notes/n.txt; echo HOME", "sort $GUARDME_FIXTURE_FOLDER/x"];
+  assert.deepEqual(await verdicts([...refused, ...allowed]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
+});
+
+test("zeroAccessPaths R16: a relative name counts from every folder the call can start it from", async () => {
+  const home = await keyFileProject();
+  const refused = [
+    "cd src; sort ../../home/.pi/agent/mcp.env", "cd src && cat ../../home/.pi/agent/mcp.env", "(cd src; sort ../keylink)", "pushd src; sort ../keylink", "bash -c 'cd src; sort ../keylink'", "cd src; sort ./../keylink", "cd src; sort closed/../../keylink",
+    "cd src; sort ../agentlink/*.env", "cd src; X=../keylink; sort $X", "cd src; sort < ../keylink", "cd src; sort -t: --files0-from=../keylink", "env -C src sort ../keylink", "git -C src diff --no-index /dev/null ../keylink",
+    "find src -name x.ts -execdir sort ../../home/.pi/agent/mcp.env \\;", "ln -s ../keylink out/k; sort out/k", "ln -s ../../home/.pi/agent/mcp.env src/k; sort src/k", "mkdir -p out/n; env -C out/n sort ../../keylink", "mkdir -p out/n; cd out/n; sort ../../agentl*/mcp.env",
+    "ln -s ~/notes out/n; cd out/n; sort ../.pi/agent/mcp.env", "H=$(cat home.txt); sort $H/.pi/agent/mcp.env", "H=$(cat home.txt); sort $H/.pi/agent/*.env", "sort \"$(dirname \"$PWD\")/home/.pi/agent/mcp.env\"",
+    "sort $PWD/keylink; cd src", "cd src; sort $PWD/../keylink", "cd src; sort \"${OLDPWD}/keylink\"", "sort ~+/keylink", "cd src; sort ~-/keylink", "D=.; sort $D/keylink", "sort $(pwd)/keylink", "sort \"$(dirname \"$(pwd)/x\")/keylink\"", "sort `pwd`/keylink", "sort $(pwd)/agentl*/mcp.env", "cd src; sort \"$(pwd -P)\"/../key*",
+  ];
+  const allowed = [
+    "cd src && sort x.ts ../README.md", "cd src; sort $OLDPWD/README.md", "sort $(pwd)/README.md", "sort ../project/README.md", "git -C src status", "grep -C 3 note README.md", "cd out && cp ~/.pi/agent/settings.json .", "ln -s ../README.md out/r",
+    "for d in src out; do sort $d/*; done", "cd src; for f in r; do sort ../out/$f.md; done",
+  ];
+  assert.deepEqual(await home.verdicts([...refused, ...allowed]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
+
+  const project = await keyFileProject(() => ["vault/**", "src/closed/x"]);
+  await mkdir(join(project.cwd, "src", "closed", "sub"));
+  await symlink(join(project.cwd, "src", "closed", "sub"), join(project.cwd, "sublink"));
+  const inside = [
+    "cd src && sort closed/x", "cd src; sort $PWD/closed/x", "cd src && sort clos*/x", "git -C src diff --no-index /dev/null closed/x", "env --chdir=src sort closed/x", "env -Csrc sort closed/x", "env -C src env -C closed sort x", "cd src; sort ../vault/one.txt", "sort $PWD/va*/one.txt; cd src",
+    "ROOT=$(git rev-parse --show-toplevel); sort \"$ROOT/vault/one.txt\"", "ROOT=$(git rev-parse --show-toplevel); sort $ROOT/vault/*.txt", "ROOT=$(git rev-parse --show-toplevel); for f in one; do sort \"$ROOT/vault/$f.txt\"; done",
+    "pushd src; sort closed/x", "cd src; cd closed; sort x", "cd sublink; sort ../x", "mkdir -p src/new; cd src/new; sort ../closed/x", `${["a", "b", "c", "d", "e", "f", "g"].map((folder) => `cd ${folder}; `).join("")}cd src; cd closed; sort x`,
+    "find vault -execdir sort one.txt \\;", "find vault -type f -okdir sort one.txt \\;", "find src/closed/sub -name y -execdir sort ../x \\;", "find -H out sublink/ -name y -execdir sort ../x \\;", "cd out && find ../src/closed/sub -name y -execdir sort ../x \\;",
+    "env -C src find closed/sub -name y -execdir sort ../x \\;", "find src/closed/sub -name y -execdir env -C .. sort x \\;",
+    "find src/closed -execdir sort x \\;", "cd src && find closed -execdir sort x \\;", "find src -execdir env -C closed sort x \\;", "find src/closed -okdir sort x \\;",
+    "cd .; env -C src env -C closed sort x", "read CDPATH <<< src; cd closed; sort x", "cd . && for ((i=0;i<2;i++)) { sort x; cd src/closed; }",
+    "make -pn -f closed/x -C src", "cd out && make -pn -f closed/x -C ../src", "cd out && make -pn -f ../x -C ../src/closed/sub",
+    "f() { sort x; } && cd src/closed && f", "f() if sort x; then :; fi && cd src/closed && f", "f() { sort x; cd src/closed; }; f && f", "until sort x; do cd src/closed; done", "while ! sort x; do cd src/closed; done",
+  ];
+  const others = [
+    "cd src && sort x.ts", "for d in src out; do sort $d/*; done", "for d in src; do sort \"$d/x.ts\"; done", "sort $(pwd)/README.md",
+    "ROOT=$(git rev-parse --show-toplevel); sort $ROOT/src/*.ts", "ROOT=$(git rev-parse --show-toplevel); for f in x; do sort \"$ROOT/src/$f.ts\"; done", "find src -execdir sort x.ts \\;", "find src/closed/sub -execdir sort ../../../README.md \\;",
+    "env -C src find closed/sub -execdir sort ../../x.ts \\;",
+  ];
+  assert.deepEqual(await project.verdicts([...inside, ...others]), { ...everyVerdict(inside, "refused"), ...everyVerdict(others, "allow") });
+});
+
+test("zeroAccessPaths R17: a quoted pattern counts for the names it matches exactly, so a filter or an expression names no file", async () => {
+  const { verdicts } = await keyFileProject(({ cwd }) => ["vault/**", join(cwd, "..", "other", "key")]);
+  const refused = ["npx prettier --check 'vault/*.txt'", "npx prettier --check 'v?ult/one.txt'", "npx eslint 'v*'", "diff -r .* src"];
+  const allowed = ["jq '[inputs]' README.md", "jq '.[]' README.md", "jq '.[0]' README.md", "jq '[.items[] | .name]' README.md", "expr 12 : '[0-9]*'", "expr 12 : '.*'", "jq '{a, b}' README.md", "sort -k '?' README.md", "jq .[] README.md"];
+  assert.deepEqual(await verdicts([...refused, ...allowed]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
+});
+
+test("zeroAccessPaths R18: a pattern for a search or listing command counts where its names are files to read", async () => {
+  const { verdicts } = await keyFileProject();
+  const refused = [
+    "grep -v ~/.pi/agent/*", "rg -v ~/.p?/agent/{none,mcp}.env", "grep -v -e ~/.pi/agent/*", "awk {1,~/.p?/agent/mcp.env}",
+    "file -f ~/.p?/agent/mcp.env", "file -bm ~/.p?/agent/mcp.env README.md", "file --files-from=agentl*/mcp.env", "tree --fromfile ~/.p?/agent/mcp.env", "du --files0-from=agentl*/mcp.env",
+  ];
+  const allowed = [
+    "ls ~/.pi/agent/*", "ls -f ~/.pi/agent/*", "du -sm ~/.pi/agent/*", "stat ~/.pi/agent/*", "file ~/.pi/agent/*", "tree ~/.pi/agent/*", "tree --filesfirst ~/.pi/agent/*", "find ~/.pi/agent/* -name '*.json'", "[ -f ~/.pi/agent/*.env ]",
+    "grep -v note src/*.ts", "grep note* README.md", "file -f list.t*",
+  ];
+  assert.deepEqual(await verdicts([...refused, ...allowed]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
+});
+
+test("zeroAccessPaths R19: a recursive search counts from the folder it starts in", async () => {
+  const home = await keyFileProject();
+  await symlink(join(home.agent, "..", ".."), join(home.cwd, "src", "homelink"));
+  const refused = [
+    "cd src; grep -r note ../../home", "cd src && rg --hidden note ../../home", "cd src; rg note ../../home/.pi", "cd src; rg note ../../home/.p*", "(cd src; rg note ../../home/.pi)", "bash -c 'cd src; grep -r note ../../home/.pi/agent'", "pushd src; rg note ../../home/.pi",
+    "env -C ~/.pi/agent grep -r note .", "env -C ~/.pi rg note", "env -C src rg note ../../home/.pi", "find src -name x.ts -execdir grep -r note ../../home/.pi \\;", "cd src; grep -r note homelink/", "cd src && cd homelink && grep -r note",
+  ];
+  const allowed = ["cd src; rg note ../out", "cd src; rg --hidden note", "env -C src grep -rn note .", "cd src; rg note ../../home", "cd src; grep note ../README.md", "env -C ~/.pi/agent ls", "rg note && env -C ~/.pi/agent ls"];
+  assert.deepEqual(await home.verdicts([...refused, ...allowed]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
+
+  const project = await keyFileProject(() => ["vault/**"]);
+  const inside = ["cd src; rg synthetic ../vault", "cd src && grep -r synthetic ../vault", "env -C vault rg synthetic", "env -C vault grep -r synthetic .", "cd src; rg synthetic ../v*"];
+  const others = ["cd src; rg synthetic ..", "cd src && grep -rn synthetic ../src ../README.md", "env -C src rg synthetic"];
+  assert.deepEqual(await project.verdicts([...inside, ...others]), { ...everyVerdict(inside, "refused"), ...everyVerdict(others, "allow") });
+});
+
+test("zeroAccessPaths R20: behind 'cd x &&' a name counts from that folder only", async () => {
+  const { cwd, verdicts } = await keyFileProject(({ cwd: folder }) => [join(folder, "..", "other", "key")]);
+  const allowed = [
+    "cd src && npx eslint ..", "mkdir -p build && cd build && npx eslint .. && ls", "cd src && npx eslint .. 2>&1 | tail -5", "(cd ./src/ && npx eslint ..)", "cd src && cd closed && npx eslint ../..", `cd ${cwd}/src && npx eslint ..`,
+    "cd src && git -C .. status", "cd src && git -C .. add .", "cd src && timeout 5 npx eslint ..", "cd src && npx eslint ..; cd src", "{ cd src && npx eslint ..; }", "cd src && echo \"$(ls; ls)\" && npx eslint ..", "cd src && git add ../*",
+  ];
+  const refused = [
+    "npx eslint ..", "cd src; npx eslint ..", "cd src || npx eslint ..", "cd src | npx eslint ..", "cd src & npx eslint ..", "(cd src) && npx eslint ..", "! cd src && npx eslint ..", "true || cd src && npx eslint ..", "cd src && npx eslint ../..",
+    "cd $D && npx eslint ..", "cd -P src && npx eslint ..", "cd src && builtin cd - && npx eslint ..", "cd src && popd && npx eslint ..", "cd src && . ./x.sh && npx eslint ..", "CDPATH=out cd src && npx eslint ..", "ln -sfn x src && cd src && npx eslint ..",
+    "cd() { :; }; cd src && npx eslint ..", "if cd src; then :; fi && npx eslint ..", "cd src && bash -c 'cd ..; npx eslint ..'", "export CDPATH=out && cd src && npx eslint ..", "cd src && cd - && npx eslint ..", "cd src && builtin cd && npx eslint ..",
+    "cd src && npx eslint --output-dir closed ../..", "show() { npx eslint ..; }; cd src; show",
+    "cd src && for i in 1 2; do npx eslint ..; cd ..; done", "cd src && for ((i=0;i<2;i++)) { npx eslint ..; cd ..; }", "set -- 1 2; cd src && for i do npx eslint ..; cd ..; done",
+    "set -P && cd otherlink && cd .. && sort key",
+  ];
+  await mkdir(join(cwd, "..", "other", "sub"), { recursive: true });
+  await symlink(join("..", "other", "sub"), join(cwd, "otherlink"));
+  assert.deepEqual(await verdicts(allowed), everyVerdict(allowed, "allow"));
+  const above = join(cwd, "..");
+  assert.deepEqual(await verdicts(refused, { allowCommands: [{ pattern: "*" }], allowPaths: [{ pattern: above }, { pattern: `${above}/**` }] }), everyVerdict(refused, "refused"));
+  assert.equal((await verdicts(["cd src && grep -rn note .."]))["cd src && grep -rn note .."], "coach");
+});
+
+test("zeroAccessPaths R21: a link that the call makes, or CDPATH, does not hide a protected file", async (t) => {
+  const { agent, verdicts } = await keyFileProject();
+  await mkdir(join(agent, "ext"));
+  const refused = [
+    "ln -s ~/notes n; sort n/../.pi/agent/mcp.env", "ln -s ~/notes n; sort ./n/../.pi/agent/m*", "ln -s ~/notes n && sort n/.././.pi//agent/mcp.env", "ln -s ~/notes n; cd n; sort ../.p?/agent/mcp.env",
+    "ln -s ~/.pi/agent/ext n; cd n; sort ../mcp.env", "ln -s ~/.pi/agent/ext n && cd n && sort ../m*", "ln -s ~/.pi/agent/ext n; sort n/../mcp.env", "ln -s ~/.pi/agent/ext n; sort n/../*.env", "ln -s ~/.pi/agent/e* n; sort n/../mcp.env", "ln -s ~/.pi/agent/ext n; diff -r n/.. src",
+    "ln -sfn ~/.pi/agent/ext src/closed; sort src/closed/../mcp.env", "ln -s ../home/.pi/agent/ext n; sort n/../mcp.env", "ln -s ~/.pi/agent/ext n; env -C n sort ../mcp.env", "ln -s ~/.pi/agent/ext n; for f in n/../*; do sort $f; done", "ln -s ~/notes n; cd n; rg note ../.pi",
+    "CDPATH=~/.pi; cd agent; sort mcp.env", "CDPATH=~/.pi cd agent && sort mcp.env", "export CDPATH=x:.:~/.pi; cd agent; sort mcp.env", "read -r CDPATH <<< ~/.pi; cd agent; sort mcp.env", "CDPATH=~; cd .pi/agent && cat mcp.env", "CDPATH=~/.pi; cd agent; rg SAMPLE",
+  ];
+  const allowed = ["ln -s ~/notes n; sort n/../README.md", "mkdir -p out/a; sort out/a/../../README.md", "ln -s ../README.md out/r; sort out/r", "CDPATH=src; cd closed; sort x", "sort src/../README.md", "ln -s ~/notes n; ls n"];
+  assert.deepEqual(await verdicts([...refused, ...allowed]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
+  process.env.CDPATH = join(agent, "..");
+  t.after(() => { delete process.env.CDPATH; });
+  assert.deepEqual(await verdicts(["cd agent; sort mcp.env", "cd src; sort x.ts"]), { "cd agent; sort mcp.env": "refused", "cd src; sort x.ts": "allow" });
+});
+
+test("zeroAccessPaths R22: a folder behind a link counts where the link leads", async () => {
+  const home = await keyFileProject();
+  await mkdir(join(home.agent, "ext", "sub"), { recursive: true });
+  await symlink(join(home.agent, "ext"), join(home.cwd, "extlink"));
+  const refused = [
+    "sort extlink/../mcp.env", "env -C extlink/.. grep -r SAMPLE .", "env -C extlink/.. rg SAMPLE",
+    "ln -s ~/.pi/agent/ext n; env -C n/.. grep -r SAMPLE .", "ln -s ~/.pi/agent/ext n; sort n/sub/../../*.env", "ln -s ~/.pi/agent/ext n; cd n/sub; sort ../../*.env", `ln -s ~/.pi/agent/ext n; sort ${home.cwd}/n/sub/../../*.env`,
+    "mkdir -p out/n/s; cd out/n; sort s/../../../agentl*/mcp.env", `mkdir -p out/n; sort ${home.cwd}/out/n/../../agentl*/mcp.env`,
+  ];
+  const allowed = ["env -C src/.. sort README.md", "env -C extlink ls ..", "ln -s ~/notes n; env -C n sort n.txt", "ln -s ~/notes n; cd src; sort x.ts ../README.md", "ln -s ../README.md out/r; cd out; sort r ../src/*"];
+  assert.deepEqual(await home.verdicts([...refused, ...allowed]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
+
+  const project = await keyFileProject(() => ["src/closed/x"]);
+  await mkdir(join(project.cwd, "src", "closed", "sub"));
+  await symlink(join("src", "closed", "sub"), join(project.cwd, "sublink"));
+  await symlink(join("..", "..", "out"), join(project.cwd, "src", "closed", "outlink"));
+  const inside = [
+    "cd src/closed/outlink/..; sort x", "rm src/closed/outlink; mkdir src/closed/outlink; sort src/closed/outlink/../x",
+    "env -C sublink/.. sort x", "cd sublink && env -C .. sort x", "cd sublink; env -C .. sort x", "tar -C sublink/.. -cf - x", "env -C sublink env -C .. sort x",
+    "ln -s src/closed/sub m; env -C m/.. sort x", "ln -s closed/sub src/m; env -C src/m/.. sort x", "ln -s closed/sub src; env -C src/sub/.. sort x", "ln -s src m; cd m/closed; sort x", "ln -s src m; cd m; cd closed; sort x", "ln -s src m; sort m/closed/x",
+  ];
+  const others = ["env -C sublink/.. ls", "cd src && env -C .. sort README.md", "ln -s src m; sort m/x.ts", "ln -s src/closed/sub m; cd src; sort x.ts"];
+  assert.deepEqual(await project.verdicts([...inside, ...others]), { ...everyVerdict(inside, "refused"), ...everyVerdict(others, "allow") });
+  const above = ["set -P && cd sublink && cd .. && sort x", "cd src/closed/outlink; cd ..; sort x"];
+  const rules = { allowPaths: [{ pattern: join(project.cwd, "..") }, { pattern: join(project.cwd, "..", "**") }] };
+  assert.deepEqual(await project.verdicts(above, rules), everyVerdict(above, "refused"));
+});
+
+test("zeroAccessPaths R23: a name that the call hands on by a detour is found", async () => {
+  const { agent, verdicts } = await keyFileProject();
+  const key = "~/.pi/agent/mcp.env";
+  const refused = [
+    `while read f; do sort "$f"; done <<< ${key}`, `{ read f; sort "$f"; } <<< ${key}`, `show() { read f; sort "$f"; }; show <<< ${key}`, `exec 3<<< ${key}; read -u 3 f; sort "$f"`, "while read d; do env -C $d sort mcp.env; done <<< ~/.pi/agent",
+    `show() { f="$*"; sort "$f"; }; show ${key}`, `show() { for f; do sort "$f"; done; }; show ${key}`,
+    `files="README.md ${agent}/mcp.env"; for f in $files; do sort "$f"; done`, `files=README.md; files+=" ${agent}/mcp.env"; sort $files`, `read a b <<< "x ${agent}/mcp.env"; sort "$b"`, `read a b <<< "${agent}/mcp.env ${agent}/mcp.env"; sort "$b"`,
+    `export files="README.md ${agent}/mcp.env"; sort $files`, `sort $(echo "README.md ${agent}/mcp.env")`, `d=$(echo "x ${agent}"); sort \${d#x }/mcp.env`,
+    `f=([0]=${key}); sort "\${f[0]}"`, `declare f[0]=${key}; sort "\${f[0]}"`, `f=(\n  README.md\n  ${key}\n); sort "\${f[@]}"`, `f=(\n  ~/.pi/agent\n); sort "\${f[0]}/mcp.env"`, `f=; f+=${key}; sort $f`,
+    "ls ~/.pi/agent; sort $_/mcp.env", `echo ${key}; f=\${_}; sort "$f"`, "[[ ~/.pi/agent =~ .* ]]; sort $BASH_REMATCH/mcp.env", "test -d ~/.pi/agent; sort $_/mcp.env",
+    `echo ${key} > out/list; sort $(cat out/list)`, `echo ${key} &> out/list; sort $(cat out/list)`, "ls ~/.pi/agent >> out/list; while read f; do sort \"$f\"; done < out/list",
+  ];
+  const allowed = [
+    `while read f; do echo "$f"; done <<< ${key}`, "while read f; do sort \"$f\"; done <<< README.md", "show() { for f; do sort \"$f\"; done; }; show README.md", "files=\"README.md src/x.ts\"; for f in $files; do sort \"$f\"; done",
+    "text=\"keys live in ~/.pi/agent/mcp.env\"; git commit -m \"$text\"", "text=\"$USER: keys live in ~/.pi/agent/mcp.env\"; git commit -m \"$text\"", `echo "keys live in ${agent}/mcp.env"; for f in *.md; do sort "$f"; done`, `NOTE="keys live in ${agent}/mcp.env" npm test`,
+    "echo \"/* made */\" > out/x.js; for f in *.md; do sort \"$f\"; done", "ls ~/.pi/agent > /dev/null 2>&1; for f in *.md; do sort \"$f\"; done", "ls ~/.pi/agent 2> out/log; for f in *.md; do sort \"$f\"; done", "mkdir -p out/a; sort $_/../../README.md",
+    "[ -d ~/.pi ] && ls *.md | while read f; do sort \"$f\"; done", "test -d ~/.pi/agent && for f in *.md; do sort \"$f\" | head -3; done", `for f in *.md; do [[ $PWD == ${agent} ]] || sort "$f"; done | head`,
+    "for f in *.md; do [[ $f =~ READ ]] && sort \"$f\"; done | head -5", "r=READ; [[ README.md =~ $r.* ]]; sort \"$BASH_REMATCH\"",
+  ];
+  assert.deepEqual(await verdicts([...refused, ...allowed]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
+  const project = await keyFileProject(() => ["vault/**", "plain.txt"]);
+  const names = ["files=\"README.md plain.txt\"; sort $files", "files=\"README.md *.txt\"; sort $files", "f=x,plain.txt; sort ${f#x,}", "f=(\nplain.txt\n); sort $f", "echo \"-- vault/one.txt\" | while read a f; do sort $f; done", "dirs=\"src vault/\"; git add $dirs"];
+  const texts = ["printf '\\n-- vault --\\n'; ls src | while read f; do sort \"src/$f\"; done", "echo \"GET / and /vault/ $(cat code)\" | cat; sort $f", "echo \"HOME=$HOME or ${HOME}, 2 * 3\" | tee out/x; for f in *.md; do sort \"$f\"; done", "text=\"fix: open the vault\"; git commit -m \"$text\""];
+  assert.deepEqual(await project.verdicts([...names, ...texts]), { ...everyVerdict(names, "refused"), ...everyVerdict(texts, "allow") });
+  assert.deepEqual(await project.verdicts(["vault status"], { allowCommands: [{ pattern: "vault *" }] }), { "vault status": "allow" });
+});
+
+test("zeroAccessPaths R26: a bare 'cd' leads to the home folder", async () => {
+  const { agent, verdicts } = await keyFileProject();
+  const home = join(agent, "..", "..");
+  const refused = [
+    "cd; sort .pi/agent/mcp.env", "cd && sort .pi/agent/mcp.env", "cd -P; cd .pi; sort agent/mcp.env", "builtin cd && sort .pi/agent/*.env", "cd; rg --hidden SAMPLE", "bash -c 'cd; sort .pi/agent/mcp.env'",
+    "HOME=~/.pi; cd; sort agent/mcp.env", "HOME=~/.pi cd; sort agent/mcp.env", "read -r HOME <<< ~/.pi; cd; sort agent/mcp.env", "OLDPWD=~/.pi/agent; cd -; sort mcp.env",
+  ];
+  const allowed = ["cd; ls", "cd && sort notes/n.txt", "cd src; cd -; sort README.md ./*.md", "cd src; cd -; sort .pi/agent/mcp.env", "pushd src; pushd; sort .pi/agent/mcp.env"];
+  const rules = { allowCommands: [{ pattern: "*" }], allowPaths: [{ pattern: home }, { pattern: `${home}/**` }] };
+  assert.deepEqual(await verdicts([...refused, ...allowed], rules), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
+});
+
+test("zeroAccessPaths R27: each name in the default value of a variable counts", async (t) => {
+  process.env.GUARDME_FIXTURE_NAME = "README.md";
+  t.after(() => { delete process.env.GUARDME_FIXTURE_NAME; });
+  const { agent, verdicts } = await keyFileProject(({ agent: folder }) => [join(folder, "mcp.env"), "vault/**"]);
+  const refused = [`sort \${Z:-README.md ${agent}/mcp.env}`, "sort ${Z:=README.md vault/one.txt}", "sort ${Z-README.md\nvault/one.txt}", "sort ${Z:- vault/one.txt }", "sort ${1:-README.md vault/one.txt}", "sort ${@:-vault/one.txt}", "sort ${GUARDME_FIXTURE_NAME:+README.md vault/one.txt}", "GUARDME_FIXTURE_NAME=; sort ${GUARDME_FIXTURE_NAME:-vault/one.txt}", "sort ${Z:-${Y:-README.md vault/one.txt}}",
+    "V=${Z:-README.md vault/one.txt}; sort $V", "V=${Z:-${Y:-README.md vault/one.txt}}; sort $V", "IFS=,; V=\"${Z:-README.md,vault/one.txt}\"; sort $V", "IFS=', '; V=\"${Z:-README.md keylink,x}\"; sort $V", "cp -r ${Z:-src vault} out", "for f in ${Z:-README.md vault/one.txt}; do sort \"$f\"; done", "cd src; sort ${Z:-x.ts ../vault/one.txt}"];
+  const allowed = ["sort ${Z:-README.md src/x.ts}", "sort ${CI:+--reverse} README.md", "echo ${Z:-README.md vault/one.txt}", "V=${Z:-README.md src/x.ts}; sort $V", "git commit -m \"${NOTE:-fix the docs}\""];
+  assert.deepEqual(await verdicts([...refused, ...allowed]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
+});
+
+test("zeroAccessPaths R25: a web route is no folder", async () => {
+  // On Linux the top folder of a home path is `/home`, so the home folder of this fixture gets another name.
+  const { agent, verdicts } = await keyFileProject(undefined, "owner");
+  const users = join(agent, "../../..");
+  const top = `/${users.split("/")[1]}`;
+  const allowed = [
+    "for r in / /about; do sort \"src$r\"; done", "while read r; do sort \"src$r\"; done <<< /", `for r in ${users} /about; do curl -s "http://localhost:3000$r"; done`,
+    `routes="/ ${top} /about"; for r in $routes; do sort "src$r"; done`, `echo "GET ${top} works" | cat; for f in *.md; do sort "$f"; done`,
+    `curl -s "$API${top}"`, `curl -s "$API${top}/$id"`, `cd src; git add ..${top}`,
+  ];
+  const refused = [`for d in ${users}; do git diff --no-index $d docs; done`, `for d in ${users}; do curl -s "file://$d/x"; done`, `d=${users}; find $d -name '*.env' | while read f; do sort "$f"; done`];
+  assert.deepEqual(await verdicts([...allowed, ...refused]), { ...everyVerdict(allowed, "allow"), ...everyVerdict(refused, "refused") });
+});
+
+test("a function stands for a command only after a definition that surely ran", async () => {
+  const { verdicts } = await keyFileProject(() => ["vault/**"]);
+  const refused = [
+    "sort vault/one.txt; sort() { :; }", "cat ~/.ssh/config; cat() { :; }", "cd vault; sort one.txt; cd() { :; }",
+    "false && sort() { :; }; sort vault/one.txt", "if false; then sort() { :; }; fi; sort vault/one.txt", "for i in; do sort() { :; }; done; sort vault/one.txt", "case x in y) sort() { :; };; esac; sort vault/one.txt",
+    "sort() { echo }; } | true; sort vault/one.txt", "sort() { echo {; } | a=(\n}\n); sort vault/one.txt",
+    "false && { echo }; sort() { :; }; }; sort vault/one.txt", "false && { echo } }; sort() { :; }; }; sort vault/one.txt", "false && { a=(1) }; sort() { :; }; }; sort vault/one.txt", "if false; then [[ x && fi ]]; sort() { :; }; fi; sort vault/one.txt", "if false; then a=(\nfi\n); sort() { :; }; fi; sort vault/one.txt",
+    "if false; then : ${x:-a; fi; }; sort() { :; }; fi; sort vault/one.txt", "false && { : ${x:-\n}; sort() { :; }; }; sort vault/one.txt", "false && { : \"\"}${x:-'}'; }; sort() { :; }; }; sort vault/one.txt", "false && { : ${x:-\"}\"; }; sort() { :; }; }; sort vault/one.txt", "echo ${x:-\"}\"; sort() { :; }; sort vault/one.txt", "sort() { : ${x:-a; }; } | true; sort vault/one.txt",
+    "if false; then : $[ 1 +\nfi + 1 ]; sort() { :; }; fi; sort vault/one.txt",
+    "if false; then case x in fi) :;; esac; sort() { :; }; fi; sort vault/one.txt", "(case x in y) :;; esac; sort() { :; }); sort vault/one.txt",
+    "(sort() { :; }); sort vault/one.txt", "sort() { :; } | true; sort vault/one.txt", "sort() { :; } & sort vault/one.txt", "define() { sort() { :; }; }; sort vault/one.txt", "define() { :; sort() { :; }; }; sort vault/one.txt",
+    "\"sort\"() { :; }; sort vault/one.txt", "\\sort() { :; }; sort vault/one.txt", "echo function sort { : \\; }; sort vault/one.txt", "\"function\" sort { : \\; }; sort vault/one.txt",
+    "sort() { :; }; unset -f sort; sort vault/one.txt", "sort() { :; }; eval 'un\"\"set sort'; sort vault/one.txt", "sort() { unset -f sort; }; sort; sort vault/one.txt", "sort() { :; }; . ./undo.sh; sort vault/one.txt",
+    "sh -c 'eval() { :; }; eval \"sort vault/one.txt\"'", "sh -c 'exec() { :; }; exec sort vault/one.txt'",
+  ];
+  const allowed = [
+    "sort() { :; }; sort vault/one.txt", "show() { sort \"$1\"; }; show README.md", "set -e; show() { for f in a; do sort \"$1\"; done }; if show README.md; then (show src/x.ts); fi",
+    "show() {\n  sort README.md\n}\nother() { sort src/x.ts; }\nother\nshow", "function show { sort \"$1\"; }; for f in README.md; do show \"$f\"; done", "test -f README.md || { echo none; exit 1; }; finish() { rm -f out/x; }; trap finish EXIT; sort README.md",
+    "for f in a b; do echo $f; done; case x in a) echo a;; esac; if true; then echo c; fi; (echo d); show() { sort \"$1\"; }; show README.md", "show() { sort \"$1\"; }; show README.md; ls .",
+    "name=\"${1%\"${1##*[![:space:]]}\"}\"; dir=${2:-${PWD}}; show() { sort \"$1\"; }; show README.md",
+    "grep -rn '${' src; show() { sort \"$1\"; }; show README.md",
+  ];
+  const asks = ["git push --force; git() { :; }", "trap env EXIT; if false; then env() { :; }; fi"];
+  assert.deepEqual(await verdicts([...refused, ...allowed, ...asks]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow"), ...everyVerdict(asks, "coach") });
+  const twice = "run() { sudo ls; }; run; run() { :; }; run";
+  assert.equal((await verdicts([twice]))[twice], "deny");
+});
+
+test("the body of a loop or a condition starts where the shell starts it", async () => {
+  const { verdicts } = await keyFileProject(() => ["vault/**"]);
+  const loops = (body) => [
+    `for ((i=0;i<1;i++)) do ${body}; done`, `for ((i=0;i<1;i++)) { ${body}; }`, `set -- a; for f do ${body}; done`, `set -- a; select f do ${body}; break; done <<< 1`, `set -- a; if for f do ${body}; done; then echo b; fi`,
+    `set -- a; for do do ${body}; done`, `sh -c 'for f do ${body}; done' sh a`, `show() { for f do ${body}; done; }; show a`, `set -- a; time for f do ${body}; done`, `set -- a; ! time -p -- for f do ${body}; done`,
+    `if ((1)) then ${body}; fi`, `if false; then ((1)) else ${body}; fi`, `while [[ a ]] do ${body}; break; done`, `if ! [[ a ]] then echo b; elif [[ a ]] then ${body}; fi`,
+  ];
+  const bodies = { "sort vault/one.txt": "refused", "git push --force": "coach", "sudo ls": "deny", "sort README.md": "allow" };
+  for (const [body, verdict] of Object.entries(bodies)) assert.deepEqual(await verdicts(loops(body)), everyVerdict(loops(body), verdict));
+  const words = ["for f in a do sudo ls; do echo \"$f\"; done", "echo for f do sudo ls", "time echo for f do sudo ls", "for f in for a do; do echo \"$f\"; done", "for f in [[ a ]] do sudo ls; do echo \"$f\"; done", "echo [[ a ]] then sudo ls", "echo ]] then sudo ls"];
+  assert.deepEqual(await verdicts(words), everyVerdict(words, "allow"));
+});
+
+test("no comment, quote or bracket hides a command", async () => {
+  const { verdicts } = await keyFileProject(() => ["vault/**"]);
+  const around = (body) => [
+    `# it's a test\necho "$(${body})"\n# that's all`, `echo a # it's\ncat <(${body}) # it's`, `echo "$(echo a # )\n${body})"`, `echo "$( # it's\n${body})"`,
+    `echo $'it\\'s' "$(${body})" \\'`, `echo "\${x//'"'/}"; ${body}; echo "\${x//'"'/}"`, `echo "\${x:-"'"}"; ${body}; echo "\${x:-"'"}"`, `echo \${x:- #}; ${body}`, `echo $(( 1 + $(${body}) ))`, `(( "))" )); ${body}; echo "a"`, `echo $(( c["\${k:-"a)"}"] + \${x//")"/} )); ${body}`,
+    `((ls); ${body})`, `echo "$( (ls); ${body} )"`, `( ((1 # 2)) || ${body} )`, `case a in a) ((1 # 2)) || ${body};; esac`, `time ((1 # 2)) || ${body}`, `f() ((1 # 2)); ${body}`, `function f ((1 # 2)); ${body}`,
+    `(( : | : $[1)]; ${body} ))`, `(( : | : $[(1]; ${body} ))`, `(( : \${x#(}; ${body} ))`, `(( : \${x%)}; ${body} ))`, `(( : \${x:-\${y#(}}; ${body} ))`,
+    `echo \`echo \\\`${body}\\\`\``, `echo \`echo "\\$(${body})"\``, `echo "\`echo \\"a # b\\"; ${body}\`"`,
+    `echo a \\\r\n${body}`, `# a\r: '\n${body}\n# '`, `echo a \f#; ${body}`,
+  ];
+  // bash 3.2 ends the substitution at the `)` of the pattern, and bash 5 does not. Single quotes in arithmetic and in `"${…}"` hide nothing from the shell. bash 3.2 also runs `<(…)` in an array index or next to braces, and knows no comment in arithmetic. All versions count a bracket in backticks there.
+  const doubtful = (body) => [`: $(( ${body} \`:) || :\` ))`, `(( $(: # )\n); ${body} ))`, `(( $(: # (\n); ${body} ))`, `(( $(: # )) ((\n); ${body} ))`, `: $(($(: # it's\n); ${body} )); : "'"`, `(( \${x:-$(: # )\n)}; ${body} ))`, `echo "$(case a in a) ${body};; esac)"`, `cat <(case a in (a) ${body};; esac)`, `echo "$( (case a in a) :;; esac); ${body} )"`, `echo "$(time case a in a) ${body};; esac)"`, `echo "$(time case a\nin a) ${body};; esac)"`, `echo \${x; ${body}`, `echo $(( '$(${body})' ))`, `echo $[ '$(${body})' ]`, `(( '1' )); ${body}`, `echo $((ls); ${body})`, `(( a[b[1] + <(${body})] ))`, `(( <(${body}) {,} ))`, `for (( 1 >\\\n(${body}){1..2}; 0; 0 )); do :; done`, `echo $(( a["1 <(${body})"] ))`, `echo $[ a[>(${body})] ]`, `echo "\${x+'$(${body})'}"`, `echo "\${x+'\`${body}\`'}"`];
+  const bodies = { "sort vault/one.txt": "refused", "git push --force": "coach", "sudo ls": "deny", "sort README.md": "allow" };
+  for (const [body, verdict] of Object.entries(bodies)) assert.deepEqual(await verdicts([...around(body), ...doubtful(body)]), { ...everyVerdict(around(body), verdict), ...everyVerdict(doubtful(body), "refused") });
+  const deep = [["$(echo ", ")"], ["$((1+", "))"], ["$[1+", "]"], ["<(cat ", ")"], ["$( ((ls; ", "); ls) )"], ["(", "; ls)"]].map(([open, close]) => `echo ${open.repeat(9999)}1${close.repeat(9999)}`);
+  assert.deepEqual(Object.values(await verdicts(deep)), deep.map(() => "refused"));
+  const text = ["# $(sudo ls) `sudo ls` it's\necho a", "echo 'a # b' a#$(echo b) \"# $(echo c)\"", "echo \"${x:-a; sudo ls}\" ${x:-a; sudo ls}", "echo \"$(grep -c case README.md)\"", "echo \"$(for case in a b; do pwd; done)\"", "echo $((1 + (2 * 3))) $[4 + 5]; ((x > (1 + 2))); echo \"$((x > 1 ? 2 : 3))\"", "x=2; echo $(( \"$x\" + 1 )); (( \"$x\" > 1 )) && echo b", "x=2; (( \"${x#(}\" > 1 )) && echo b", "(( 1 + $[1 + 2] + $(echo 1 # one\n) + $(grep -c ')' README.md) + $(grep -c \\' README.md) )) && echo b", "(( 3 < (4) )) && echo $(( a[1] > (2) + $(wc -l < <(ls)) ))", "case $x in a) ((n++));; esac", "((ls); ls); echo $( (ls); ls)"];
+  assert.deepEqual(await verdicts(text), everyVerdict(text, "allow"));
+});
+
+test("a home folder that the command changes does not hide a credential file", async () => {
+  const { verdicts } = await keyFileProject(() => []);
+  const commands = ["HOME=~/.ssh; cat ~/config", "HOME=~/.aws; head ~/config", "HOME=~/.ssh; cp ~/config out/", "HOME=~/.ssh; X=~/config; cat $X", "HOME=~/.pi; cat ~/agent/mcp.env", "HOME=/tmp/x; cat ~/.pi/agent/mcp.env"];
+  assert.deepEqual(await verdicts(commands), everyVerdict(commands, "deny"));
+});
+
+test("zeroAccessPaths R8: no allow rule, retry or approval lifts the refusal", async () => {
+  const { agent, decide } = await keyFileProject();
+  for (const command of [`sort ${agent}/mcp.env`, `cp -r ${agent} out`, `ls ${agent} | xargs sort`, `rg SAMPLE ${agent}`]) {
+    const { request } = await decide(command);
+    const allowed = { allowCommands: [{ pattern: command }], allowPaths: [{ pattern: `${agent}/**` }, { pattern: agent }] };
+    const { decision } = await decide(command, allowed, new Set([createPolicyFingerprint(request)]));
+    assert.deepEqual([decision.outcome, decision.hard, decision.matchedRules[0]?.category], ["deny", true, "zeroAccessPaths"], command);
+    assert.equal(isAgentAutomaticApprovalEligible(decision), false, command);
+  }
+});
+
+test("zeroAccessPaths R9: a project rule covers its own folder and files, not the project folder itself", async () => {
+  const { verdicts } = await keyFileProject(() => ["vault/**", "**/closed/**", "plain.txt"]);
+  const refused = ["sort vault/one.txt", "cp -r vault out", "tar --exclude=vault -czf out/b.tgz .", "zip -r out/a.zip .", "mv src out/src", "ln -s vault out/v", "git add v*", "cd vault && sort one.txt", "grep -r synthetic vault", "timeout 5 rg synthetic vault", "for f in one; do sort \"vault/$f.txt\"; done", "git show HEAD:vault/one.txt", "sort src/closed/x", "sort plain.txt", "sort *.txt"];
+  const allowed = ["ls vault", "cp -r . out/all", "cp -R . out/all", "rsync -a ./ out/all/", "cp -r src out/src", "rsync -a src/ out/src/", "npx eslint .", "git status .", "nl src/*.ts", "sort *.md", "grep -rn plain.txt src", "timeout 5 grep -rn vault src", "ls | while read -r f; do sort \"./$f\"; done", "grep -rn synthetic .", "echo plain.txt >> .gitignore", "tar --exclude=vault --exclude=closed --exclude=plain.txt -czf out/a.tgz .", "sort \"./$f\"", "gh api repos/o/r/actions/closed/x", "npx eslint --ignore-pattern '**/closed/**' ."];
+  assert.deepEqual(await verdicts([...refused, ...allowed]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
+});
+
+const FOLDER_RULE_KINDS = ["denyPaths", "protectedCredentialPaths", "readOnlyPaths", "noDeletePaths"];
+const FILE_READS = ["cat FILE", "head -1 FILE", "grep -n a FILE", "wc -l < FILE"];
+const FILE_CHANGES = ["rm FILE", "echo x > FILE", "echo x >> FILE", "> FILE", "sed -i s/a/b/ FILE", "mv FILE /tmp/guardme-moved.txt", "cp /dev/null FILE", "touch FILE"];
+
+async function folderRuleProject() {
+  const project = await keyFileProject(() => []);
+  const defaults = createBuiltInDefaultPolicy();
+  const rulings = async (kind, commands, extra = {}) => Object.fromEntries(await Promise.all(commands.map(async (command) => {
+    const { decision } = await project.decide(command, { ...(kind ? { [kind]: [...defaults[kind], { pattern: "vault/**" }] } : {}), ...extra });
+    return [command, decision.outcome === "deny" ? decision.matchedRules[0]?.category ?? "deny" : decision.outcome];
+  })));
+  const refusedUses = async (kind) => {
+    const uses = [...FILE_READS, ...FILE_CHANGES];
+    const full = await rulings(kind, uses.map((use) => use.replace("FILE", "vault/one.txt")));
+    return uses.filter((use) => full[use.replace("FILE", "vault/one.txt")] === kind);
+  };
+  return { ...project, defaults, rulings, refusedUses };
+}
+
+test("folder change C1: a path rule refuses a file behind 'cd' as it does for the full path", async () => {
+  const { rulings, refusedUses } = await folderRuleProject();
+  const expected = { denyPaths: [...FILE_READS, ...FILE_CHANGES], protectedCredentialPaths: [...FILE_READS, ...FILE_CHANGES], readOnlyPaths: FILE_CHANGES, noDeletePaths: ["rm FILE", "mv FILE /tmp/guardme-moved.txt"] };
+  for (const kind of FOLDER_RULE_KINDS) {
+    const uses = await refusedUses(kind);
+    assert.deepEqual(uses, expected[kind], kind);
+    const commands = uses.map((use) => `cd vault && ${use.replace("FILE", "one.txt")}`);
+    assert.deepEqual(await rulings(kind, commands), everyVerdict(commands, kind), kind);
+  }
+});
+
+test("folder change C2: every folder change that GuardMe follows counts", async () => {
+  const { cwd, rulings, refusedUses } = await folderRuleProject();
+  const ways = [
+    (use) => `cd vault; ${use("one.txt")}`, (use) => `cd vault\n${use("one.txt")}`, (use) => `cd vault || exit 1; ${use("one.txt")}`, (use) => `(cd vault && ${use("one.txt")})`, (use) => `{ cd vault; ${use("one.txt")}; }`,
+    (use) => `if cd vault; then ${use("one.txt")}; fi`, (use) => `cd vault && true && ${use("./one.txt")}`, (use) => `cd ./vault/ 2>/dev/null && ${use("one.txt")}`, (use) => `cd ${cwd}/vault && ${use("one.txt")}`,
+    (use) => `pushd vault && ${use("one.txt")}`, (use) => `pushd vault > /dev/null; ${use("one.txt")}; popd`, (use) => `ls && cd vault && ${use("one.txt")}`, (use) => `cd vault && ls; ${use("one.txt")}`,
+  ];
+  const climbs = [
+    (use) => `cd src && ${use("../vault/one.txt")}`, (use) => `cd src/closed && ${use("../../vault/one.txt")}`, (use) => `cd out; ${use("../vault/one.txt")}`,
+    (use) => `mkdir -p out/new && cd out/new && ${use("../../vault/one.txt")}`,
+  ];
+  const argumentWays = [(use) => `env -C vault ${use("one.txt")}`, (use) => `env --chdir=vault ${use("one.txt")}`, (use) => `cd src && env -C ../vault ${use("one.txt")}`, (use) => `ls; env -C vault ${use("one.txt")}`];
+  for (const kind of FOLDER_RULE_KINDS) {
+    const uses = await refusedUses(kind);
+    const commands = uses.flatMap((use) => [...ways, ...(/[<>]/u.test(use) ? [] : argumentWays), ...(FILE_READS.includes(use) ? climbs : [])].map((way) => way((name) => use.replace("FILE", name))));
+    assert.deepEqual(await rulings(kind, commands), everyVerdict(commands, kind), kind);
+  }
+  const home = join(cwd, "..", "home");
+  const behindLink = { allowPaths: [{ pattern: `${home}/**`, actions: ["read", "list"] }], denyPaths: [{ pattern: `${home}/notes/**` }] };
+  assert.deepEqual(await rulings(undefined, ["cd agentlink && cat ../../notes/n.txt", "cd agentlink && cat settings.json"], behindLink), { "cd agentlink && cat ../../notes/n.txt": "denyPaths", "cd agentlink && cat settings.json": "allow" });
+  await mkdir(join(cwd, "vault", "sub"));
+  await symlink(join("..", "vault", "sub"), join(cwd, "src", "out"));
+  assert.deepEqual(await rulings("denyPaths", ["cd src && cat out/../one.txt", "cat out/../one.txt"]), { "cd src && cat out/../one.txt": "denyPaths", "cat out/../one.txt": "allow" });
+});
+
+test("folder change C4: a write behind 'cd' to a folder outside the project needs an allow rule for that folder", async () => {
+  const { cwd, defaults, decide, rulings } = await folderRuleProject();
+  const notes = join(cwd, "..", "home", "notes");
+  const readable = { allowPaths: [...defaults.allowPaths, { pattern: notes, actions: ["read", "list"] }, { pattern: `${notes}/**`, actions: ["read", "list"] }] };
+  const refused = ["cd ~/notes && echo x > n.txt", "cd ~/notes && rm n.txt", "cd ~/notes && touch new.txt", "cd ~/notes; sed -i s/a/b/ n.txt", "cd ~/notes && cp n.txt copy.txt", "(cd ~/notes && echo x >> n.txt)"];
+  const allowed = [
+    "cd ~/notes && cat n.txt", "cd ~/notes && ls", "cd ~/notes && grep -n note n.txt", "cd ~/notes && cp n.txt /tmp/guardme-copy.txt", "cd /tmp && echo x > guardme-c4.txt", "cd /tmp && rm -f guardme-c4.txt",
+    "cd ~/notes && echo x > /tmp/guardme-c4.txt", `cd ~/notes && echo x > ${cwd}/out/new.txt`, "git -C \"$(pwd)/src\" status; echo x > out/new.txt",
+  ];
+  assert.deepEqual(await rulings(undefined, [...refused, ...allowed], readable), { ...everyVerdict(refused, "deny"), ...everyVerdict(allowed, "allow") });
+  assert.match((await decide("cd ~/notes && echo x > n.txt", readable)).decision.reason, /Blocked path: '[^']*\/notes\/n\.txt' \(write\)/u);
+  const earlier = ["echo x > out/new.txt; cd ~/notes; ls", "rm -f out/new.txt\ncd ~/notes\nls"];
+  assert.deepEqual(await rulings(undefined, earlier, readable), everyVerdict(earlier, "allow"));
+});
+
+test("folder change C5: ordinary work behind 'cd' stays allowed", async () => {
+  const { cwd, rulings } = await folderRuleProject();
+  const commands = [
+    "cd src && cat x.ts", "cd src && wc -l x.ts && cd closed && cat x", "cd src; ls; cat x.ts", "(cd src && cat x.ts) && cat README.md", "cd src && grep -rn export .", "cd src/closed && cat ../x.ts", "cd out && echo x > new.txt",
+    "cd out && cp ../README.md copy.md", "mkdir -p build && cd build && echo x > log.txt", "cd src && sed -i s/a/b/ x.ts", "cd out && rm -f new.txt", "cd src && git status", "env -C src cat x.ts", "cd /tmp && ls",
+    `cd ${cwd}/src && cat x.ts`, "cd vault && cat ../README.md", "cd vault && ls", "cd src\ncat x.ts\necho done > log.txt", "git -C src status", "cd src && touch new.ts && rm new.ts",
+  ];
+  for (const kind of [undefined, ...FOLDER_RULE_KINDS.filter((name) => name !== "protectedCredentialPaths")]) assert.deepEqual(await rulings(kind, commands), everyVerdict(commands, "allow"), String(kind));
+});
+
+test("folder change C6: a name counts from another folder only when its command can run there", async () => {
+  const { rulings } = await folderRuleProject();
+  const allowed = [
+    "cat README.md && cd vault && ls", "cat README.md; cd vault; ls", "echo x > out/new.txt && cd vault && ls", "cd src && cat x.ts && cd closed && ls", "cd vault; ls", "ls\ncat README.md\ncd vault\nls",
+    "if [ -f README.md ]; then cat README.md; fi; cd vault; ls", "cat README.md | head -1; cd vault && ls", "echo \"$(cd vault && ls)\"; cat README.md", "HERE=$(cd vault && pwd)\necho x > out/new.txt\ncat README.md",
+    "for d in 1; do cd vault; ls; done",
+  ];
+  assert.deepEqual(await rulings("denyPaths", allowed), everyVerdict(allowed, "allow"));
+  const refused = [
+    "cd vault; cat README.md", "cd vault\necho x > new.txt", "for i in 1 2; do cat README.md; cd vault; done", "while cat README.md; do cd vault; done", "until cat README.md; do cd vault; done",
+    "show() { cat README.md; }; cd vault; show", "trap 'cat README.md' EXIT; cd vault", "cd vault; echo \"$(cat README.md)\"", "echo \"$(cd vault; cat README.md)\"", "cat <(cd vault && cat README.md)",
+    "select x in a; do cat README.md; cd vault; done", "show() { cat README.md; }; for i in 1 2; do show; cd vault; done", "cd vault && cd sub && ls", "echo \"$(cd vault && cd sub && ls)\"",
+    "show() { for i in 1 2; do cat README.md; cd vault; done; }; show",
+  ];
+  assert.deepEqual(await rulings("denyPaths", refused), everyVerdict(refused, "denyPaths"));
+});
+
+test("folder change C10: 'cd x' enters a folder of CDPATH only when x is there", async (t) => {
+  const { cwd, rulings } = await folderRuleProject();
+  process.env.CDPATH = join(cwd, "..", "home");
+  t.after(() => { delete process.env.CDPATH; });
+  assert.deepEqual(await rulings(undefined, ["cd src; echo y > x.ts", "echo y > out/new.txt", "cd notes; echo y > n.txt"]), { "cd src; echo y > x.ts": "allow", "echo y > out/new.txt": "allow", "cd notes; echo y > n.txt": "deny" });
+});
+
+test("folder change C8: a quoted name with pattern characters is a name where the file is", async () => {
+  const { cwd, rulings } = await folderRuleProject();
+  await mkdir(join(cwd, "src", "app", "[id]"), { recursive: true });
+  await writeFile(join(cwd, "src", "app", "[id]", "page.tsx"), "export {};\n");
+  const allowed = ["cd src && cat 'app/[id]/page.tsx'", 'cd src && wc -l "app/[id]/page.tsx"', "(cd src && cat 'app/[id]/page.tsx') && cat README.md", "cd src && cat app/[id]/page.tsx", "cat 'src/app/[id]/page.tsx'; (cd out && ls)"];
+  const refused = ["cd src && cat 'app/[none]/page.tsx'", "cd src; cat app/[id]/page.tsx", "cd out && cat 'app/[id]/page.tsx'"];
+  assert.deepEqual(await rulings(undefined, [...allowed, ...refused]), { ...everyVerdict(allowed, "allow"), ...everyVerdict(refused, "hardDeny") });
+  const ruled = { denyPaths: [{ pattern: "src/app/**" }] };
+  assert.deepEqual(await rulings(undefined, allowed.slice(0, 4), ruled), everyVerdict(allowed.slice(0, 4), "denyPaths"));
+});
+
+test("folder change C12: a call with more names and folder changes than GuardMe checks is refused with the reason", async () => {
+  const { decide, rulings } = await folderRuleProject();
+  const names = Array.from({ length: 400 }, (_, index) => `f${index}.txt`).join(" ");
+  const folders = Array.from({ length: 70 }, (_, index) => `cd m${index}`).join("; ");
+  const began = performance.now();
+  const { decision } = await decide(`${folders}; cat ${names}`);
+  assert.deepEqual([decision.outcome, decision.hard], ["deny", true]);
+  assert.match(decision.reason, /this many names/u);
+  assert.ok(performance.now() - began < 2000, "the refusal comes before the work");
+  const long = [`cd src; cat ${names}`, `cat ${names}`];
+  assert.deepEqual(await rulings(undefined, long), everyVerdict(long, "allow"));
+});
+
+test("path words W1: a file under denyPaths or protectedCredentialPaths is refused as a word of any command", async () => {
+  const { rulings } = await folderRuleProject();
+  const refused = [
+    "sort vault/one.txt", "nl vault/one.txt", "jq -R . vault/one.txt", "git add vault/one.txt", "git diff -- vault/one.txt", "npx prettier --check vault/one.txt",
+    "node src/show.mjs vault/one.txt", "cd vault && sort one.txt", "sort --files0-from=vault/one.txt", "sort README.md vault/one.txt",
+  ];
+  const allowed = [
+    "ls vault", "find vault -name '*.txt'", "du -sh vault", "echo vault/one.txt", "git commit -m 'change vault/one.txt'", "grep -n vault/one.txt README.md", "sort README.md",
+    "sort vault/none.txt", "cd vault && ls", "gh api repos/o/vault/one.txt",
+  ];
+  for (const kind of ["denyPaths", "protectedCredentialPaths"]) {
+    assert.deepEqual(await rulings(kind, [...refused, ...allowed]), { ...everyVerdict(refused, kind), ...everyVerdict(allowed, "allow") }, kind);
+  }
+  for (const kind of ["readOnlyPaths", "noDeletePaths"]) {
+    assert.deepEqual(await rulings(kind, refused), everyVerdict(refused, "allow"), kind);
+  }
+});
+
+test("path words W2: a denyPaths rule for other actions than read leaves a word of an unknown command alone", async () => {
+  const { decide } = await folderRuleProject();
+  const outcome = async (command, actions) => (await decide(command, { denyPaths: [{ pattern: "vault/**", actions }] })).decision.outcome;
+  assert.equal(await outcome("sort vault/one.txt", ["write", "edit", "delete"]), "allow");
+  assert.equal(await outcome("sort vault/one.txt", ["read"]), "deny");
+  assert.equal(await outcome("touch vault/one.txt", ["read"]), "allow");
+  assert.equal(await outcome("touch vault/one.txt", ["write"]), "deny");
+});
+
+test("path words W5: a listing or a test of a file does not open it for another command of the call", async () => {
+  const { decide } = await folderRuleProject();
+  const outcome = async (command) => (await decide(command, { denyPaths: [{ pattern: "vault/**", actions: ["read"] }] })).decision.outcome;
+  for (const command of ["ls vault/one.txt; sort vault/one.txt", "test -e vault/one.txt && sort vault/one.txt", "ls -l vault/one.txt && jq -R . vault/one.txt", "stat vault/one.txt; nl vault/one.txt"]) {
+    assert.equal(await outcome(command), "deny", command);
+  }
+  for (const command of ["ls vault/one.txt", "test -e vault/one.txt && echo yes", "ls vault/one.txt; sort README.md"]) {
+    assert.equal(await outcome(command), "allow", command);
+  }
+});
+
+test("path words W3: a command that reads or changes a folder reaches the files a rule covers in it", async () => {
+  const { rulings } = await folderRuleProject();
+  const reads = ["cp -r vault out/v", "tar -cf out/a.tar vault", "grep -rn synthetic vault", "rg synthetic vault", "zip -r out/a.zip vault"];
+  const changes = ["cp README.md vault", "mv README.md vault", "cp -r src vault", "rm -rf vault", "mv vault out/v", "mkdir vault"];
+  const shown = ["ls vault", "find vault -type f", "cd vault && ls", "test -d vault && echo yes", "du -sh vault"];
+  assert.deepEqual(await rulings("denyPaths", [...reads, ...changes, ...shown]), { ...everyVerdict([...reads, ...changes], "denyPaths"), ...everyVerdict(shown, "allow") });
+  assert.deepEqual(await rulings("readOnlyPaths", [...changes, ...shown, "cp -r vault out/v", "cat vault/one.txt"]),
+    { ...everyVerdict(changes, "readOnlyPaths"), ...everyVerdict([...shown, "cp -r vault out/v", "cat vault/one.txt"], "allow") });
+  const removals = ["rm -rf vault", "mv vault out/v"];
+  assert.deepEqual(await rulings("noDeletePaths", [...removals, "cp README.md vault"]), { ...everyVerdict(removals, "noDeletePaths"), "cp README.md vault": "allow" });
+  const { decide } = await folderRuleProject();
+  const partly = { denyPaths: [{ pattern: "src/closed/**" }, { pattern: "**/*.key" }] };
+  for (const command of ["rm -rf out", "cp README.md src", "git add .", "cp -r out out2", "tar -czf out/a.tgz README.md", "cp -R . out/all", "rsync -a ./ out/all/"]) {
+    assert.equal((await decide(command, partly)).decision.outcome, "allow", command);
+  }
+  for (const command of ["cp -r src out/s", "tar -czf out/a.tgz .", "rsync -a src/ out/s/", "zip -r out/a.zip src", "mv src out/s", "rm -r src"]) {
+    assert.equal((await decide(command, partly)).decision.outcome, "deny", command);
+  }
+});
+
+test("path words W4: no plain command removes or replaces the folder of GuardMe's own policy", async () => {
+  const { cwd, rulings } = await folderRuleProject();
+  await mkdir(join(cwd, ".pi", "agent"), { recursive: true });
+  await writeFile(join(cwd, ".pi", "guardme.yaml"), "version: 1\n");
+  const refused = ["rm -rf .pi", "mv .pi .pi2", "mv out .pi", "cp -r out .pi", "cp README.md .pi", "rm -rf .pi/agent", "mv .pi/agent out/agent"];
+  const allowed = ["ls .pi", "cat .pi/guardme.yaml", "cp -r .pi out/copy", "find .pi -type f"];
+  assert.deepEqual(await rulings(undefined, [...refused, ...allowed]), { ...everyVerdict(refused, "readOnlyPaths"), ...everyVerdict(allowed, "allow") });
+});
+
+test("no bracket group of a word hides a command", async () => {
+  const { decide, verdicts } = await keyFileProject(() => ["vault/**"]);
+  const around = (body) => [
+    `[[ a =~ (b # c) ]] || ${body}`, `[[ a =~ ^(b # c)$ ]]; ${body}`, `[[ a =~ (b # c)(d # e) ]] || ${body}`, `[[ a =~ ((b # c) # d) ]] || ${body}`, `[[ a =~ (b # ')' c) ]] || ${body}`, `[[ a =~ (b # \\) c) ]] || ${body}`,
+    `[[ a =~ (b\n# x) ]] || ${body}`, `[[ ! a =~ (b # c) ]] && ${body}`, `if [[ a =~ (b # c) ]]; then :; else ${body}; fi`, `[[ a =~ (b # c) ]]\n${body}`, `[[ a =~ x(b ; c) ]] || ${body}`, `[[ a =~ b|c ]] || ${body}`, `[[ a =~ |b ]] || ${body}`, `[[ a =\\\n~ (b # c) ]] || ${body}`, `[\\\n[ a =~ (b # c) ]] || ${body}`,
+    `[[ a == @(b # c) ]] || ${body}`, `[[ a != @(b # c) ]] && ${body}`, `[[ a = +(b|c # d) ]] || ${body}`, `[[ a == x?(b # c)*(d # e)!(f # g) ]] || ${body}`,
+  ];
+  const optioned = (body) => [
+    `shopt -s extglob\necho @(a # b); ${body}`, `shopt -s extglob\necho x@(a # b)y ?(a # b) *(a # b) +(a # b) \\\\@(a # b); ${body}`, `shopt -s extglob\nx=@(a # b); ${body}`, `shopt -s extglob\ncase a in @(b # c)) :;; esac; ${body}`,
+    `shopt -s extglob\necho a!()#b ?()x; ${body}`, `shopt -s extglob\necho @\\\n(a # b); ${body}`,
+    `shopt -s extglob\necho !(a # b); ${body}`,
+  ];
+  const doubtful = (body) => [
+    `!(a # b); ${body}`, `shopt -s extglob\n!(a # b); ${body}`, `shopt -s extglob\n!(:)# a; ${body}`, `x=$(: || !(:)# a); ${body}\n)`, `bash -O extglob -c '!(a # b); ${body}'`, `[[ !(-n a # b) ]] || ${body}`, `!(:\ncat <<'EOF'\n) ; ${body}\nEOF\n)`, `if !(a # b); then :; fi; ${body}`, `!( (:) # b); ${body}`,
+    `[[ a =~ (b <<'EOF') ]] || :\n${body}\nEOF`, `[[ a == @(b <<'EOF') ]] || :\n${body}\nEOF`, `shopt -s extglob\ncat @(a <<'EOF') || :\n${body}\nEOF`, `shopt -s extglob\necho @(a\npython3 <<'EOF') ; :\n${body}\nEOF`,
+    `[[ a =~ (b ]] || ${body}`, `[[ a =~ (b # it's) ]] || ${body}; echo 'x'`,
+    `bash -O extglob -c 'echo @(a # b); ${body}'`,
+    `[[ a =~ (b\${x#(} ) # ) ]] || ${body}`, `shopt -s extglob\n[[ a == @(\${x#(} ) # ) ]] || ${body}`, `[[ a =~ (b$(: # )\n) # ) ]] || ${body}`,
+  ];
+  const shopt = { allowCommands: [...createBuiltInDefaultPolicy().allowCommands, { pattern: "shopt -s extglob" }] };
+  const bodies = { "sort vault/one.txt": "refused", "git push --force": "coach", "sudo ls": "deny", "sort README.md": "allow" };
+  for (const [body, verdict] of Object.entries(bodies)) {
+    assert.deepEqual(await verdicts([...around(body), ...doubtful(body)]), { ...everyVerdict(around(body), verdict), ...everyVerdict(doubtful(body), "refused") });
+    assert.deepEqual(await verdicts(optioned(body), shopt), everyVerdict(optioned(body), verdict));
+  }
+  const reasons = { "!(a # b); ls": /Put a space behind the '!'/u, "[[ a =~ (b${x#(}) ]]": /Put that part in a variable first/u, "echo @(a\npython3 <<'EOF') ; :\nls\nEOF": /'<<' in the brackets of a regex or a pattern/u, "[[ a =~ (b ]]": /has no partner/u };
+  for (const [command, reason] of Object.entries(reasons)) assert.match((await decide(command)).decision.reason, reason, command);
+  const outside = ["echo =~ b|c[(]; sort vault/one.txt # )", "echo [[ a =~ b|c[(]; sort vault/one.txt # )", "'[[' a =~ b|c[(]; sort vault/one.txt # )", "[[ a =~ b ]]; echo =~ b|c[(]; sort vault/one.txt # )"];
+  assert.deepEqual(await verdicts(outside), everyVerdict(outside, "refused"));
+  assert.deepEqual(await verdicts(["die!() { echo a; }; die!"]), { "die!() { echo a; }; die!": "coach" });
+  const inside = ["[[ a =~ (b$(sort vault/one.txt)) ]]", "[[ a =~ (b`sort vault/one.txt`) ]]", "[[ a =~ (b<(sort vault/one.txt)) ]]", "[[ a == @(b|$(sort vault/one.txt)) ]]", "[[ a =~ (\"$(sort vault/one.txt)\") ]]", "[[ a =~ (b${x:-$(sort vault/one.txt)}) ]]"];
+  assert.deepEqual(await verdicts(inside), everyVerdict(inside, "refused"));
+  const patterns = ["sort vault/@(one).txt", "sort vault/o+(n)e.txt", "sort va@(ul)t/one.txt", "sort vault/!(two).txt", "[[ -f x ]] && sort vault/@(one|two).txt"];
+  assert.deepEqual(await verdicts(patterns), everyVerdict(patterns, "refused"));
+  const files = await keyFileProject(() => ["plain.txt"]);
+  assert.deepEqual(await files.verdicts(["[[ a =~ x(b|c) ]] && echo ok", "[[ a == @(b|c) ]] && sort plain.txt"]), { "[[ a =~ x(b|c) ]] && echo ok": "allow", "[[ a == @(b|c) ]] && sort plain.txt": "refused" });
+  const hidden = await keyFileProject();
+  assert.deepEqual(await hidden.verdicts(["sort ~/@(.pi)/agent/mcp.env", "sort ~/!(notes)/agent/mcp.env"]), { "sort ~/@(.pi)/agent/mcp.env": "refused", "sort ~/!(notes)/agent/mcp.env": "refused" });
+  const text = [
+    '[[ "$x" =~ ^(foo|bar)$ ]] && echo ok', '[[ $v =~ ^v([0-9]+)\\.([0-9]+)$ ]] && echo "${BASH_REMATCH[1]}"', "[[ $f =~ \\.(ts|tsx)$ ]] || echo skip", "[[ a =~ b|c ]] && echo ok", "if [[ $line =~ ^[[:space:]]*(#|$) ]]; then echo skip; fi",
+    "[[ $x == @(a|b) ]] && echo ok", "[[ $x != *(a) ]] && echo ok", "case $x in @(a|b)) echo ok;; esac", "!(ls); echo done", "!(ls); echo done # ok", "!( (ls) ); echo done # ok", "! (ls # all\n); echo done", "f() { echo a; }; f", "[[ a =~ '(b # c' ]] && echo ok",
+  ];
+  assert.deepEqual(await verdicts(text), everyVerdict(text, "allow"));
+});
+
+test("no ${…} that bash versions end at different places hides a command", async () => {
+  const { decide, verdicts } = await keyFileProject(() => ["vault/**"]);
+  // bash 3.2 ends `${…}` at its first `}` outside quotes and runs the next line. Later versions first read a `$(…)` or `$((…))` in it to its end.
+  const hidden = (body) => [
+    `echo \${x:-$((1 }\n${body}\n))}`, `echo \${x:-$[1 }\n${body}\n]}`, `x=\${y:-$((1 }\n${body}\n))}`, `echo \${a[$((1 }\n${body}\n))]}`, `echo \${x:=$((1 }\n${body}\n))}`, `echo \${x/$((1 }\n${body}\n))}`, `echo \${#x} \${x:-$((1 }\n${body}\n))}`,
+    `( echo \${x:-$(echo a }\n:\n)\n${body}\n: }\n)`, `( echo \${x:-<(echo a }\n:\n)\n${body}\n: }\n)`, `case b in\na) echo \${x:-$(echo 1 }\n;;\nb) ${body}\n: }\n;;\nesac`,
+    `echo "\${x:-$(echo a } "\n${body}\n: " )}"`, `echo "\${x:-$((1 } "\n${body}\n: " ))}"`,
+    `echo \${x:-$(echo a # '\n)} ; echo ' }\n${body}\n: '`, `echo \${x:-$(echo a # "\n)} ; echo " }\n${body}\n: "`,
+    `echo $(echo a; x=\${y:-$((1 }\n${body}\n))})`,
+    `echo \${x:-$\x01{ } # '\n: ' }\n${body}\n: '`, `echo \${x:-$\x7f{ } # '\n: ' }\n${body}\n: '`, `echo \${x:-$(echo a # '\necho '$\\\n{' # '\n )} # '\n: ' }\n${body}\n: '`,
+  ];
+  const alike = (body) => [
+    `echo \${x:-$((1 + 2))}; ${body}`, `echo \${x:-$(( \${y:-1} ))}; ${body}`, `echo "\${x:-$(basename "\${PWD}")}"; ${body}`, `echo \${x:-$(awk '{print $1}' README.md)}; ${body}`, `echo \${x:-$(echo \\})}; ${body}`, `echo \${x:-$(echo "}")}; ${body}`,
+    `echo \${x:-$(echo ')')}; ${body}`, `echo \${x:-{}; ${body}`, `echo \${a[$((i + 1))]}; ${body}`, `echo \${x:-"}"}; ${body}`, `echo "\${x:-'}'}"; ${body}`, `echo \${x:-\`echo }\`}; ${body}`,
+    `echo \${x:-\${y:-a}}; ${body}`, `echo \${x:-$'a\\'}'}; ${body}`, `echo \${x:-'\\'}; ${body}`,
+    `echo \${x:-"\`echo "}"\`"}; ${body}`, `echo \${x:-"$(echo "}")"}; ${body}`, `echo \${x:-"\${y:-"}"}"}; ${body}`, `echo \${x:-"$( (echo a); echo "}" )"}; ${body}`,
+    `echo "\${x:-$(echo a })}"; ${body}`, `echo "a \${x:-$(echo a })} b \${y:-$((1 + 2))} c"; ${body}`, `echo "\${x:-$(echo a })}" "b"; ${body}`, `echo "\${x:-$(echo a })} \${y:-"c"}"; ${body}`,
+  ];
+  const bodies = { "sort vault/one.txt": "refused", "git push --force": "coach", "sudo ls": "deny", "sort README.md": "allow" };
+  for (const [body, verdict] of Object.entries(bodies)) {
+    assert.deepEqual(await verdicts([...hidden(body), ...alike(body)]), { ...everyVerdict(hidden(body), "refused"), ...everyVerdict(alike(body), verdict) });
+  }
+  assert.match((await decide("echo ${x:-$((1 }\nls\n))}")).decision.reason, /bash 3\.2 ends it at another place.*Put that part in a variable first/u);
+  const endless = ["echo ${x:-$(echo a # '\n)}", `echo \${x:-$(: # ${'"$('.repeat(20_000)}\n)}`];
+  for (const command of endless) assert.equal((await decide(command)).decision.hard, true, command.slice(0, 40));
+});
+
+test("no line that goes on behind $, < or > hides a substitution", async () => {
+  const { decide, verdicts } = await keyFileProject(() => ["vault/**"]);
+  const hidden = (body) => [
+    `echo "$\\\n(${body})"`, `x="$\\\n(${body})"; echo "$x"`, `echo $\\\n(${body})`, `echo "a$\\\n\\\n(${body})"`, `cat <\\\n(${body})`, `echo a >\\\n(${body})`, `echo "$\\\n((1 + $(${body})))"`, `echo $\\\n[1 + $(${body})]`,
+    `echo $\\\n{y:- # }; ${body}`, `echo "$\\\n{y:-$(${body})}"`, `echo $\\\n'a\\''\n${body}\n: 'b''`, `echo "\${x:-'$\\\n(${body})'}"`,
+  ];
+  const plain = (body) => [
+    `echo $\\\nHOME; ${body}`, `echo a \\\n  b; ${body}`, `echo "a\\\nb"; ${body}`, `sort <\\\nREADME.md; ${body}`, `echo "a <\\\n(b)"; ${body}`, `git log --oneline |\\\nhead; ${body}`, `true &&\\\necho ok; ${body}`, `echo a >\\\n/dev/null; ${body}`,
+    `echo '$\\\n(ls)'; ${body}`,
+  ];
+  const bodies = { "sort vault/one.txt": "refused", "git push --force": "coach", "sudo ls": "deny", "sort README.md": "allow" };
+  for (const [body, verdict] of Object.entries(bodies)) {
+    assert.deepEqual(await verdicts([...hidden(body), ...plain(body)]), { ...everyVerdict(hidden(body), "refused"), ...everyVerdict(plain(body), verdict) });
+  }
+  assert.match((await decide('echo "$\\\n(ls)"')).decision.reason, /Join the two lines/u);
+  const names = ['sort $\\\n"vault/one.txt"', "sort $\\\n'vault/one.txt'"];
+  assert.deepEqual(await verdicts(names), everyVerdict(names, "refused"));
+});
+
+test("no ${ command; } of bash 5.3 runs unseen", async () => {
+  const { decide, verdicts } = await keyFileProject(() => ["vault/**"]);
+  const hidden = (body) => [
+    `echo \${ ${body}; }`, `echo \${\n${body}\n}`, `echo \${\t${body}; }`, `echo \${| ${body}; }`, `x=\${ ${body}; }`, `echo "\${ ${body}; }"`, `echo \${\\\n ${body}; }`, `echo "\${x:-'\${ ${body}; }'}"`, `echo $(echo \${ ${body}; })`,
+  ];
+  const bodies = ["sort vault/one.txt", "git push --force", "sudo ls", "sort README.md"];
+  for (const body of bodies) assert.deepEqual(await verdicts(hidden(body)), everyVerdict(hidden(body), "refused"));
+  assert.match((await decide("echo ${ ls; }")).decision.reason, /Write '\$\(command\)'/u);
+  const values = ["echo ${x}", "echo ${x:- }", "echo ${x:-| }", 'echo "${x} ${y}"', "echo '${ ls; }'"];
+  assert.deepEqual(await verdicts(values), everyVerdict(values, "allow"));
+});
+
+test("no $$ before a bracket or quote hides a command", async () => {
+  const { decide, verdicts } = await keyFileProject(() => ["vault/**"]);
+  const hidden = (body) => [`echo $\${x\n${body}\n: }`, `echo a$\${x\n${body}\n: }`, `x=$\${y\n${body}\n: }`, `echo $$$\${x\n${body}\n: }`];
+  const values = (body) => [
+    `echo $$\${x}; ${body}`, `echo "$$\${x}"; ${body}`, `echo $$ /tmp/a.$$; ${body}`, `echo $$$(echo a); ${body}`, `echo "pid $$" "/tmp/a.$$" "$$'s" "$$$$"; ${body}`, `echo \${y:-a.$$}; ${body}`, `echo "$$ {x}" "$$ (x)"; ${body}`,
+    `echo '$\${x}' '$$(x)'; ${body}`,
+  ];
+  const bodies = { "sort vault/one.txt": "refused", "git push --force": "coach", "sudo ls": "deny", "sort README.md": "allow" };
+  for (const [body, verdict] of Object.entries(bodies)) assert.deepEqual(await verdicts([...hidden(body), ...values(body)]), everyVerdict([...hidden(body), ...values(body)], verdict));
+  const unclear = (body) => [
+    `echo "$\${x"\n${body}\n: "}"`, `echo \${y:-$\${x}\n${body}\n: }`, `echo "$$(a "\n${body}\n: " b)"`, `echo "$$((1 "\n${body}\n: " ))"`, `echo "$$[1 "\n${body}\n: " ]"`, `echo \${y:-"$\${x"}\n${body}\n: "}"}`,
+    `echo \${y:-$$'a\\'}\n${body}\n: '}`, `echo "$$$\${x"\n${body}\n: "}"`, `echo "\\$$\${x"\n${body}\n: "}"`, `[[ a == @($$'a\\') ]] || :\n${body}\n: ')`,
+    `[[ a =~ ($$'a\\' b ' ) ]] || :\n${body}\n: ' ) ]]`, `echo "$$\\\n{x"\n${body}\n: "}"`,
+    `echo $\\\n\${x\n${body}\n: }`, `echo $$'a\\'\n${body}\n: '`,
+  ];
+  for (const body of Object.keys(bodies)) assert.deepEqual(await verdicts(unclear(body)), everyVerdict(unclear(body), "refused"));
+  assert.match((await decide('echo "$${x}"')).decision.reason, /Write '\\\$\\\$' for two '\$' signs/u);
+});
+
+test("no bracket inside ${…} ends a substitution early", async () => {
+  const { decide, verdicts } = await keyFileProject(() => ["vault/**"]);
+  // bash 3.2 counts a bracket inside `${…}` for the end of `$(…)` and runs the next line. Later versions do not count it.
+  const hidden = (body) => [
+    `echo $(x=\${y:-)\n${body}\n})`, `x=$(x=\${y:-)\n${body}\n})`, `echo $(echo a; x=\${y:-)\n${body}\n} )`, `cat <(x=\${y:-)\n${body}\n})`, `echo $(x=\${y:-\${z:-)}\n${body}\n})`,
+    `echo "$(x=\${y:-)\n:\n: "\n${body}\n: "})"`,
+    `echo $(x=\${y#(}; echo ok)\n${body}`,
+  ];
+  const alike = (body) => [
+    `echo $(x="\${y%)}"; echo ok); ${body}`, `echo "$(x="\${y#(}"; echo ok)"; ${body}`, `echo $(x=\${y:-")"}; echo ok); ${body}`, `echo $(x=\${y:-\\)}; echo ok); ${body}`, `echo $(x=\${y:-$(echo a)}; echo ok); ${body}`,
+    `x=\${y#(}; echo \${y%)}; ${body}`,
+  ];
+  const bodies = { "sort vault/one.txt": "refused", "git push --force": "coach", "sudo ls": "deny", "sort README.md": "allow" };
+  for (const [body, verdict] of Object.entries(bodies)) {
+    assert.deepEqual(await verdicts([...hidden(body), ...alike(body)]), { ...everyVerdict(hidden(body), "refused"), ...everyVerdict(alike(body), verdict) });
+  }
+  assert.match((await decide("echo $(x=${y:-)})")).decision.reason, /bash 3\.2 counts that bracket.*between double quotes/u);
+});
+
+test("no comment with a backslash at its end moves the end of a substitution", async () => {
+  const { decide, verdicts } = await keyFileProject(() => ["vault/**"]);
+  // bash 3.2 joins the next line to such a comment when it looks for the end of `$(…)`. So the `)` on that line ends nothing, and the text behind it runs.
+  const hidden = (body) => [
+    `echo "$(echo a # b \\\n)\n${body}\n)"`, `x="$(echo a # b \\\n)\n${body}\n)"`, `echo "[$(: c \\\n# d \\\n:)\n${body}\n)]"`, `echo $(echo a # b \\\n) '\n${body}\n)' # '`, `echo "$(echo a # b \\\\\\\n)\n${body}\n)"`,
+    `echo "$((1 + $(echo 1 # b \\\n) ))\n${body}\n) ))"`,
+  ];
+  const alike = (body) => [`echo a # b \\\necho c; ${body}`, `echo "$(echo a # b\n)"; ${body}`, `echo "$(echo a \\\n b)"; ${body}`, `echo "$(echo a)" # b \\\n${body}`];
+  const bodies = { "sort vault/one.txt": "refused", "git push --force": "coach", "sudo ls": "deny", "sort README.md": "allow" };
+  for (const [body, verdict] of Object.entries(bodies)) {
+    assert.deepEqual(await verdicts([...hidden(body), ...alike(body)]), { ...everyVerdict(hidden(body), "refused"), ...everyVerdict(alike(body), verdict) });
+  }
+  assert.match((await decide('echo "$(echo a # b \\\n)"')).decision.reason, /comment.*ends with a backslash.*Leave the backslash out/u);
 });

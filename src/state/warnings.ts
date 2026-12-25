@@ -30,8 +30,6 @@ export type PersistedDecisionTarget = "none" | "local-yaml" | "global-yaml" | "s
 
 const PERSISTED_DECISION_TARGETS = ["none", "local-yaml", "global-yaml", "session"] as const;
 const MAX_STATE_FILE_BYTES = 1024 * 1024;
-// Compact before the file can reach MAX_STATE_FILE_BYTES: past that cap the
-// whole state file becomes unreadable and warned-once history is lost.
 const STATE_FILE_COMPACT_THRESHOLD_BYTES = 768 * 1024;
 const STATE_FILE_COMPACT_KEEP_BYTES = 384 * 1024;
 
@@ -70,9 +68,7 @@ export interface UserDecisionStateRecord {
   readonly persistedTo: PersistedDecisionTarget;
   readonly reason?: string;
   readonly toolName?: string;
-  /** The command or paths the decision was about, redacted. */
   readonly target?: string;
-  /** The saved rule pattern, when the decision saved one. */
   readonly rule?: string;
 }
 
@@ -231,8 +227,6 @@ export async function appendStateRecord(path: string, record: GuardMeStateRecord
   await appendFileNoFollow(path, `${JSON.stringify(record)}\n`);
 }
 
-// ProtectMe writes its own .gitignore in the same directory, so the names are
-// appended to an existing one rather than only written to a new one.
 export async function ensureGitIgnoreEntries(directory: string, entries: readonly string[]): Promise<void> {
   const ignorePath = join(directory, ".gitignore");
   try {

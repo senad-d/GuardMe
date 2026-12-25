@@ -72,7 +72,7 @@ Focused approval, agent-mode, and state checks:
 node --test test/approval-mode.test.mjs test/approval-rules.test.mjs test/approval-ui.test.mjs test/policy-evaluate.test.mjs test/tool-guard.test.mjs test/warning-state.test.mjs
 ```
 
-The RPC e2e includes a deterministic `agent` scenario with duplicate tool calls in one assistant response and an identical retry after Pi emits the next real `turn_start`. It verifies that no approval dialog is requested, one automatic audit record is written, and no YAML rule is created.
+The RPC e2e includes a deterministic `agent` scenario with duplicate tool calls in one assistant response and an identical retry after Pi emits the next real `turn_start`. It verifies that no approval dialog is requested, one automatic audit record is written, and no YAML rule is created. Another scenario runs a command that prints a secret variable. It verifies that the tool result and the context of the model hold `[hidden by GuardMe: $NAME]` and not the value, and that the value comes through when GuardMe is switched off. A third scenario runs code that reads the `.env` file of the fixture under a name it puts together. It verifies the same for `[hidden by GuardMe: NAME in .env]`.
 
 Local-only e2e suite (not part of `npm test` or CI):
 

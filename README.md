@@ -143,6 +143,14 @@ Examples:
 - `pwd && unknown-tool` is blocked as policy-missing.
 - `cat .env`, `cat /etc/passwd`, and `find . -delete` are blocked unless policy and approval rules permit the action.
 - Cloud CLIs such as `aws`, `az`, and `gcloud` are hard-denied, including common wrapper and package-runner forms.
+- `export -p`, `ps e`, `gh auth status --show-token`, `pi auth print-api-key` and `echo $API_TOKEN` are refused, because they print inherited secrets or stored tokens.
+- `terraform output -json` and `terraform state pull` are refused, because they print sensitive values. `terraform output` alone hides them and runs.
+- The value of a secret variable is hidden in what any tool returns. `basename "$API_TOKEN"` runs, and the model gets `[hidden by GuardMe: $API_TOKEN]`.
+- A secret value of a `.env` file of the project is hidden the same way, also when code reads the file under a name that no rule can see. The model gets `[hidden by GuardMe: API_TOKEN in .env]`.
+- `printf '…' > x.py && python3 x.py` and `echo '…' > run.sh && sh run.sh` are refused, because GuardMe cannot inspect a file that the same call writes. Write the file in one call and run it in the next.
+- `sort closed/one.txt` is refused like `cat closed/one.txt` when `denyPaths` covers `closed/**`: these rules hold for every command.
+- `git rebase --exec 'sudo ls'` and `node -e "require('child_process').execSync('sudo ls')"` are refused like `sudo ls`.
+- `pi -p "…"` asks a person each time, because GuardMe cannot confirm that another Pi session is guarded. `pi -p --no-tools "…"` runs.
 
 See [`docs/POLICY.md`](docs/POLICY.md) for the full policy reference.
 
@@ -263,6 +271,8 @@ For dangerous-but-not-hard-forbidden actions and policy-missing shell/script com
 2. Repeated matching attempt: GuardMe resolves `approvalMode` before touching any approval UI method.
 3. If interactive approval is unavailable, GuardMe returns an ordinary blocked tool result with bounded, redacted `WARNINGS & DECISIONS` guidance so the agent can continue safely.
 
+GuardMe asks only when an approval can release the call. A call that stays refused with every question approved is refused at the first attempt, with the reason.
+
 Approval modes:
 
 - `auto` (default): preserve TUI approval; RPC, JSON, print, and other non-interactive modes fail closed without an approval UI request.
@@ -305,6 +315,8 @@ Saved decisions append YAML rules and record redacted state. A running session r
 | Project policy or settings are ignored | Trust the project from `/guardme` and reload/restart pi if needed. |
 | Cloud CLI is blocked | This is a hard protection. Run cloud commands outside Pi or use a separate, intentionally isolated workflow. |
 | A broad command allow still blocks | GuardMe evaluates every executable segment and protected path first; allow `ls *` cannot approve `ls && rm -rf build` or `cat .env`. `find -L` follows symlinks, so it needs an exact reviewed command allow or user approval even when `find *` is allowed. |
+| A command that prints a variable is refused | GuardMe refuses a print of a set variable named like a secret. Test it without printing: `[ -n "$NAME" ] && echo set`. |
+| `pi -p …`, `pi install …` or `envsubst` asks every time | These need fresh consent per call, and no saved rule or agent retry replaces it. Run them yourself, or give the agent the result. |
 | Saved rule is refused | GuardMe will not persist hard-denied actions or command rules containing secret-like values. Use allow once or add a sanitized rule manually. |
 | Need a starter policy file | Run `/guardme`, open Setup, and create global or project defaults. Missing files are okay because built-in defaults still apply. |
 

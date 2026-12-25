@@ -12,10 +12,6 @@ import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
 import { resolveScriptDirnameZero } from "../src/policy/paths.ts";
 import { requestApprovalDecision } from "../src/ui/approval-modal.ts";
 
-// Regressions from Mission QA 2026-11-09 (F2/F16): plain POSIX built-ins and
-// in-project script runs inside two-line test scripts raised 18 "dangerous"
-// approval dialogs.
-
 const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
 
 const TEST_SCRIPT = [
@@ -44,7 +40,6 @@ async function writeScript(path, content) {
   await chmod(path, 0o755);
 }
 
-// A segment checked the way script content is: every command needs an exact rule.
 async function scriptSegment(command, cwd) {
   const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
   assert.ok("request" in mapped, JSON.stringify(mapped));
@@ -92,7 +87,6 @@ test("F2: built-ins and in-project script runs pass inside inspected scripts", a
     "output=$(./hello.sh)",
     "cd tests",
     "cd .",
-    // I15c: a redirect into the project is judged without it.
     "printf x > out.txt",
     "echo x >> out.txt",
     "printf x &> out.txt",
@@ -154,7 +148,6 @@ test("F2: top-level commands keep their outside-project, destructive and network
     `printf x > ${outside}/out.txt`,
     `cd ${outside}`,
     `${outside}/x.sh`,
-    // `shell -c` sets $0 to the shell, so dirname "$0" is not the working directory here.
     'cd "$(dirname "$0")/.."',
   ]) {
     assert.notEqual((await topLevel(command, cwd)).outcome, "allow", command);

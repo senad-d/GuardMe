@@ -7,22 +7,12 @@ import { promisify } from "node:util";
 import type { PathTarget, PolicyAction } from "./action.ts";
 import { prepareShellHeredocs } from "./heredocs.ts";
 import { PROJECT_BIN_PATH_ASSIGNMENT } from "./shell-words.ts";
+import { stripTrailingSlashes } from "./text-utils.ts";
 
 export interface NormalizePolicyPathOptions {
   readonly cwd: string;
   readonly homeDir?: string;
-  /**
-   * Set when the raw path came from shell command text, where `$VAR`,
-   * backticks, and `~user` would be expanded by the shell before use. GuardMe
-   * cannot resolve those statically, so such paths are treated as
-   * outside-project and fall through to the default-deny/approval flow.
-   */
   readonly shellExpansion?: boolean;
-  /**
-   * Directory relative paths resolve against when it differs from the
-   * project root (`cwd`): the shell's directory after a `cd` in an inspected
-   * script. The project boundary stays `cwd`.
-   */
   readonly baseDirectory?: string;
 }
 
@@ -37,26 +27,22 @@ export interface NormalizedPolicyPath {
   readonly isInsideProject: boolean;
   readonly hadTraversal: boolean;
   readonly nearestExistingParent?: string;
-  /** Mirrors PathTarget.discovery for targets synthesized by discovery scans. */
   readonly discovery?: boolean;
-  /** Mirrors PathTarget.existenceCheck. */
   readonly existenceCheck?: boolean;
-  /** Mirrors PathTarget.directoryChange. */
   readonly directoryChange?: boolean;
-  /** Mirrors PathTarget.recursiveSearch and PathTarget.searchIncludesHidden. */
   readonly recursiveSearch?: boolean;
   readonly searchIncludesHidden?: boolean;
-  /** Mirrors PathTarget.action: the access action this path is checked under. */
   readonly action?: PolicyAction;
+  readonly fromEnteredFolder?: true;
+  readonly linkDoubt?: string;
+  readonly loopValue?: true;
+  readonly bulk?: true;
+  readonly fresh?: string;
 }
 
 export interface PolicyPathMatchOptions {
   readonly cwd: string;
   readonly homeDir?: string;
-  /**
-   * "all" (default) includes the requested spellings for denial rules.
-   * "resolved" uses only the checked destination for grant rules.
-   */
   readonly candidateScope?: "all" | "resolved";
 }
 
@@ -98,8 +84,6 @@ export async function normalizePolicyPath(
   };
 }
 
-// Pi resolves built-in file operands lexically before passing them to the OS.
-// Refuse spellings Pi rewrites rather than treating an unchecked rewrite as a grant.
 const PI_UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/u;
 const PI_WINDOWS_SHELL_PATH = /^\/(?:mnt\/|cygdrive\/)?[a-z](?:\/|$)/iu;
 
@@ -115,8 +99,6 @@ export async function agreesWithPiPath(path: NormalizedPolicyPath, readFallback:
       return false;
     }
   }
-  // Pi read may try alternate screenshot spellings if its first candidate is
-  // inaccessible. Do not authorize those unverified alternatives.
   if (readFallback && (lexical.normalize("NFD") !== lexical || lexical.includes("'") || / (?:AM|PM)\./iu.test(lexical))) {
     try {
       await access(lexical);
@@ -159,7 +141,6 @@ function procPathComponents(absolute: string): readonly string[] {
   return absolute.split("/").filter((part) => part !== "" && part !== ".");
 }
 
-/** Recognize procfs environment identities without consulting the filesystem. */
 export function isProcessEnvironmentPath(pathValue: string): boolean {
   const input = stripPiPathPrefix(pathValue);
   if (!input.startsWith("/")) {
@@ -175,7 +156,67 @@ export function isProcessEnvironmentPath(pathValue: string): boolean {
   return parts.length === 5 && parts[2] === "task" && PROC_THREAD.test(parts[3] ?? "") && parts[4] === "environ";
 }
 
-/** Match roots known to encompass procfs environments. No descendant lookup. */
+const PATTERN_CHARACTERS = /[*?[]/u;
+const PROC_ENVIRONMENT_SHAPES: readonly (readonly string[])[] = [["proc", "\0pid", "environ"], ["proc", "\0pid", "task", "\0tid", "environ"]];
+
+function nameRegExp(pattern: string): RegExp {
+  let source = "";
+  for (let index = 0; index < pattern.length; index += 1) {
+    const character = pattern[index] ?? "";
+    const end = character === "[" ? pattern.indexOf("]", index + 2) : -1;
+    if (character === "*") source += ".*";
+    else if (character === "?") source += ".";
+    else if (end > 0) {
+      const body = pattern.slice(index + 1, end);
+      const negated = body.startsWith("!") || body.startsWith("^");
+      source += `[${negated ? "^" : ""}${(negated ? body.slice(1) : body).replace(/[\\\]^]/gu, "\\$&")}]`;
+      index = end;
+    } else source += character.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  }
+  return new RegExp(`^${source}$`, "u");
+}
+
+function digitFills(pattern: string): readonly string[] {
+  let fills = [""];
+  for (let index = 0; index < pattern.length; index += 1) {
+    const character = pattern[index] ?? "";
+    const end = character === "[" ? pattern.indexOf("]", index + 2) : -1;
+    let choices = [character];
+    if (character === "*") choices = ["", "1"];
+    else if (character === "?") choices = ["1"];
+    else if (end > 0) {
+      const set = nameRegExp(pattern.slice(index, end + 1));
+      choices = [[..."0123456789"].find((digit) => set.test(digit)) ?? "x"];
+      index = end;
+    }
+    fills = fills.flatMap((fill) => choices.map((choice) => fill + choice)).slice(0, 64);
+  }
+  return fills.filter((fill) => PROC_THREAD.test(fill));
+}
+
+function nameCanBe(pattern: string, part: string): boolean {
+  const literal = !PATTERN_CHARACTERS.test(pattern);
+  if (part === "\0pid") return literal ? PROC_PROCESS.test(pattern) : ["self", "thread-self", ...digitFills(pattern)].some((name) => nameRegExp(pattern).test(name));
+  if (part === "\0tid") return literal ? PROC_THREAD.test(pattern) : digitFills(pattern).some((name) => nameRegExp(pattern).test(name));
+  return literal ? pattern === part : nameRegExp(pattern).test(part);
+}
+
+function namesCanBe(patterns: readonly string[], parts: readonly string[]): boolean {
+  const [pattern, ...rest] = patterns;
+  if (pattern === undefined) return parts.length === 0;
+  if (pattern === "**") return namesCanBe(rest, parts) || (parts.length > 0 && namesCanBe(patterns, parts.slice(1)));
+  const [part, ...others] = parts;
+  return part !== undefined && nameCanBe(pattern, part) && namesCanBe(rest, others);
+}
+
+export function mayBeProcessEnvironmentPath(pathValue: string): boolean {
+  if (isProcessEnvironmentPath(pathValue)) return true;
+  const input = stripPiPathPrefix(pathValue);
+  if (!input.startsWith("/") || !PATTERN_CHARACTERS.test(input)) return false;
+  const names = procPathComponents(posix.normalize(input));
+  return PROC_ENVIRONMENT_SHAPES.some((shape) => namesCanBe(names, shape));
+}
+
 export function isProcessEnvironmentSearchRoot(pathValue: string): boolean {
   const input = stripPiPathPrefix(pathValue);
   if (!input.startsWith("/")) {
@@ -195,12 +236,6 @@ export function isProcessEnvironmentSearchRoot(pathValue: string): boolean {
     (parts[2] === "task" && (parts.length === 3 || (parts.length === 4 && PROC_THREAD.test(parts[3] ?? "")))));
 }
 
-/**
- * True when a policy pattern is anchored to an absolute or home-relative
- * location. Only anchored readOnlyPaths rules may grant outside-project
- * reads: relative and `**`-prefixed globs would otherwise match absolute
- * path candidates anywhere on disk.
- */
 export function isAnchoredPolicyPathPattern(pattern: string): boolean {
   const stripped = stripPiPathPrefix(pattern.trim());
   return stripped.startsWith("~") || isAbsolute(stripped);
@@ -230,7 +265,57 @@ export function matchPolicyPathPattern(
   };
 }
 
+export function policyPatternMatcher(patterns: readonly string[], projectRoot: string, homeDir = homedir()): (candidates: readonly string[]) => boolean {
+  const home = resolve(homeDir);
+  const normalized = [...new Set(patterns.map((pattern) => normalizePattern(pattern, projectRoot, home)))];
+  const union = (list: readonly string[]) => list.length === 0 ? undefined : new RegExp(list.map((pattern) => `(?:${globToRegExp(pattern).source})`).join("|"));
+  const rooted = normalized.filter((pattern) => pattern.startsWith("/"));
+  const anywhere = union(normalized.filter((pattern) => !pattern.startsWith("/")));
+  const underRoots = union(rooted);
+  const roots = [...new Set(rooted.map((pattern) => stripTrailingSlashes(pattern.slice(0, pattern.search(/[*?]|$/u)))))];
+  return (candidates) => candidates.some((candidate) => anywhere?.test(candidate) === true ||
+    (underRoots !== undefined && candidate.startsWith("/") && roots.some((root) => candidate.startsWith(root)) && underRoots.test(candidate)));
+}
+
+export function namesRulePath(pattern: string, path: NormalizedPolicyPath): boolean {
+  const { matched, normalizedPattern, candidates } = matchPolicyPathPattern(pattern, path);
+  if (!isAnchoredPolicyPathPattern(pattern)) return matched && path.exists;
+  if (matched || /\s/u.test(path.rawPath)) return matched;
+  const [start = ""] = normalizedPattern.split(/[*?]/u, 1);
+  const rule = globToRegExp(normalizedPattern);
+  return candidates.some((candidate) => candidate.lastIndexOf(start) > 0 && rule.test(candidate.slice(candidate.lastIndexOf(start))));
+}
+
+export function holdsRulePath(pattern: string, path: NormalizedPolicyPath): boolean {
+  if (!isAnchoredPolicyPathPattern(pattern)) return path.exists && matchPolicyPathPattern(pattern, anyChildOfPolicyPath(path)).matched;
+  const { normalizedPattern, candidates } = matchPolicyPathPattern(pattern, path);
+  const place = (normalizedPattern.split("/**", 1)[0] ?? "").split("/");
+  return candidates.some((candidate) => {
+    let end = candidate.length;
+    while (candidate[end - 1] === "/") end -= 1;
+    const folder = candidate.slice(0, end);
+    const depth = folder.split("/").length;
+    if (path.searchIncludesHidden === false && place.slice(depth).some((name) => name.startsWith("."))) return false;
+    return globToRegExp(place.slice(0, depth).join("/")).test(folder);
+  });
+}
+
+export function anyChildOfPolicyPath(path: NormalizedPolicyPath): NormalizedPolicyPath {
+  const child = (folder: string) => `${folder}/\0`;
+  return {
+    ...path,
+    inputPath: "",
+    absolutePath: child(path.absolutePath),
+    canonicalPath: child(path.canonicalPath),
+    ...(path.projectRelativePath ? { projectRelativePath: child(path.projectRelativePath) } : {}),
+  };
+}
+
+const COMPILED_GLOBS = new Map<string, RegExp>();
+
 export function globToRegExp(pattern: string): RegExp {
+  const known = COMPILED_GLOBS.get(pattern);
+  if (known) return known;
   const normalized = toPosixPath(pattern);
   let source = "";
   for (let index = 0; index < normalized.length; index += 1) {
@@ -258,11 +343,14 @@ export function globToRegExp(pattern: string): RegExp {
     }
     source += escapeRegExp(character);
   }
-  return new RegExp(`^${source}$`);
+  const compiled = new RegExp(`^${source}$`);
+  if (COMPILED_GLOBS.size >= 4096) COMPILED_GLOBS.clear();
+  COMPILED_GLOBS.set(pattern, compiled);
+  return compiled;
 }
 
 export function toPosixPath(pathValue: string): string {
-  return pathValue.split(sep).join("/");
+  return sep === "/" ? pathValue : pathValue.split(sep).join("/");
 }
 
 function normalizePattern(pattern: string, projectRoot: string, homeDir: string): string {
@@ -294,8 +382,6 @@ function pathMatchCandidates(normalizedPath: NormalizedPolicyPath, scope: "all" 
   return [...candidates];
 }
 
-// Do not use path.resolve, path.join, or the JS realpath implementation on
-// the requested spelling: they can reduce parent steps before the OS follows links.
 const realpathInFilesystemOrder = promisify(realpath.native);
 
 function absolutePolicyPath(operand: string, base = process.cwd()): string {
@@ -331,8 +417,9 @@ async function canonicalizePath(absolutePath: string): Promise<{
       if (!(await stat(checkedPath)).isDirectory()) {
         throw new Error("Missing policy path suffix has no existing directory parent.");
       }
+      missingSegments.reverse();
       return {
-        canonicalPath: join(checkedPath, ...missingSegments.reverse()),
+        canonicalPath: join(checkedPath, ...missingSegments),
         exists: false,
         nearestExistingParent: checkedPath,
       };
@@ -358,8 +445,6 @@ async function existingCanonicalPath(pathValue: string): Promise<string | undefi
     if (!isMissingPathError(error)) {
       throw error;
     }
-    // ENOENT alone does not distinguish an absent entry from a dangling link.
-    // Inspect the last entry without following it or its trailing separators.
     const leaf = basename(pathValue);
     const entry = leaf ? absolutePolicyPath(leaf, dirname(pathValue)) : pathValue;
     try {
@@ -384,28 +469,10 @@ export interface StableShellVariables {
   readonly PWD?: string;
 }
 
-// A value written back into command text: absolute, no quotes, spaces or expansions.
 const SAFE_VARIABLE_VALUE = /^\/[\w@%+=:,./-]*$/;
 
-/**
- * Replaces `$HOME`, `$TMPDIR` and `$PWD` (bare or braced, outside single
- * quotes) with their values, so a path the shell would expand is checked as
- * the literal path it becomes. Left alone: a variable the command itself
- * names without `$` (assignment, export, unset, read, for), `$PWD` after a
- * directory change, heredoc bodies (they may be literal), and unsafe or
- * relative values.
- */
-// `$(dirname "$0")`, `$(dirname -- "$0")`, `$(dirname $0)` and `${0}` forms.
 const DIRNAME_OF_SCRIPT = /\$\(\s*dirname\s+(?:--\s+)?(?:"\$0"|"\$\{0\}"|\$0(?!\w)|\$\{0\})\s*\)/gu;
 
-/**
- * Rewrites `$(dirname "$0")` in a command taken from an inspected script to
- * that script's directory, so `cd "$(dirname "$0")/.."` is checked as the
- * path it names. Only for script content: a top-level command runs as `shell
- * -c`, where `$0` is the shell, so it keeps its unresolved form there. A match
- * inside single quotes stays literal, and an unsafe directory value leaves
- * the command unchanged.
- */
 export function resolveScriptDirnameZero(command: string, scriptDirectory: string): string {
   if (!command.includes("dirname") || !SAFE_VARIABLE_VALUE.test(scriptDirectory)) {
     return command;
@@ -430,14 +497,11 @@ export function expandStableShellVariables(command: string, variables: StableShe
   if (!command.includes("$")) {
     return command;
   }
-  // Heredoc bodies stay literal; `cat > $TMPDIR/x <<'EOF'` still resolves its target.
   const heredocs = command.includes("<<") ? prepareShellHeredocs(command) : undefined;
   if (heredocs?.error) {
     return command;
   }
   const values = new Map<string, string>();
-  // Only these path variables may be resolved, even when given a full process
-  // environment. Reading them creates no temporary files or policy allowances.
   for (const name of ["HOME", "TMPDIR", "PWD"] as const) {
     const value = name === "PWD" ? cwd : variables[name];
     if (typeof value !== "string" || !SAFE_VARIABLE_VALUE.test(value)) continue;
@@ -447,15 +511,20 @@ export function expandStableShellVariables(command: string, variables: StableShe
   return values.size === 0 ? command : replaceOutsideSpans(command, heredocs?.bodies ?? [], values);
 }
 
+const ASSIGNS_HOME = /(?:^|[\s;&|("'`])HOME(?:\[\w+\])?\+?=/u;
+const UPDATES_HOME = /\b(?:declare|export|for|getopts|local|mapfile|printf|read|readarray|select|typeset|unset)\b[^\n;|&]*[\s"']HOME\b/u;
+const HOME_TILDE = /(?<=^|[\s;&|({,:<>"'`]|(?<!\bHOME\+?)=)~(?=$|[\s;&|)},:/"'`])/gu;
+
+export function hideChangedHome(command: string): string {
+  return ASSIGNS_HOME.test(command) || UPDATES_HOME.test(command) ? command.replace(HOME_TILDE, () => "$HOME") : command;
+}
+
 function commandMayChangePathVariable(command: string, name: keyof StableShellVariables): boolean {
   const namesVariable = new RegExp(String.raw`(^|[^$\w{])${name}\b`).test(command);
   if (namesVariable && !(name === "TMPDIR" && onlyNarrowsTmpdir(command))) return true;
   return name === "PWD" && /(^|[\s;&|(])(cd|pushd|popd)\b/.test(command);
 }
 
-// `TMPDIR="$TMPDIR/run" npm test`: every assignment keeps TMPDIR beneath the
-// session TMPDIR, so a later `$TMPDIR/x` is checked as the session TMPDIR.
-// ponytail: the checked path drops the subdirectory; exact once assignments are tracked in order.
 function onlyNarrowsTmpdir(command: string): boolean {
   const names = command.match(/(^|[^$\w{])TMPDIR\b/gu) ?? [];
   const narrowing = command.match(/(^|[^$\w{])TMPDIR=(?:"\$(?:\{TMPDIR\}|TMPDIR)\/[^"$`]*"|\$(?:\{TMPDIR\}|TMPDIR)\/[^\s"'$`;&|()]*)/gu) ?? [];
@@ -483,16 +552,14 @@ function replaceShellVariables(command: string, values: ReadonlyMap<string, stri
       index += 1;
       continue;
     }
-    // The PATH prefix is a shell startup spelling, not a path operand. Keep its project-relative form for policy.
-    if (!singleQuoted && !doubleQuoted && character === "P" && command.startsWith(PROJECT_BIN_PATH_ASSIGNMENT, index) &&
-      (index === 0 || /[\s;&|()]/u.test(command[index - 1] ?? ""))) {
+    if (startsProjectBinAssignment(command, index, singleQuoted || doubleQuoted)) {
       output += PROJECT_BIN_PATH_ASSIGNMENT;
       index += PROJECT_BIN_PATH_ASSIGNMENT.length - 1;
       continue;
     }
-    if (character === "'" && !doubleQuoted) singleQuoted = !singleQuoted;
-    if (character === '"' && !singleQuoted) doubleQuoted = !doubleQuoted;
     const replacement = character === "$" && !singleQuoted ? shellVariableReplacement(command, index, values) : undefined;
+    if (isShellQuoteBoundary(character, '"', singleQuoted)) doubleQuoted = !doubleQuoted;
+    if (isShellQuoteBoundary(character, "'", doubleQuoted)) singleQuoted = !singleQuoted;
     if (replacement) {
       output += replacement.value;
       index += replacement.length - 1;
@@ -501,6 +568,14 @@ function replaceShellVariables(command: string, values: ReadonlyMap<string, stri
     output += character;
   }
   return output;
+}
+
+function isShellQuoteBoundary(character: string, quote: string, insideOtherQuote: boolean): boolean {
+  return !insideOtherQuote && character === quote;
+}
+
+function startsProjectBinAssignment(command: string, index: number, quoted: boolean): boolean {
+  return !quoted && command.startsWith(PROJECT_BIN_PATH_ASSIGNMENT, index) && (index === 0 || /[\s;&|()]/u.test(command[index - 1] ?? ""));
 }
 
 function shellVariableReplacement(

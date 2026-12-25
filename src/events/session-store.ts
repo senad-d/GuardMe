@@ -19,11 +19,6 @@ export interface GuardMeGuidanceEvent {
 export interface AgentApprovalState {
   readonly currentTurn: number;
   readonly blockedTurnByFingerprint: ReadonlyMap<string, number>;
-  /**
-   * Fingerprints of policy-missing commands that already received one
-   * automatic later-turn approval this session. They stay allowed for the
-   * rest of the session; dangerous actions never enter this set.
-   */
   readonly sessionAllowedFingerprints: ReadonlySet<string>;
 }
 
@@ -46,8 +41,6 @@ export interface GuardMeSessionState {
 }
 
 let currentSessionState: GuardMeSessionState | undefined;
-// Retained across session shutdown so guarded aliases fail closed (instead of
-// silently unguarded) if a tool call arrives while no session state exists.
 let lastKnownGuardedTools: Readonly<Record<string, GuardedToolContract>> | undefined;
 
 export function setGuardMeSessionState(state: GuardMeSessionState): void {

@@ -46,7 +46,7 @@ test("quoted heredoc data is not expanded by the shell", () => {
     assert.equal(evaluate(command).outcome, "allow", delimiter);
     assert.deepEqual(extractExecutableCommandSegments(command).map((segment) => segment.commandName), ["cat"]);
   }
-  assert.equal(evaluate("node <<'JS'\nconsole.log(`literal $(aws s3 ls)`);\nJS").outcome, "deny"); // Existing interpreter cloud-literal guard remains conservative.
+  assert.equal(evaluate("node <<'JS'\nconsole.log(`literal $(aws s3 ls)`);\nJS").outcome, "deny");
 });
 
 test("interpreter stdin retains credential environment and destructive-code checks", () => {

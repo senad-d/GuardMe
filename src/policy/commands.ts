@@ -1,10 +1,17 @@
 import { basename, dirname, isAbsolute, join } from "node:path";
 
+import { archiveCall, type ArchiveCall } from "./archive-contents.ts";
+import { commandCapability, type CapabilityVerdict } from "./capabilities.ts";
+import { readAwkPrograms } from "./awk-program.ts";
+import { type CarriedCall, carriedCalls, spellArgument, unreadProgramSettings } from "./exec-carriers.ts";
 import type { PolicyAction, RiskLevel } from "./action.ts";
 import { curlFileAccess } from "./curl.ts";
 import { credentialScanArgs, isGrepRecursiveFlag, splitGrepArgs } from "./grep-args.ts";
 import { prepareShellHeredocs, type HeredocInput, type PreparedHeredocs } from "./heredocs.ts";
+import { SED_RUNS_INPUT_REASON, SED_UNKNOWN_REASON, readSedCall, type SedCall } from "./sed-script.ts";
 import { containsCredentialKeyword, isProtectedEnvFileSegment } from "./sensitive-paths.ts";
+import { stripTrailingSlashes } from "./text-utils.ts";
+import { copyCall, rsyncCall, utilityEffects, type TreePlan, type UtilityAccess } from "./utility-access.ts";
 import { isAsciiDigit, isAsciiLetter, isShellIdentifier } from "./shell-identifiers.ts";
 import { PROJECT_BIN_PATH_ASSIGNMENT, execProgramIndex, readRedirectOperator, redirectEffect, splitInvocation, stdinBinding, type InvocationWords, type Redirect, type ShellWord } from "./shell-words.ts";
 
@@ -24,14 +31,11 @@ export type CommandClassificationKind =
 interface PathEffect {
   readonly rawPath: string;
   readonly action: PolicyAction;
-  /** Shell test operand (`test -d x`, `[ -e x ]`): only existence or metadata is observed. */
   readonly existenceOnly?: boolean;
-  /** `cd` operand: later relative paths resolve there, so it keeps the project boundary. */
   readonly directoryChange?: boolean;
-  /** A redirect occurrence, retained even when another occurrence has the same path and action. */
   readonly fileRedirect?: true;
-  /** A file redirect whose target could not be bound to one checked pathname. */
   readonly unresolvedRedirect?: boolean;
+  readonly tree?: TreePlan;
 }
 
 export interface CommandPathAccess extends PathEffect {
@@ -56,13 +60,11 @@ export interface CommandClassification {
   readonly reason: string;
   readonly matchedPatterns: readonly string[];
   readonly targetPaths: readonly string[];
-  /** Ordered operand and file redirect occurrences. */
   readonly pathAccesses: readonly CommandPathAccess[];
   readonly credentialAccess: boolean;
   readonly indirectFileReview?: string;
   readonly review?: { readonly mode: "once"; readonly reason: string; readonly checksVisibleCode?: true };
   readonly inspectionError?: InspectionError;
-  /** Consent cannot authorize possible file effects of unbound runtime operands. */
   readonly uncheckedRuntimeOperands?: true;
   readonly unresolvedChildren?: readonly { readonly segmentId: number; readonly kind: ChildInputKind }[];
 }
@@ -104,6 +106,10 @@ export interface ExecutableCommandSegment {
   readonly actions: readonly PolicyAction[];
   readonly risk: RiskLevel;
   readonly sourceKind: CommandSegmentSourceKind;
+  readonly piped?: true;
+  readonly chained?: true;
+  readonly inOrder?: true;
+  readonly afterAnd?: true;
   readonly matchedPatterns: readonly string[];
   readonly targetPaths: readonly string[];
   readonly hardDenied: boolean;
@@ -128,7 +134,6 @@ export interface ExecutableCommandSegment {
 
 interface PathOperand {
   readonly rawPath: string;
-  /** Null for an implicit path; undefined for string-only operand projections. */
   readonly word?: ShellWord | null;
 }
 
@@ -148,8 +153,6 @@ interface ShellSubcommand {
   readonly syntax: "command substitution" | "process substitution" | "backtick substitution";
 }
 
-// Only deliberately substituted operands carry this provenance. Ordinary shell
-// expansion and unselected program words still use the hard inspection gates.
 type RuntimeOperand = "stdin" | { readonly findRoots: readonly string[] };
 type RuntimeArguments = "append" | "append-one" | "replacement" | "unresolved";
 type ProgramWord = ShellWord & { readonly singleWord?: true; readonly runtimeOperand?: RuntimeOperand };
@@ -158,10 +161,12 @@ type ShellLexeme = ProgramWord & {
   readonly syntax?: true;
   readonly arithmeticCarrier?: true;
   readonly substitutionSpans?: readonly SubstitutionSpan[];
+  readonly startsFunction?: true;
 };
 
 interface ShellTokenizerState {
-  tokens: ShellLexeme[];
+  readonly tokens: ShellLexeme[];
+  readonly subcommands: ShellSubcommand[];
   current: string;
   start?: number;
   dynamic: boolean;
@@ -169,6 +174,15 @@ interface ShellTokenizerState {
   substitutionSpans?: SubstitutionSpan[];
   uncertainWordBoundary?: true;
   processSubstitutionEnd?: number;
+  groupPattern?: true;
+  patternStart?: number;
+  groups: number;
+  conditional?: boolean;
+  negated: number;
+  readonly braces: (ShellQuote | undefined)[];
+  braceStart?: number;
+  quoteEnd?: number;
+  readonly nesting: number;
   quotedWord?: boolean;
   quote?: ShellQuote;
   ansiCQuote: boolean;
@@ -179,24 +193,13 @@ interface ShellTokenizerState {
 interface LexicalSegment {
   readonly tokens: readonly ShellLexeme[];
   readonly piped: boolean;
-  readonly expandedFunction?: true;
+  readonly chained?: true;
+  readonly inOrder?: true;
+  readonly afterAnd?: true;
+  readonly expandedFunction?: readonly ShellWord[];
 }
 
 type SourceInspector = (kind: "shell" | "inline" | "stdin", text: string) => void;
-
-interface ShellSubcommandScanState {
-  subcommands: ShellSubcommand[];
-  quote?: ShellQuote;
-  escaped: boolean;
-  index: number;
-}
-
-interface BalancedParenthesisScanState {
-  depth: number;
-  quote?: ShellQuote;
-  escaped: boolean;
-  index: number;
-}
 
 interface EnvironmentSplit {
   readonly program: string;
@@ -240,6 +243,8 @@ interface SegmentClassificationContext {
   readonly credentialLiteralAccess: boolean;
   readonly cloudCliLiteralAccess: boolean;
   readonly envDumpLiteralAccess: boolean;
+  readonly capability?: CapabilityVerdict | undefined;
+  readonly sed?: SedCall;
 }
 
 interface ExecutableSegmentClassificationContext extends SegmentClassificationContext {
@@ -270,9 +275,6 @@ const DISKUTIL_HARD_DENIED_SUBCOMMANDS = new Set(["erasedisk", "partitiondisk", 
 const TEST_COMMANDS = new Set(["test", "[", "[["]);
 const PREFIX_WRAPPERS = new Set(["command", "builtin", "noglob", "nohup", "setsid", "sudo", "doas"]);
 
-// `command -v` / `-V` only looks names up and runs nothing, so it stays a
-// segment of its own (matched by the `command -v *` rule) instead of being
-// unwrapped into the names it looks up.
 function isPrefixWrapper(tokens: readonly string[], index: number): boolean {
   const commandName = basename(tokens[index] ?? "").toLowerCase();
   if (!PREFIX_WRAPPERS.has(commandName)) return false;
@@ -289,7 +291,6 @@ const LOOP_HEADER_CONTROL_WORDS = new Set(["for", "select", "case"]);
 const SHELL_HARD_SEGMENT_BOUNDARY_TOKENS = new Set([";", "&&", "||", "|", "|&", "&", ";;", ";&", ";;&"]);
 const SHELL_COMMAND_POSITION_BOUNDARY_TOKENS = new Set(["(", "{", "then", "do", "else", "elif", "fi", "done", "esac"]);
 const SHELL_CLOSING_SEGMENT_BOUNDARY_TOKENS = new Set([")", "}"]);
-const ARITHMETIC_COMMAND_POSITION_TOKENS = new Set([";", "&&", "||", "|", "&", "{", "then", "do", "else", "elif", "if", "while", "until", "!"]);
 const ANSI_C_SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
   a: "\x07",
   b: "\b",
@@ -332,11 +333,99 @@ const CREDENTIAL_LITERAL_MARKERS = [
 ] as const;
 
 export function classifyShellCommand(command: string, onInspect?: SourceInspector): CommandClassification {
-  return analyzeShellCommand(command, 0, "top-level", { nextSegmentId: 0 }, onInspect).classification;
+  const idleWords: ShellWord[] = [];
+  const { classification, segments } = analyzeShellCommand(command, 0, "top-level", { nextSegmentId: 0, idleWords }, onInspect);
+  return withCarriedCommands(classification, segments, idleWords);
 }
 
 export function commandRuleMatchCandidates(command: string): readonly string[] {
-  return uniqueStrings([command.trim(), ...extractExecutableCommandSegments(command).flatMap((segment) => segment.matchCandidates)]).filter(Boolean);
+  const segments = extractExecutableCommandSegments(command);
+  const carried = carriedTexts(segments, []).flatMap(({ text }) => [text, ...extractExecutableCommandSegments(text).flatMap((segment) => segment.matchCandidates)]);
+  return uniqueStrings([command.trim(), ...segments.flatMap((segment) => segment.matchCandidates), ...carried]).filter(Boolean);
+}
+
+const MAX_CARRIED_DEPTH = 3;
+
+export interface CarriedCommand extends CarriedCall {
+  readonly segmentId: number;
+}
+
+function spellWord({ value, dynamic }: ShellWord): string {
+  if (!dynamic) return spellArgument(value);
+  return /[\s"'\\]/u.test(value) ? `"${value.replace(/["\\]/gu, String.raw`\$&`)}"` : value;
+}
+
+const prefixValues = ({ invocation, effectiveWords }: ExecutableCommandSegment) => {
+  const start = effectiveWords[0] ? invocation.words.indexOf(effectiveWords[0]) : -1;
+  return invocation.words.slice(0, Math.max(start, 0)).map(({ value }) => value);
+};
+
+function carriedTexts(segments: readonly ExecutableCommandSegment[], idleWords: readonly ShellWord[], depth = 0): readonly CarriedCommand[] {
+  if (depth >= MAX_CARRIED_DEPTH) return [];
+  const seen = new Set<string>();
+  const set = carriedCalls([], idleWords.map(({ value }) => value)).map((call) => ({ ...call, segmentId: CARRIED_SEGMENT }));
+  const own = [...set, ...segments.flatMap((segment) => {
+    const { argv, effectiveWords, commandName, segmentId } = segment;
+    const fromScript = commandName === "sed" ? sedCallOf(effectiveWords.slice(1)).commands.map((text) => ({ text })) : [];
+    const spelled = effectiveWords.length === argv.length ? effectiveWords.map(spellWord) : argv.map(spellArgument);
+    return [...carriedCalls(argv, prefixValues(segment), spelled), ...fromScript].map((call) => ({ ...call, segmentId }));
+  })].filter(({ text, segmentId }) => !seen.has(`${segmentId}\0${text}`) && seen.add(`${segmentId}\0${text}`));
+  return [...own, ...own.flatMap(({ text, segmentId }) => {
+    const idle: ShellWord[] = [];
+    const nested = analyzeShellCommand(text, 0, "top-level", { nextSegmentId: 0, idleWords: idle }).segments;
+    return carriedTexts(nested, idle, depth + 1).map((found) => ({ ...found, segmentId }));
+  })];
+}
+
+const UNREADABLE_CARRIED_COMMAND = "This call hands a command to another program to run, and GuardMe cannot read that command. Write it as a plain shell command.";
+const UNKNOWN_CARRIED_PROGRAM = "This call hands a program to another program to run, and a value GuardMe does not know names it. Write the program in full.";
+
+function withCarriedCommands(classified: CommandClassification, segments: readonly ExecutableCommandSegment[], idleWords: readonly ShellWord[]): CommandClassification {
+  if (classified.hardDenied) return classified;
+  let result = classified;
+  const unreadSettings = segments.map((segment) => unreadProgramSettings(segment.argv, prefixValues(segment))).find((reason) => reason !== undefined);
+  if (unreadSettings && !result.review) result = { ...result, review: { mode: "once", reason: unreadSettings } };
+  for (const { text, ownsInput, typed } of carriedTexts(segments, idleWords)) {
+    const { classification: child, segments: childSegments } = analyzeShellCommand(text, 0, "top-level", { nextSegmentId: 0 });
+    const namedByValue = /^["']?(?:\$|`)/u.test(text);
+    const unreadable = child.inspectionError === "source" || child.inspectionError === "limit";
+    if (child.hardDenied && (!child.inspectionError || (unreadable && !namedByValue))) {
+      const { review: _review, ...base } = result;
+      return {
+        ...base, kind: "hard-denied", risk: "hard-denied", hardDenied: true, dangerous: true, requiresUserDecision: false,
+        credentialAccess: base.credentialAccess || child.credentialAccess,
+        reason: `This call hands a command to another program to run, and that command is refused: ${child.reason}`,
+        matchedPatterns: ["carried-command"],
+      };
+    }
+    const asked = childSegments.map(segmentCapability).find((verdict) => verdict?.kind === "review");
+    if (asked && !result.review) result = { ...result, review: { mode: "once", reason: asked.reason } };
+    const unread = namedByValue ? UNKNOWN_CARRIED_PROGRAM
+      : child.inspectionError === "syntax" ? (typed ? undefined : UNREADABLE_CARRIED_COMMAND)
+      : ownsInput || child.hardDenied ? undefined : child.review?.reason;
+    if (unread && !result.review) result = { ...result, review: { mode: "once", reason: unread } };
+    const named = child.pathAccesses.filter(({ rawPath, unresolvedRedirect }) => !unresolvedRedirect && rawPath !== "" && !/[$`]/u.test(rawPath));
+    if (named.length > 0) {
+      const offset = result.pathAccesses.length;
+      result = {
+        ...result,
+        targetPaths: uniqueStrings([...result.targetPaths, ...named.map(({ rawPath }) => rawPath)]),
+        actions: uniquePolicyActions([...result.actions, ...named.map(({ action }) => action)]),
+        pathAccesses: [...result.pathAccesses, ...named.map((access, index) => ({ ...access, segmentId: CARRIED_SEGMENT, accessId: offset + index }))],
+      };
+    }
+  }
+  return result;
+}
+
+const CARRIED_SEGMENT = -1;
+
+export function carriedCommandTexts(segments: readonly ExecutableCommandSegment[], idleWords: readonly ShellWord[] = []): readonly string[] {
+  return uniqueStrings(carriedTexts(segments, idleWords).map(({ text }) => text));
+}
+
+export function carriedCommandsOf({ segments, idleWords }: CommandWords): readonly CarriedCommand[] {
+  return carriedTexts(segments, idleWords);
 }
 
 export function commandSegmentRuleMatchCandidates(command: string): readonly string[] {
@@ -346,7 +435,6 @@ export function commandSegmentRuleMatchCandidates(command: string): readonly str
   return segment.allowCandidates;
 }
 
-/** Only remove actual eligible output redirects, and only from a single unit. */
 export function withoutOutputRedirections(command: string): string {
   const parsed = parseShell(command);
   if ("error" in parsed || parsed.hasDocuments || parsed.segments.length !== 1) return command.trim();
@@ -363,6 +451,21 @@ export function extractExecutableCommandSegments(command: string): readonly Exec
   return analyzeShellCommand(command, 0, "top-level", { nextSegmentId: 0 }).segments;
 }
 
+export interface CommandWords {
+  readonly segments: readonly ExecutableCommandSegment[];
+  readonly idleWords: readonly ShellWord[];
+}
+
+export function extractCommandWords(command: string): CommandWords {
+  const idleWords: ShellWord[] = [];
+  const { segments } = analyzeShellCommand(command, 0, "top-level", { nextSegmentId: 0, idleWords });
+  return { segments, idleWords };
+}
+
+export function callWords({ segments, idleWords }: CommandWords): readonly ShellWord[] {
+  return [...idleWords, ...segments.flatMap(({ invocation }) => [...invocation.words, ...invocation.redirects.map(({ target }) => target)])];
+}
+
 export function nativeExecutableCandidate(segment: ExecutableCommandSegment): string | undefined {
   return segment.directExecutable && (segment.sourceKind === "top-level" || segment.sourceKind === "pipeline") ? segment.argv[0] : undefined;
 }
@@ -371,7 +474,6 @@ export function detectLocalScriptExecutions(command: string, nativeExecutables: 
   return extractExecutableCommandSegments(command).flatMap((segment) => {
     const execution = localScriptExecutionFromSegment(segment);
     if (!execution) return [];
-    // Native metadata applies to this occurrence, not every use of its spelling.
     if (execution.via === "direct" && nativeExecutableCandidate(segment) === execution.rawPath && nativeExecutables.includes(execution.rawPath)) return [];
     return [execution];
   });
@@ -380,7 +482,57 @@ export function detectLocalScriptExecutions(command: string, nativeExecutables: 
 export function detectPackageScriptExecutions(command: string): readonly PackageScriptExecution[] {
   return extractExecutableCommandSegments(command).flatMap((segment) => {
     const execution = packageScriptExecutionFromSegment(segment);
-    return execution ? [execution] : [];
+    return execution ? [execution] : impliedPackageScriptExecutions(segment);
+  });
+}
+
+const PACKAGE_MANAGER_BUILTINS: ReadonlySet<string> = new Set([
+  "a", "add", "approve-builds", "audit", "bin", "cache", "config", "constraints", "create", "dedupe", "deploy", "dlx", "doctor", "env", "exec", "explain",
+  "fetch", "global", "help", "i", "import", "info", "init", "install", "install-test", "it", "licenses", "link", "list", "ln", "login", "logout", "ls", "node", "npm",
+  "outdated", "owner", "pack", "patch", "patch-commit", "plugin", "pm", "policies", "prune", "publish", "rb", "rebuild", "recursive", "remove", "repl", "rm", "root",
+  "run", "run-script", "search", "self-update", "server", "set", "setup", "stage", "store", "tag", "team", "un", "uninstall", "unlink", "unplug", "up", "update",
+  "upgrade", "upgrade-interactive", "version", "versions", "why", "workspace", "workspaces", "x",
+]);
+const INSTALL_LIFECYCLE_SCRIPTS: readonly string[] = ["install", "prepare"];
+const PACKAGE_LIFECYCLE_SCRIPTS: ReadonlyMap<string, readonly string[]> = new Map<string, readonly string[]>([
+  ...["install", "i", "ci", "add", "a", "update", "up", "upgrade", "rebuild", "rb", "link", "ln", "dedupe", "install-test", "it"].map((name): [string, readonly string[]] => [name, INSTALL_LIFECYCLE_SCRIPTS]),
+  ["pack", ["pack", "prepare"]],
+  ["publish", ["publish", "prepublishOnly", "pack", "prepare"]],
+  ["version", ["version"]],
+  ["restart", ["stop", "start"]],
+]);
+function isScriptFileName(name: string): boolean {
+  return /[/\\]/u.test(name) || /\.(?:[cm]?[jt]sx?|json|sh)$/u.test(name);
+}
+
+function impliedPackageScriptExecutions(segment: ExecutableCommandSegment): readonly PackageScriptExecution[] {
+  const { argv: [executable = "", ...args], segmentId } = segment;
+  const commandName = basename(executable).toLowerCase();
+  if (!isPackageManager(commandName)) return [];
+  const subcommand = packageManagerSubcommand(args)?.name;
+  const skipsScripts = args.some((arg) => arg === "--ignore-scripts" || arg === "--ignore-scripts=true");
+  const lifecycle = skipsScripts ? [] : PACKAGE_LIFECYCLE_SCRIPTS.get(subcommand ?? (commandName === "yarn" ? "install" : ""));
+  const builtin = subcommand === undefined || PACKAGE_MANAGER_BUILTINS.has(subcommand) || (commandName === "bun" && subcommand === "build");
+  const shorthand = commandName !== "npm" && subcommand !== undefined && !builtin && !isScriptFileName(subcommand) ? [subcommand] : [];
+  const invocation = joinTokensAsCommand(segment.argv) ?? segment.normalizedText;
+  return [...(lifecycle ?? shorthand)].map((scriptName) => ({ segmentId, rawPath: packageScriptPackageJsonPath(args), invocation, packageManager: commandName, scriptName }));
+}
+
+export function detectSedScriptFiles(command: string): readonly LocalScriptExecution[] {
+  return extractExecutableCommandSegments(command).flatMap((segment) => {
+    if (segment.commandName !== "sed") return [];
+    const { files, sandbox } = sedCallOf(segment.effectiveWords.slice(1));
+    return sandbox ? [] : files.map((rawPath) => ({ segmentId: segment.segmentId, rawPath, invocation: segment.normalizedText, shellHint: false, via: "direct" as const }));
+  });
+}
+
+const AWK_NAMES: ReadonlySet<string | undefined> = new Set(["awk", "gawk", "mawk", "nawk"]);
+
+export function detectAwkProgramFiles(command: string): readonly LocalScriptExecution[] {
+  return extractExecutableCommandSegments(command).flatMap((segment) => {
+    if (!AWK_NAMES.has(segment.commandName)) return [];
+    return uniqueStrings(readAwkPrograms(segment.argv.slice(1)).includes).filter(Boolean)
+      .map((rawPath) => ({ segmentId: segment.segmentId, rawPath, invocation: segment.normalizedText, shellHint: false, via: "direct" as const }));
   });
 }
 
@@ -415,7 +567,7 @@ interface ParsedShell {
   readonly segments: readonly ProjectedSegment[];
   readonly definitions: ShellFunctionDefinitions;
   readonly documents: readonly HeredocInput[];
-  readonly bodies: NonNullable<PreparedHeredocs["bodies"]>;
+  readonly subcommands: readonly ShellSubcommand[];
   readonly hasDocuments: boolean;
   readonly projectionText: string;
   readonly unresolvedTail?: true;
@@ -425,8 +577,7 @@ function parseShell(command: string, tail: readonly ShellWord[] = []): ParsedShe
   const documents: HeredocInput[] = [];
   const prepared = prepareShellHeredocs(command, (doc) => documents.push(doc));
   if (prepared.error) return { error: prepared.error };
-  const bodies = prepared.bodies ?? [];
-  const lexed = lexShellCommand(command, { bodies, inputs: documents });
+  const lexed = lexShellCommand(command, { bodies: prepared.bodies, inputs: documents });
   if ("error" in lexed) return lexed;
   if (hasIncompleteConnector(lexed.tokens)) return { error: "Incomplete shell command list or pipeline." };
   const definitions = stripFunctionDefinitionHeaders(lexed.tokens);
@@ -438,7 +589,7 @@ function parseShell(command: string, tail: readonly ShellWord[] = []): ParsedShe
     if ("error" in projected) return projected;
     segments.push(projected);
   }
-  return { segments, definitions, documents, bodies, hasDocuments: documents.length > 0, projectionText, unresolvedTail };
+  return { segments, definitions, documents, subcommands: lexed.subcommands, hasDocuments: documents.length > 0, projectionText, unresolvedTail };
 }
 
 function appendInvocationWords(command: string, units: readonly LexicalSegment[], tail: readonly ShellWord[]): {
@@ -503,7 +654,6 @@ function projectSegment(command: string, lexical: LexicalSegment, ranges: NonNul
 
 const SIMPLE_PROGRAM_SCALAR = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/gu;
 
-/** Resolve proven outer-shell scalars before any preceding command can change them. */
 export function resolveInitialShellProgram(command: string, resolveScalar: (name: string, loopVariable: boolean) => string | undefined): string | undefined {
   if (!command.includes("$")) return undefined;
   const parsed = parseShell(command);
@@ -550,6 +700,43 @@ function literalShellLoopVariables(text: string): ReadonlySet<string> {
   return names;
 }
 
+export interface ShellLoopList {
+  readonly name: string;
+  readonly start: number;
+  readonly values: readonly ShellWord[];
+}
+
+const NAME_SETTERS: ReadonlySet<string> = new Set(["read", "mapfile", "readarray", "getopts", "printf", "local", "declare", "typeset", "export", "readonly", "unset"]);
+const UNREAD_SETTERS: ReadonlySet<string> = new Set(["eval", "source", ".", "trap", "let"]);
+const ASSIGNED_NAME = /^([A-Za-z_]\w*)\+?=/u;
+
+export function shellLoopLists(command: string): readonly ShellLoopList[] {
+  if (!/\bfor\b/u.test(command)) return [];
+  const parsed = parseShell(command);
+  if ("error" in parsed || parsed.definitions.names.size > 0) return [];
+  const loops: ShellLoopList[] = [];
+  const setElsewhere = new Set<string>();
+  for (const { tokens } of parsed.segments) {
+    const [keyword, variable, inWord, ...values] = tokens;
+    const opensLoop = keyword?.syntax === true && (keyword.value === "for" || keyword.value === "select");
+    const hasList = opensLoop && keyword.value === "for" && variable !== undefined && /^[A-Za-z_]\w*$/u.test(variable.value) && inWord?.value === "in";
+    if (opensLoop && !hasList) return [];
+    if (hasList) {
+      loops.push({ name: variable.value, start: keyword.start, values: values.filter(({ syntax }) => !syntax) });
+      continue;
+    }
+    const texts = tokens.filter(({ syntax }) => !syntax).map(({ value }) => value);
+    const program = texts.find((text) => !ASSIGNED_NAME.test(text)) ?? "";
+    if (UNREAD_SETTERS.has(program) || tokens.some(({ arithmeticCarrier }) => arithmeticCarrier)) return [];
+    for (const text of texts) {
+      const assigned = ASSIGNED_NAME.exec(text)?.[1];
+      if (assigned) setElsewhere.add(assigned);
+      else if (NAME_SETTERS.has(program)) setElsewhere.add(text);
+    }
+  }
+  return loops.filter(({ name }) => !setElsewhere.has(name));
+}
+
 function leadingControlCount(words: readonly ShellLexeme[]): number {
   let index = 0;
   while (words[index]?.syntax && SHELL_LEADING_CONTROL_WORDS.has(words[index]?.value ?? "")) {
@@ -567,12 +754,13 @@ interface ShellAnalysis {
 
 interface InspectionWalk {
   nextSegmentId: number;
+  readonly idleWords?: ShellWord[];
 }
 
 const MAX_SHELL_INSPECTION_DEPTH = 5;
 const INSPECTION_LIMIT_REASON = "GuardMe could not inspect all nested shell work within its inspection limit.";
 const UNKNOWN_CHILD_REASON = "GuardMe could not safely resolve a child command's arguments or destinations.";
-const RUNTIME_CHILD_REVIEW = "GuardMe requires one-call approval for child arguments or destinations supplied at runtime.";
+export const RUNTIME_CHILD_REVIEW = "GuardMe requires one-call approval for child arguments or destinations supplied at runtime.";
 
 interface SplitInvocationInput {
   readonly carrierId: number;
@@ -585,16 +773,14 @@ interface SplitInvocationInput {
 function analyzeShellCommand(command: string, depth: number, sourceKind: CommandSegmentSourceKind, walk: InspectionWalk, onInspect?: SourceInspector, split?: SplitInvocationInput): ShellAnalysis {
   const parsed = parseShell(command, split?.words);
   if (depth > MAX_SHELL_INSPECTION_DEPTH) {
-    // Use the same lexical inventory to distinguish pending work from empty structure.
-    const pending = "error" in parsed || parsed.unresolvedTail || parsed.segments.some(hasPendingInvocation) ||
-      extractExecutableShellSubcommands(command, parsed.bodies).length > 0;
+    const pending = "error" in parsed || parsed.unresolvedTail || parsed.segments.some(hasPendingInvocation) || parsed.subcommands.length > 0;
     return { classification: pending ? inspectionError(command, "limit", INSPECTION_LIMIT_REASON) : noExecutableClassification(command), segments: [] };
   }
   if ("error" in parsed) return { classification: inspectionError(command, "syntax", parsed.error), segments: [] };
   const classes: SegmentClassification[] = [];
   const segments: ExecutableCommandSegment[] = [];
   const checkedSubstitutions = new Map<number, number>();
-  for (const subcommand of extractExecutableShellSubcommands(command, parsed.bodies)) {
+  for (const subcommand of parsed.subcommands) {
     const nested = analyzeShellCommand(subcommand.command, depth + 1, sourceKindForSubcommand(subcommand), walk, onInspect);
     classes.push(withPriority(rebaseNestedClassification(command, subcommand, nested.classification)));
     segments.push(...nested.segments);
@@ -619,6 +805,8 @@ function inspectLexicalUnits(parsed: ParsedShell, inspection: InvocationInspecti
   const classes: SegmentClassification[] = [];
   const segments: ExecutableCommandSegment[] = [];
   for (const unit of parsed.segments) {
+    if (unit.argv.length === 0) inspection.walk.idleWords?.push(...unit.invocation.words, ...unit.invocation.redirects.map(({ target }) => target));
+    inspection.walk.idleWords?.push(...unit.expandedFunction ?? []);
     if (!hasPendingInvocation(unit)) continue;
     const redirects = checkedProcessRedirects(unit.invocation, inspection.checkedSubstitutions);
     const checkedUnit = redirects === unit.invocation.redirects ? unit : { ...unit, invocation: { ...unit.invocation, redirects } };
@@ -639,7 +827,6 @@ function hasPendingInvocation(unit: ProjectedSegment): boolean {
 function checkedProcessRedirects(invocation: InvocationWords, checked: ReadonlyMap<number, number>): InvocationWords["redirects"] {
   const uninspected = ({ target }: InvocationWords["redirects"][number]) => target.processSubstitution && checked.get(target.start) !== target.end;
   if (!invocation.redirects.some(uninspected)) return invocation.redirects;
-  // Without a matching inspected source span, a dynamic redirect still fails closed as an unresolved filename.
   return invocation.redirects.map((redirect) => uninspected(redirect)
     ? { ...redirect, target: { ...redirect.target, processSubstitution: undefined } }
     : redirect);
@@ -674,11 +861,11 @@ function analyzeInvocation(command: string, projected: ProjectedSegment, inspect
   const child = sourceKind !== "top-level" && sourceKind !== "pipeline";
   const pendingArguments = wrappers.unresolved || runtimeArguments === "unresolved" || unit.selectionError !== undefined || unit.innerCommand?.dynamic === true;
   const invocation = classifyInvocation(command, unit, { source, startupReview, segmentId, child, pendingArguments, runtimeArguments,
+    substitution: sourceKind === "substitution" || sourceKind === "backtick-substitution" || sourceKind === "process-substitution",
     splitsCommand: nested?.splitHasExecutable === true && unit.innerCommand?.dynamic === false,
     unresolvedWrapper: wrappers.unresolved ? wrappers.name : undefined,
     checkedSubstitutions: inspection.forwarded ? undefined : inspection.checkedSubstitutions });
   const carrierKind = unit.piped && sourceKind === "top-level" ? "pipeline" : sourceKind;
-  // Keep the trap owner for rule matching; only a proven shell builtin can rely on its checked callback.
   const literalTrap = trap !== undefined && !inspection.forwarded && unit.directExecutable &&
     unit.argv[0] === "trap" && unit.effectiveWords.every(({ dynamic }) => !dynamic);
   const inspected = invocationProgramInspected(source, nested, literalTrap);
@@ -704,7 +891,7 @@ function runtimeProgramUnbound(command: string, unit: ProjectedSegment, wrappers
   if (!appends) return false;
   if (!name || unit.innerCommand || programSources.some(hasUnboundProgramSource) ||
     wrappers.children.some((child) => "program" in child || child.runtimeArguments !== undefined)) return true;
-  if (wrappers.children.length) return false; // The same append is checked by the forwarded child.
+  if (wrappers.children.length) return false;
   const words = unit.effectiveWords.slice(1);
   const probe = { value: "argument", start: 0, end: 0, role: "word" as const, dynamic: true };
   if (isPackageManager(wrappers.name) && !packageScriptName(wrappers.name, args)) return true;
@@ -731,7 +918,6 @@ function childUsesDocument(analysis: ShellAnalysis | undefined): boolean {
 }
 
 function withoutForwardedRunner(unit: ProjectedSegment, wrappers: WrapperSelection): ProjectedSegment {
-  // A package runner's forwarded interpreter is inspected by that child, not by both owners.
   const runner = unit.runnerInterpreter?.words[0];
   const forwarded = runner && wrappers.children.some((child) => "words" in child && child.words[0] === runner);
   return forwarded ? { ...unit, runnerInterpreter: undefined } : unit;
@@ -769,7 +955,6 @@ function inspectForwardedInvocation(command: string, child: ForwardedChild, call
   if (inspection.depth > MAX_SHELL_INSPECTION_DEPTH) {
     return { classification: inspectionError(caller.originalText, "limit", INSPECTION_LIMIT_REASON), segments: [] };
   }
-  // Reuse the already selected words (including their original spans), not a parse of their rendering.
   const forwardsStdin = STDIN_FORWARDING_WRAPPERS.has(basename(caller.argv[0] ?? "").toLowerCase());
   const unit = projectSegment(command, { tokens: words, piped: false }, []);
   if ("error" in unit) return { classification: inspectionError(caller.originalText, "syntax", unit.error), segments: [] };
@@ -780,7 +965,6 @@ function inspectForwardedInvocation(command: string, child: ForwardedChild, call
 function withInheritedStdin(unit: ProjectedSegment, stdinRedirects: readonly Redirect[], piped: boolean): ProjectedSegment {
   const binding = stdinBinding(stdinRedirects).kind;
   const stdin = binding === "document" || binding === "file" ? "data" : binding;
-  // The receiving interpreter checks its startup prefix, but the original owner keeps the redirects.
   const inheritedLiteralStdin = binding === "document" || binding === "here-string";
   return { ...unit, piped: unit.piped || piped, invocation: { ...unit.invocation, stdin }, stdinRedirects, inheritedLiteralStdin };
 }
@@ -788,7 +972,6 @@ function withInheritedStdin(unit: ProjectedSegment, stdinRedirects: readonly Red
 function inspectNestedProgram(unit: ProjectedSegment, source: SelectedInspection, inspection: InvocationInspection, carrierId: number, trap: string | undefined): ShellAnalysis | undefined {
   const { depth, onInspect, walk } = inspection;
   const shellPart = selectedShellPart(source);
-  // Code that contains only a scalar placeholder has no literal command to classify.
   const dynamicPlaceholder = shellPart?.dynamic && SCALAR_PROGRAM_PLACEHOLDER.test(shellPart.text.trim());
   if (dynamicPlaceholder && depth < MAX_SHELL_INSPECTION_DEPTH) return undefined;
   const split = unit.innerCommand;
@@ -827,54 +1010,125 @@ function inspectionError(command: string, kind: InspectionError, reason: string)
 
 const SHELL_FUNCTION_NAME = /^[A-Za-z_][A-Za-z0-9_-]*$/u;
 
-// Positional parameters a call's arguments replace, and the forms GuardMe
-// cannot map from the call (`$#`, `${@:2}`, `${1:-x}`) or that change the
-// mapping (shift, set, getopts); a body with those keeps today's path.
 const FUNCTION_POSITIONAL = /\$(?:\{([1-9])\}|([1-9]))/gu;
 const FUNCTION_UNMAPPED_POSITIONAL = /\$(?:#|\{[#@*]|\{[1-9][^}])/u;
 const FUNCTION_POSITIONAL_CHANGERS: ReadonlySet<string> = new Set(["set", "getopts"]);
-// A `shift` in a branch or loop drops a number of arguments the call cannot tell.
 const FUNCTION_BRANCH_WORDS: ReadonlySet<string> = new Set(["if", "case", "for", "while", "until", "select", "&&", "||"]);
 
 interface ShellFunctionDefinitions {
   readonly tokens: readonly ShellLexeme[];
   readonly names: ReadonlySet<string>;
-  readonly bodies: ReadonlyMap<string, readonly ShellLexeme[]>;
+  readonly bodies: ReadonlyMap<string, FunctionBody>;
+}
+
+interface FunctionBody {
+  readonly definedAt: number;
+  readonly tokens: readonly ShellLexeme[];
 }
 
 interface FunctionBodyRange {
   readonly name: string;
+  readonly definedAt: number;
   readonly start: number;
   readonly end: number;
 }
 
+const SPECIAL_BUILTINS: ReadonlySet<string> = new Set(["break", "continue", "eval", "exec", "exit", "export", "readonly", "return", "set", "shift", "source", "times", "trap", "unset"]);
+
+const BLOCK_STARTS: ReadonlyMap<string, string> = new Map([[")", "("], ["}", "{"], ["fi", "if"], ["done", "do"], ["esac", "case"]]);
+
+interface OpenBlocks {
+  readonly starts: string[];
+  lastEnd?: ShellLexeme;
+}
+
+function followBlocks(open: OpenBlocks, token: ShellLexeme | undefined, previous: ShellLexeme | undefined): void {
+  if (!token?.syntax) return;
+  const start = BLOCK_STARTS.get(token.value);
+  if (!start) {
+    if ([...BLOCK_STARTS.values()].includes(token.value)) open.starts.push(token.value);
+    return;
+  }
+  const afterStatement = previous !== undefined && (previous === open.lastEnd ||
+    (previous.syntax === true && SHELL_HARD_SEGMENT_BOUNDARY_TOKENS.has(previous.value) && !JOINING_OPERATORS.has(previous.value)));
+  if (token.value !== ")" && !afterStatement) return;
+  if (open.starts.at(-1) !== start) return;
+  open.starts.pop();
+  if (token.value !== ")") open.lastEnd = token;
+}
+
+function mayRemoveFunctions(tokens: readonly ShellLexeme[]): boolean {
+  return tokens.some(({ value }, index) => value.replace(/["'\\]/gu, "").includes("unset") ||
+    ((value === "." || value === "source") && (index === 0 || tokens[index - 1]?.syntax === true)));
+}
+
 function stripFunctionDefinitionHeaders(tokens: readonly ShellLexeme[]): ShellFunctionDefinitions {
   const kept: ShellLexeme[] = [];
+  const found = new Set<string>();
   const names = new Set<string>();
   const ranges: FunctionBodyRange[] = [];
-  const redefined = new Set<string>();
+  const unsure = new Set<string>();
+  const lasting = !mayRemoveFunctions(tokens);
+  const open: OpenBlocks = { starts: [] };
+  let bodyStart = -1;
+  let bodyEnd = 0;
   for (let index = 0; index < tokens.length;) {
     const token = tokens[index];
     const header = functionHeader(tokens, index);
     if (!header) {
-      if (token) kept.push(token);
+      if (token) kept.push(index === bodyStart ? { ...token, startsFunction: true } : token);
+      if (index >= bodyEnd) followBlocks(open, token, tokens[index - 1]);
       index += 1;
       continue;
     }
-    if (names.has(header.name)) redefined.add(header.name);
-    names.add(header.name);
+    const definedAt = token?.start ?? 0;
+    const startsOnItsOwn = startsStandaloneDefinition(tokens, index, bodyEnd, open, lasting);
     index += header.length;
+    bodyStart = index;
     const end = compoundCommandEnd(tokens, index);
-    if (end !== undefined && !tokens.slice(index, end).some((_token, offset) => functionHeader(tokens, index + offset))) {
-      ranges.push({ name: header.name, start: kept.length, end: kept.length + end - index });
+    const surely = startsOnItsOwn && isCompleteShellDefinition(tokens, end, header.name);
+    if (surely) {
+      names.add(header.name);
+      bodyEnd = end;
     }
+    if (!surely || found.has(header.name)) unsure.add(header.name);
+    found.add(header.name);
+    const range = functionBodyRange(tokens, index, end, kept.length, header.name, definedAt);
+    if (range) ranges.push(range);
   }
+  return collectExpandableFunctions(kept, names, ranges, unsure);
+}
+
+function startsStandaloneDefinition(tokens: readonly ShellLexeme[], start: number, priorBodyEnd: number, open: OpenBlocks, lasting: boolean): boolean {
+  return lasting && open.starts.length === 0 && start >= priorBodyEnd && (start === 0 || isSyntax(tokens[start - 1], ";"));
+}
+
+function isCompleteShellDefinition(tokens: readonly ShellLexeme[], end: number | undefined, name: string): end is number {
+  return end !== undefined && (end === tokens.length || isSyntax(tokens[end], ";")) && !SPECIAL_BUILTINS.has(name);
+}
+
+function functionBodyRange(tokens: readonly ShellLexeme[], start: number, end: number | undefined, keptStart: number, name: string, definedAt: number): FunctionBodyRange | undefined {
+  if (end === undefined || tokens.slice(start, end).some((_token, offset) => functionHeader(tokens, start + offset))) return undefined;
+  return { name, definedAt, start: keptStart, end: keptStart + end - start };
+}
+
+function collectExpandableFunctions(
+  kept: readonly ShellLexeme[],
+  names: ReadonlySet<string>,
+  ranges: readonly FunctionBodyRange[],
+  unsure: ReadonlySet<string>,
+): ShellFunctionDefinitions {
   const outside = kept.filter((_token, position) => !containsFunctionPosition(ranges, position));
-  const expandable = new Map(ranges.filter((range) => !redefined.has(range.name)).map((range) => [range.name, kept.slice(range.start + 1, range.end - 1)] as const));
+  const expandable = new Map(ranges.filter((range) => !unsure.has(range.name)).map(({ name, definedAt, start, end }) => [name, { definedAt, tokens: kept.slice(start + 1, end - 1) }] as const));
   const calls = splitCommandSegments(outside);
-  const bodies = new Map([...expandable].filter(([name, body]) => isExpandableFunctionBody(body) && calls.some((segment) => functionCallName(segment.tokens) === name)));
+  const bodies = new Map([...expandable].filter(([, body]) => isExpandableFunctionBody(body.tokens) && calls.some((segment) => calledFunction(segment, expandable) === body)));
   const removed = ranges.filter((range) => bodies.has(range.name));
   return { tokens: kept.filter((_token, position) => !containsFunctionPosition(removed, position)), names, bodies };
+}
+
+function calledFunction({ tokens }: LexicalSegment, functions: ReadonlyMap<string, FunctionBody>): FunctionBody | undefined {
+  const called = functions.get(functionCallName(tokens) ?? "");
+  return called && (tokens[0]?.start ?? 0) > called.definedAt ? called : undefined;
 }
 
 function containsFunctionPosition(ranges: readonly FunctionBodyRange[], position: number): boolean {
@@ -882,8 +1136,8 @@ function containsFunctionPosition(ranges: readonly FunctionBodyRange[], position
 }
 
 function functionHeader(tokens: readonly ShellLexeme[], index: number): { readonly name: string; readonly length: number } | undefined {
-  const token = tokens[index]?.value ?? "";
-  const next = tokens[index + 1]?.value ?? "";
+  const token = unquotedValue(tokens[index]);
+  const next = unquotedValue(tokens[index + 1]);
   if (token === "function" && SHELL_FUNCTION_NAME.test(next)) {
     return { name: next, length: isSyntax(tokens[index + 2], "(") && isSyntax(tokens[index + 3], ")") ? 4 : 2 };
   }
@@ -893,19 +1147,21 @@ function functionHeader(tokens: readonly ShellLexeme[], index: number): { readon
   return undefined;
 }
 
+function unquotedValue(token: ShellLexeme | undefined): string {
+  if (!token) return "";
+  return token.end - token.start === token.value.length ? token.value : "";
+}
+
 function isSyntax(token: ShellLexeme | undefined, spelling: string): boolean {
   return token?.syntax === true && token.value === spelling;
 }
 
 function compoundCommandEnd(tokens: readonly ShellLexeme[], start: number): number | undefined {
-  const open = tokens[start]?.value;
-  if (!tokens[start]?.syntax || (open !== "{" && open !== "(")) return undefined;
-  const close = open === "{" ? "}" : ")";
-  let depth = 0;
+  if (!isSyntax(tokens[start], "{") && !isSyntax(tokens[start], "(")) return undefined;
+  const open: OpenBlocks = { starts: [] };
   for (let index = start; index < tokens.length; index += 1) {
-    if (isSyntax(tokens[index], open)) depth += 1;
-    if (isSyntax(tokens[index], close)) depth -= 1;
-    if (depth === 0) return index + 1;
+    followBlocks(open, tokens[index], tokens[index - 1]);
+    if (open.starts.length === 0) return index + 1;
   }
   return undefined;
 }
@@ -929,9 +1185,8 @@ function functionCallName(segment: readonly ShellLexeme[]): string | undefined {
   return invocation.words[leadingControlCount(invocation.words)]?.value;
 }
 
-function expandFunctionCall(segment: LexicalSegment, bodies: ReadonlyMap<string, readonly ShellLexeme[]>): readonly LexicalSegment[] | undefined {
-  const name = functionCallName(segment.tokens);
-  const body = name && bodies.get(name);
+function expandFunctionCall(segment: LexicalSegment, bodies: ReadonlyMap<string, FunctionBody>): readonly LexicalSegment[] | undefined {
+  const body = calledFunction(segment, bodies)?.tokens;
   if (!body) return undefined;
   const invocation = splitInvocation(segment.tokens);
   if ("error" in invocation) return undefined;
@@ -942,7 +1197,7 @@ function expandFunctionCall(segment: LexicalSegment, bodies: ReadonlyMap<string,
   for (const statement of splitCommandSegments(body)) {
     const shifted = shiftCount(statement.tokens);
     if (shifted === undefined) {
-      expanded.push({ ...statement, expandedFunction: true, tokens: expandFunctionPositionals(statement.tokens, remaining) });
+      expanded.push({ ...statement, chained: undefined, afterAnd: undefined, inOrder: segment.inOrder && statement.inOrder, expandedFunction: args, tokens: expandFunctionPositionals(statement.tokens, remaining) });
     } else {
       remaining = remaining.slice(shifted);
     }
@@ -964,9 +1219,6 @@ function segmentsWithFunctionCallsExpanded(definitions: ShellFunctionDefinitions
   return splitCommandSegments(definitions.tokens).flatMap((segment) => expandFunctionCall(segment, definitions.bodies) ?? [segment]);
 }
 
-// Returns the command text a trap would run ("" when nothing runs), or
-// undefined when the segment is not a trap or its argument is a bare word that
-// is not a locally defined function; that case stays unclassified as before.
 function trapCommandBody(tokens: readonly string[], definedFunctions: ReadonlySet<string>): string | undefined {
   let index = 0;
   while (index < tokens.length && (isEnvAssignment(tokens[index] ?? "") || SHELL_LEADING_CONTROL_WORDS.has(basename(tokens[index] ?? "").toLowerCase()))) {
@@ -1007,7 +1259,7 @@ function executableSegmentFromClassification(
   const grantWildcard = !classified.inspectionError && !(classified.review && unit.hasDocument);
   const wildcardCandidate = grantWildcard ? documentSpelling ?? wildcardOnlyCandidate(command, unit, normalizedText) : undefined;
   return {
-    segmentId, originalText, normalizedText, commandName, sourceKind,
+    segmentId, originalText, normalizedText, commandName, sourceKind, ...(unit.piped ? { piped: true } : {}), ...(unit.chained ? { chained: true } : {}), ...(unit.afterAnd ? { afterAnd: true } : {}), ...(unit.inOrder ? { inOrder: true } : {}),
     action: classified.primaryAction, actions: classified.actions, risk: classified.risk,
     matchedPatterns: classified.matchedPatterns, targetPaths: classified.targetPaths,
     hardDenied: classified.hardDenied, dangerous: classified.dangerous, requiresUserDecision: classified.requiresUserDecision,
@@ -1042,7 +1294,6 @@ function sourceKindForWrapper(commandName: string): CommandSegmentSourceKind {
 export function tokenizeShellCommand(command: string): readonly string[] {
   const heredocs = prepareShellHeredocs(command);
   if (heredocs.error) return ["${GUARDME_UNINSPECTABLE_HEREDOC}"];
-  // The string API remains compatible for existing structural consumers.
   const legacy = lexShellCommand(heredocs.command, {});
   return "error" in legacy ? [] : wordValues(legacy.tokens);
 }
@@ -1050,13 +1301,11 @@ export function tokenizeShellCommand(command: string): readonly string[] {
 export interface RuntimeFileInvocation {
   readonly source: { readonly kind: "find"; readonly root: string; readonly tests: readonly string[] } | { readonly kind: "git" };
   readonly piped: boolean;
-  // One child per file (`-exec ... {} \;`, `xargs -n 1`) instead of one child for all files.
   readonly perFile: boolean;
   readonly child: readonly string[];
   readonly action: "read" | "list" | "delete";
 }
 
-/** Select only complete literal invocations whose filename producer we can snapshot. */
 export function selectRuntimeFileInvocation(command: string): RuntimeFileInvocation | undefined {
   if (!/^[	 -~]+$/u.test(command)) return undefined;
   const lexed = lexShellCommand(command, {});
@@ -1068,7 +1317,6 @@ export function selectRuntimeFileInvocation(command: string): RuntimeFileInvocat
     if (argv[pipe + 1] !== "xargs") return undefined;
     const xargs = runtimeXargsOptions(argv.slice(pipe + 2));
     if (!xargs) return undefined;
-    // NUL-separated names need xargs -0, and xargs -0 needs NUL-separated names.
     const producer = argv.slice(0, pipe);
     const print0 = producer.at(-1) === "-print0";
     if (print0 !== xargs.nul) return undefined;
@@ -1103,7 +1351,6 @@ function isLiteralRuntimeFileWord(command: string, word: ShellLexeme): boolean {
   return !word.dynamic || (word.value === "{}" && isLiteralRuntimeTemplate(command, word));
 }
 
-// Read-only children and the options they may carry: none takes a file or program argument.
 const RUNTIME_READ_CHILDREN: ReadonlyMap<string, RegExp> = new Map([
   ["cat", /^-[nbsAE]+$/u],
   ["head", /^-(?:n?\d+|[nc])$|^\d+$/u],
@@ -1130,7 +1377,6 @@ function literalRuntimeFileInvocation(producer: readonly string[], child: readon
   return undefined;
 }
 
-// find tests that only select names; actions (-exec, -delete, -fprint, ...) never reach the producer.
 const FIND_FLAG_TESTS: ReadonlySet<string> = new Set(["!", "-not", "-a", "-and", "-o", "-or", "-empty"]);
 const FIND_VALUE_TESTS: ReadonlyMap<string, RegExp> = new Map([
   ["-name", /^[\w.*?-]+$/u],
@@ -1149,7 +1395,7 @@ const FIND_VALUE_TESTS: ReadonlyMap<string, RegExp> = new Map([
 function runtimeFileSource(argv: readonly string[], piped: boolean): RuntimeFileInvocation["source"] | undefined {
   const [name, root, ...tests] = argv;
   if (piped && name === "git" && root === "ls-files" && argv.length === 2) return { kind: "git" };
-  if (name !== "find" || !root || !/^[\w.][\w./-]*$/u.test(root) || root.split("/").includes("..")) return undefined;
+  if (name !== "find" || !root || !/^\/?[\w.][\w./-]*$/u.test(root) || root.split("/").includes("..")) return undefined;
   for (let index = 0; index < tests.length; index += 1) {
     const test = tests[index]!;
     if (FIND_FLAG_TESTS.has(test)) continue;
@@ -1163,8 +1409,8 @@ function runtimeFileSource(argv: readonly string[], piped: boolean): RuntimeFile
 
 const COMMAND_LOOKUP_TOKEN = /^\$\(\s*command\s+-v\s+([\w.+-]+)\s*\)$/u;
 
-function lexShellCommand(command: string, documents: { readonly bodies?: PreparedHeredocs["bodies"]; readonly inputs?: readonly HeredocInput[] }): { readonly tokens: readonly ShellLexeme[] } | { readonly error: string } {
-  const state: ShellTokenizerState = { tokens: [], current: "", dynamic: false, ansiCQuote: false, index: 0 };
+function lexShellCommand(command: string, documents: { readonly bodies?: NonNullable<PreparedHeredocs["bodies"]>; readonly inputs?: readonly HeredocInput[] }): Pick<ShellTokenizerState, "tokens" | "subcommands"> | { readonly error: string } {
+  const state = shellTokenizer(0, 0);
   const bodyEnds = new Map(documents.bodies?.map(({ start, end }) => [start, end]));
   const headers = new Map(documents.inputs?.map((doc) => [doc.start, doc]));
   while (state.index < command.length && !state.error) {
@@ -1174,6 +1420,8 @@ function lexShellCommand(command: string, documents: { readonly bodies?: Prepare
       continue;
     }
     const document = headers.get(state.index);
+    if (document && state.groups > 0) return { error: "GuardMe does not follow '<<' in the brackets of a regex or a pattern. Put it in quotes." };
+    if (document && state.negated > 0) return { error: NEGATED_GROUP_REASON };
     if (document) {
       pushShellTokenizerCurrent(state);
       readDocumentTokens(command, state, document);
@@ -1181,9 +1429,17 @@ function lexShellCommand(command: string, documents: { readonly bodies?: Prepare
     }
     advanceShellTokenizer(command, state);
   }
-  if (state.error || state.quote) return { error: state.error ?? "Unterminated shell quote." };
+  if (state.groups > 0 && !state.error) return { error: "A bracket of a regex or a pattern has no partner." };
+  if (state.error || state.quote || state.braces.length > 0) return { error: state.error ?? "Unterminated shell quote." };
   pushShellTokenizerCurrent(state);
-  return { tokens: state.tokens };
+  return state;
+}
+
+const MAX_SHELL_NESTING = 2 * MAX_SHELL_INSPECTION_DEPTH;
+
+function shellTokenizer(index: number, nesting: number): ShellTokenizerState {
+  const state = { tokens: [], subcommands: [], current: "", dynamic: false, braces: [], groups: 0, negated: 0, nesting, ansiCQuote: false, index };
+  return nesting > MAX_SHELL_NESTING ? { ...state, error: INSPECTION_LIMIT_REASON } : state;
 }
 
 function readDocumentTokens(command: string, state: ShellTokenizerState, input: HeredocInput): void {
@@ -1192,23 +1448,52 @@ function readDocumentTokens(command: string, state: ShellTokenizerState, input: 
     state.error = "Invalid heredoc operator.";
     return;
   }
-  state.tokens.push({ value: operator.token, role: "redirect", start: input.start, end: operator.nextIndex, dynamic: false });
-  state.tokens.push({ value: input.marker, role: "word", start: input.markerStart, end: input.end, dynamic: false });
+  state.tokens.push(
+    { value: operator.token, role: "redirect", start: input.start, end: operator.nextIndex, dynamic: false },
+    { value: input.marker, role: "word", start: input.markerStart, end: input.end, dynamic: false },
+  );
   state.index = input.end;
 }
 
 function advanceShellTokenizer(command: string, state: ShellTokenizerState): void {
   const character = command[state.index] ?? "";
+  const separates = !state.quote && state.braces.length === 0 && state.groups === 0;
+  if (state.groups > 0 && state.braces.length > 0 && (character === "(" || character === ")")) {
+    state.error = UNCLEAR_GROUP_REASON;
+    return;
+  }
+  const unread = unreadStart(command, state, character);
+  if (unread) {
+    state.error = unread;
+    return;
+  }
   if (consumeAnsiCShellEscape(command, state, character) || consumeShellEscapeStart(command, state, character) || consumeShellQuoteBoundary(state, character)) return;
-  if (!state.quote && consumeShellBoundary(command, state, character)) return;
-  if (consumeAnsiCQuotePrefix(command, state, character) || consumeUnquotedSubstitution(command, state, character) || consumeArithmeticCommand(command, state, character)) return;
-  if (!state.quote && consumeShellOperatorToken(command, state, character)) return;
+  if (separates && consumeShellBoundary(command, state, character)) return;
+  if (consumeAnsiCQuotePrefix(command, state, character) || consumeSubstitution(command, state, character)) return;
+  if (!state.quote && state.braces.length === 0 && consumeWordGroup(command, state, character)) return;
+  if (separates && (consumeArithmeticCommand(command, state, character) || consumeShellOperatorToken(command, state, character))) return;
 
+  appendShellCharacter(command, state, character, separates);
+}
+
+function appendShellCharacter(command: string, state: ShellTokenizerState, character: string, separates: boolean): void {
   state.start ??= state.index;
-  if (shellCharacterMayExpand(state, character)) {
+  if (state.braces.length === 0 && shellCharacterMayExpand(state, character)) {
     state.dynamic = true;
     state.otherExpansion = true;
     if (!isQuotedScalarExpansion(command, state)) state.uncertainWordBoundary = true;
+  }
+  if (character === "$" && command[state.index + 1] === "$" && state.quote !== "'") {
+    consumeProcessId(command, state, separates);
+    return;
+  }
+  if (state.quote !== "'" && character === "$" && command[state.index + 1] === "{") {
+    if (state.braces.length === 0) state.braceStart = state.index;
+    state.braces.push(state.quote);
+    state.quote = undefined;
+  } else if (!state.quote && character === "}") {
+    if (state.braces.length === 1) compareBraceEnd(command, state);
+    state.quote = state.braces.pop();
   }
   state.current += character;
   state.index += 1;
@@ -1225,8 +1510,8 @@ function consumeAnsiCShellEscape(command: string, state: ShellTokenizerState, ch
 function consumeShellEscapeStart(command: string, state: ShellTokenizerState, character: string): boolean {
   if (character !== "\\" || state.quote === "'") return false;
   const next = command[state.index + 1];
-  if (next && isShellLineSeparator(next)) {
-    state.index += next === "\r" && command[state.index + 2] === "\n" ? 3 : 2;
+  if (next === "\n") {
+    state.index += 2;
     return true;
   }
   if (next === undefined) {
@@ -1235,7 +1520,7 @@ function consumeShellEscapeStart(command: string, state: ShellTokenizerState, ch
   }
   state.start ??= state.index;
   state.quotedWord = true;
-  state.current += state.quote === '"' && !'\\$\x60"'.includes(next) ? `\\${next}` : next;
+  state.current += (state.quote ?? state.braces.at(-1)) === '"' && !'\\$\x60"'.includes(next) ? `\\${next}` : next;
   state.index += 2;
   return true;
 }
@@ -1245,6 +1530,10 @@ function consumeShellQuoteBoundary(state: ShellTokenizerState, character: string
   if (state.quote && state.quote !== character) return false;
   state.start ??= state.index;
   state.quotedWord = true;
+  if (state.braces.length === 0 && state.quoteEnd !== undefined) {
+    if (state.quoteEnd !== state.index + 1) state.error = UNCLEAR_BRACE_REASON;
+    state.quoteEnd = undefined;
+  }
   state.quote = state.quote ? undefined : character;
   state.ansiCQuote = false;
   state.index += 1;
@@ -1252,8 +1541,8 @@ function consumeShellQuoteBoundary(state: ShellTokenizerState, character: string
 }
 
 function consumeShellBoundary(command: string, state: ShellTokenizerState, character: string): boolean {
-  if (character === "#" && state.start === undefined) {
-    while (state.index < command.length && !isShellLineSeparator(command[state.index] ?? "")) state.index += 1;
+  if (character === "#" && state.start === undefined && !/[^\S \t\n]/u.test(command[state.index - 1] ?? "")) {
+    consumeShellComment(command, state);
     return true;
   }
   if (!isShellWhitespace(character)) return false;
@@ -1267,6 +1556,15 @@ function consumeShellBoundary(command: string, state: ShellTokenizerState, chara
   return true;
 }
 
+function consumeShellComment(command: string, state: ShellTokenizerState): void {
+  if (state.negated > 0) state.error = NEGATED_GROUP_REASON;
+  while (state.index < command.length && command[state.index] !== "\n") state.index += 1;
+  // bash 3.2 joins the next line to such a comment when it looks for the end of a substitution, so a `)` on that line ends nothing.
+  if (state.nesting > 0 && command[state.index - 1] === "\\") {
+    state.error = "GuardMe cannot tell where a '$(…)' ends when a comment in it ends with a backslash: bash 3.2 reads the next line as a part of that comment. Leave the backslash out.";
+  }
+}
+
 function consumeAnsiCQuotePrefix(command: string, state: ShellTokenizerState, character: string): boolean {
   const quote = command[state.index + 1];
   if (state.quote || character !== "$" || !isShellQuote(quote)) return false;
@@ -1274,7 +1572,6 @@ function consumeAnsiCQuotePrefix(command: string, state: ShellTokenizerState, ch
   state.quotedWord = true;
   state.quote = quote;
   state.ansiCQuote = quote === "'";
-  // Locale translation can change the bytes in the double-quoted form.
   if (quote === '"') {
     state.dynamic = true;
     state.otherExpansion = true;
@@ -1290,8 +1587,6 @@ function shellCharacterMayExpand(state: ShellTokenizerState, character: string):
   return !state.quote && ("*?[{}".includes(character) || (character === "~" && state.current === ""));
 }
 
-// Quoted scalar expansions produce exactly one argument, even when empty.
-// Positional lists and braced forms not proven scalar are intentionally uncertain.
 const SCALAR_PROGRAM_PLACEHOLDER = /^\$(?:[a-zA-Z_]\w*|\{[a-zA-Z_]\w*\}|\d|[?#*!$-])$/u;
 const BRACED_SCALAR_PARAMETER = /^\$\{(?:[A-Za-z_]\w*|\d+|[?#*!$-])\}/u;
 
@@ -1302,54 +1597,287 @@ function isQuotedScalarExpansion(command: string, state: ShellTokenizerState): b
   return next !== "{" || BRACED_SCALAR_PARAMETER.test(command.slice(state.index));
 }
 
-// Keep a substitution in its lexical word; only double quotes prove its argv boundary.
-function consumeUnquotedSubstitution(command: string, state: ShellTokenizerState, character: string): boolean {
-  if (state.quote === "'") return false;
-  const next = command[state.index + 1];
-  let endIndex: number | undefined;
-  if (character === "$" && next === "(") {
-    const arithmetic = command[state.index + 2] === "(";
-    const parsed = readBalancedParenthesizedSubcommand(command, state.index + 2 + Number(arithmetic));
-    if (parsed && (!arithmetic || command[parsed.endIndex + 1] === ")")) endIndex = parsed.endIndex + Number(arithmetic);
-  } else if (character === "`") {
-    endIndex = readBacktickSubcommand(command, state.index + 1)?.endIndex;
-  } else if (!state.quote && (character === "<" || character === ">") && next === "(") {
-    endIndex = readBalancedParenthesizedSubcommand(command, state.index + 2)?.endIndex;
-  } else {
-    return false;
-  }
-  if (endIndex === undefined) {
-    state.error = "Unterminated shell substitution.";
+function consumeSubstitution(command: string, state: ShellTokenizerState, character: string): boolean {
+  const start = state.index;
+  const next = command[start + 1];
+  if (state.quote === "'") return rejectSubstitutionInBracedQuotes(state, character, next);
+  const isProcess = !state.quote && (character === "<" || character === ">") && next === "(";
+  const isArithmetic = character === "$" && (next === "[" || command.startsWith("((", start + 1));
+  let read: SubstitutionRead | undefined;
+  if (isArithmetic) read = readArithmetic(command, start + 1, state.nesting + 1);
+  else if (isProcess || (character === "$" && next === "(")) read = readSubstitution(command, start, state.nesting + 1);
+  else if (character === "`") read = readBackticks(command, start, state.quote ?? state.braces.at(-1));
+  else return false;
+  if (!read || "error" in read) {
+    state.error = read?.error ?? "GuardMe reads '$((' as arithmetic. Put a space between the two brackets to run a group.";
     return true;
   }
-  if (state.start === undefined && (character === "<" || character === ">")) state.processSubstitutionEnd = endIndex + 1;
-  state.start ??= state.index;
-  state.dynamic = true;
-  if (command.startsWith("$((", state.index)) {
-    state.otherExpansion = true;
-  } else {
-    state.substitutionSpans ??= [];
-    state.substitutionSpans.push({ start: state.index, end: endIndex + 1 });
+  // bash 3.2 knows no comment in a substitution there, so the `)` in `$(ls # )` ends it.
+  if (state.groups > 0 && !isBalanced(command.slice(start, read.end))) {
+    state.error = UNCLEAR_GROUP_REASON;
+    return true;
   }
-  if (state.quote !== '"') state.uncertainWordBoundary = true;
-  state.current += command.slice(state.index, endIndex + 1);
-  state.index = endIndex + 1;
+  if (state.start === undefined && isProcess) state.processSubstitutionEnd = read.end;
+  appendSubstitution(command, state, read, isArithmetic);
   return true;
 }
 
-function consumeArithmeticCommand(command: string, state: ShellTokenizerState, character: string): boolean {
-  if (state.quote || state.start !== undefined || character !== "(" || command[state.index + 1] !== "(") return false;
+function rejectSubstitutionInBracedQuotes(state: ShellTokenizerState, character: string, next: string | undefined): boolean {
+  const substitution = character === "`" || (character === "$" && (next === "(" || next === "["));
+  if (!substitution || state.braces.at(-1) !== '"') return false;
+  state.error = "GuardMe does not follow a substitution between single quotes inside \"${…}\". Leave the single quotes out.";
+  return true;
+}
+
+function appendSubstitution(command: string, state: ShellTokenizerState, read: SubstitutionText, isArithmetic: boolean): void {
+  const start = state.index;
+  state.start ??= start;
+  state.dynamic = true;
+  state.subcommands.push(...read.subcommands);
+  if (isArithmetic) {
+    state.otherExpansion = true;
+  } else {
+    state.substitutionSpans ??= [];
+    state.substitutionSpans.push({ start, end: read.end });
+  }
+  if (state.quote !== '"') state.uncertainWordBoundary = true;
+  state.current += command.slice(start, read.end);
+  state.index = read.end;
+}
+
+const UNCLEAR_GROUP_REASON = "GuardMe cannot tell where the brackets of a regex or a pattern end when a '${…}' in them holds a bracket, or a command in them a bracket or quote without a partner. Put that part in a variable first.";
+const NEGATED_GROUP_REASON = "GuardMe cannot tell how the shell reads '!(…)' with a '#' or a here-document in it: as a group, or as a pattern after 'shopt -s extglob'. Put a space behind the '!'.";
+
+function consumeWordGroup(command: string, state: ShellTokenizerState, character: string): boolean {
+  const isRegex = state.conditional === true && state.tokens.at(-1)?.value === "=~";
+  if (!isWordGroupCharacter(command, state, character, isRegex)) return false;
+  if (state.groups === 0 && character === "(" && !isRegex) state.patternStart = state.current.length - 1;
+  if (character !== "|") state.groups += character === "(" ? 1 : -1;
+  state.start ??= state.index;
+  state.dynamic = true;
+  state.otherExpansion = true;
+  state.uncertainWordBoundary = true;
+  state.current += character;
+  state.index += 1;
+  if (state.groups === 0 && state.patternStart !== undefined) {
+    state.current = `${state.current.slice(0, state.patternStart)}*`;
+    state.patternStart = undefined;
+    state.groupPattern = true;
+  }
+  return true;
+}
+
+function isWordGroupCharacter(command: string, state: ShellTokenizerState, character: string, isRegex: boolean): boolean {
+  if (state.groups > 0) return character === "(" || character === ")";
+  if (character === "(") return isRegex || startsGroupPattern(command, state);
+  return isRegex && character === "|";
+}
+
+function startsGroupPattern(command: string, state: ShellTokenizerState): boolean {
+  const definesFunction = command[state.index + 1] === ")" && /^(?:$|[\s;&|()<>])/u.test(command.slice(state.index + 2, state.index + 3));
+  return state.start !== undefined && /[?*+@!]$/u.test(state.current) && !definesFunction && !isNegatedGroup(state);
+}
+
+function isNegatedGroup(state: ShellTokenizerState): boolean {
   const previous = state.tokens.at(-1);
-  if (previous && !(previous.syntax && (previous.value === "for" || ARITHMETIC_COMMAND_POSITION_TOKENS.has(previous.value)))) return false;
-  const parsed = readBalancedParenthesizedSubcommand(command, state.index + 2);
-  if (!parsed || command[parsed.endIndex + 1] !== ")") return false;
+  return state.current === "!" && (!previous || previous.syntax === true || previous.value === "[[");
+}
+
+function consumeArithmeticCommand(command: string, state: ShellTokenizerState, character: string): boolean {
+  if (state.start !== undefined || character !== "(" || command[state.index + 1] !== "(") return false;
+  const previous = state.tokens.at(-1);
+  const read = readArithmetic(command, state.index, state.nesting + 1);
+  if (!read) return false;
+  if ("error" in read) {
+    state.error = read.error;
+    return true;
+  }
   if (previous?.value === "for") state.tokens.pop();
   const start = previous?.value === "for" ? previous.start : state.index;
-  const end = parsed.endIndex + 2;
-  state.tokens.push({ value: ":", role: "word", start, end: state.index, dynamic: false, arithmeticCarrier: true });
-  state.tokens.push({ value: command.slice(state.index, end), role: "word", start: state.index, end, dynamic: true });
-  state.index = end;
+  state.subcommands.push(...read.subcommands);
+  state.tokens.push(
+    { value: ":", role: "word", start, end: state.index, dynamic: false, arithmeticCarrier: true },
+    { value: command.slice(state.index, read.end), role: "word", start: state.index, end: read.end, dynamic: true },
+  );
+  state.index = read.end;
   return true;
+}
+
+const UNTERMINATED_SUBSTITUTION = "Unterminated shell substitution.";
+
+interface SubstitutionText {
+  readonly subcommands: readonly ShellSubcommand[];
+  readonly end: number;
+}
+
+type SubstitutionRead = SubstitutionText | { readonly error: string };
+
+function substitutionText(text: string, syntax: ShellSubcommand["syntax"], start: number, end: number): SubstitutionText {
+  return { subcommands: text.trim() === "" ? [] : [{ command: text, syntax, start, end }], end };
+}
+
+function readSubstitution(command: string, start: number, nesting: number): SubstitutionRead {
+  const state = shellTokenizer(start + 2, nesting);
+  const progress = { depth: 1, seen: 0 };
+  while (state.index < command.length && !state.error) {
+    if (isBareBracketInBraces(state, command[state.index])) {
+      return { error: "GuardMe cannot tell where a '$(…)' ends when a '${…}' in it holds a bracket outside quotes: bash 3.2 counts that bracket, later versions do not. Put the '${…}' between double quotes." };
+    }
+    advanceShellTokenizer(command, state);
+    const closing = scanSubstitutionTokens(state.tokens, progress);
+    if (!closing) continue;
+    if ("error" in closing) return closing;
+    return substitutionText(command.slice(start + 2, closing.start), command[start] === "$" ? "command substitution" : "process substitution", start, closing.end);
+  }
+  return { error: state.error ?? UNTERMINATED_SUBSTITUTION };
+}
+
+function isBareBracketInBraces(state: ShellTokenizerState, character: string | undefined): boolean {
+  return (character === "(" || character === ")") && state.braces.length > 0 && !state.quote && !state.braces.includes('"');
+}
+
+function scanSubstitutionTokens(tokens: readonly ShellLexeme[], progress: { depth: number; seen: number }): ShellLexeme | { readonly error: string } | undefined {
+  for (; progress.seen < tokens.length; progress.seen += 1) {
+    const token = tokens[progress.seen];
+    if (startsCase(tokens, progress.seen)) return { error: "GuardMe cannot tell where a substitution with a 'case' in it ends. Run the 'case' outside of it." };
+    if (isSyntax(token, "(")) progress.depth += 1;
+    if (isSyntax(token, ")")) progress.depth -= 1;
+    if (progress.depth === 0) return token;
+  }
+  return undefined;
+}
+
+function startsCase(tokens: readonly ShellLexeme[], index: number): boolean {
+  const previous = tokens[index - 1];
+  if (isSyntax(tokens[index], "case")) return !previous || (previous.syntax === true && !LOOP_HEADER_CONTROL_WORDS.has(previous.value));
+  return tokens[index]?.value === "in" && isSyntax(tokens[index - (isSyntax(previous, ";") ? 3 : 2)], "case");
+}
+
+function readBackticks(command: string, start: number, around: ShellQuote | undefined): SubstitutionRead {
+  let end = start + 1;
+  while (end < command.length && command[end] !== "`") end += command[end] === "\\" ? 2 : 1;
+  if (end >= command.length) return { error: UNTERMINATED_SUBSTITUTION };
+  const text = command.slice(start + 1, end).replace(around === '"' ? /\\([$`\\"])/gu : /\\([$`\\])/gu, "$1");
+  return substitutionText(text, "backtick substitution", start, end + 1);
+}
+
+const PROCESS_SUBSTITUTION = /[<>](?:\\\n)*\(/uy;
+
+function readArithmetic(command: string, start: number, nesting: number): SubstitutionRead | undefined {
+  const [open, close, width] = command[start] === "[" ? ["[", "]", 1] as const : ["(", ")", 2] as const;
+  const state = shellTokenizer(start + width, nesting);
+  let depth = 1;
+  while (state.index < command.length && !state.error) {
+    const character = command[state.index];
+    if (character === "'") return { error: "GuardMe does not follow single quotes in arithmetic. Leave them out, or write '( (' for a group." };
+    if (character === open) depth += 1;
+    if (character === close) depth -= 1;
+    if (depth > MAX_SHELL_NESTING) return { error: INSPECTION_LIMIT_REASON };
+    if (depth === 0) return finishArithmetic(command, state, width, close);
+    if (command.startsWith("$[", state.index)) {
+      state.index += 1;
+      continue;
+    }
+    advanceArithmetic(command, state, character === '"');
+  }
+  return { error: state.error ?? UNTERMINATED_SUBSTITUTION };
+}
+
+function finishArithmetic(command: string, state: ShellTokenizerState, width: number, close: string): SubstitutionRead | undefined {
+  const end = state.index + width;
+  if (width === 2 && command[end - 1] !== close) return undefined;
+  const isClear = state.subcommands.every((sub) => isBalanced(command.slice(sub.start, sub.end)));
+  return isClear ? { subcommands: state.subcommands, end } : { error: "GuardMe cannot tell where arithmetic ends when a command in it has a bracket or quote without a partner. Run that command outside of it." };
+}
+
+function advanceArithmetic(command: string, state: ShellTokenizerState, doubleQuotedGroup: boolean): void {
+  state.quote = doubleQuotedGroup ? undefined : '"';
+  state.braces.length = 0;
+  do {
+    PROCESS_SUBSTITUTION.lastIndex = state.index;
+    if (PROCESS_SUBSTITUTION.test(command)) {
+      state.error = "GuardMe does not follow '<(' in arithmetic. Put a space before the '(', or write '( (' for a group.";
+      return;
+    }
+    advanceShellTokenizer(command, state);
+  } while (doubleQuotedGroup && state.index < command.length && !state.error && (state.quote || state.braces.length > 0));
+}
+
+const SPLIT_SIGN = /\$(?:\\\n)+[{(['"$]|[<>](?:\\\n)+\(/uy;
+const COMMAND_BRACE = /\$\{(?:\\\n)*[ \t\n|]/uy;
+
+function unreadStart(command: string, state: ShellTokenizerState, character: string): string | undefined {
+  const isText = state.quote === "'" && state.braces.at(-1) !== '"';
+  if (isText || (character !== "$" && (state.quote || (character !== "<" && character !== ">")))) return undefined;
+  SPLIT_SIGN.lastIndex = COMMAND_BRACE.lastIndex = state.index;
+  if (SPLIT_SIGN.test(command)) return "GuardMe does not follow a line that goes on between '$', '<' or '>' and the bracket, quote or '$' behind it. Join the two lines.";
+  return COMMAND_BRACE.test(command) ? "GuardMe does not follow '${ command; }' of bash 5.3. Write '$(command)'." : undefined;
+}
+
+const AFTER_PROCESS_ID = /(?:\\\n)*([{(['])/uy;
+const UNCLEAR_PAIR_REASON = "GuardMe cannot tell what starts behind '$$' here: between double quotes, inside '${…}' and in the brackets of a word, bash 3.2 reads the '$' before a bracket or quote alone, and later versions read '$$', the process id. Write '\\$\\$' for two '$' signs, or put the process id in a variable first.";
+
+function consumeProcessId(command: string, state: ShellTokenizerState, separates: boolean): void {
+  AFTER_PROCESS_ID.lastIndex = state.index + 2;
+  const start = separates ? undefined : AFTER_PROCESS_ID.exec(command)?.[1];
+  if (start && (start !== "'" || !state.quote)) state.error = UNCLEAR_PAIR_REASON;
+  state.current += "$$";
+  state.index += 2;
+}
+
+const UNCLEAR_BRACE_REASON = "GuardMe cannot tell where this '${…}' ends: bash 3.2 ends it at another place than later versions, for example at a '}' inside a '$(…)' or '$((…))' in it. Put that part in a variable first.";
+
+function compareBraceEnd(command: string, state: ShellTokenizerState): void {
+  const end = oldPairEnd(command, (state.braceStart ?? 0) + 2, "{");
+  if (end === state.index + 1) return;
+  if (state.braces[0] === '"') state.quoteEnd = oldPairEnd(command, end, '"');
+  else state.error = UNCLEAR_BRACE_REASON;
+}
+
+const OLD_CLOSERS: Readonly<Record<string, string>> = { "{": "}", "(": ")", "[": "]" };
+const MAX_OLD_PAIR_NESTING = 200;
+
+function oldPairEnd(command: string, index: number, open: string, escapes = true, nesting = 0): number {
+  if (nesting > MAX_OLD_PAIR_NESTING) return Infinity;
+  const close = OLD_CLOSERS[open] ?? open;
+  let depth = 1;
+  let afterDollar = false;
+  while (index < command.length) {
+    const character = command[index] ?? "";
+    const dollar: boolean = afterDollar;
+    afterDollar = character === "$";
+    if (character === "\\" && escapes) {
+      afterDollar = command[index + 1] === "\n" && dollar;
+      index += 1;
+    } else if (character === "\x01" || character === "\x7f") {
+      afterDollar = dollar;
+    } else if (character === close) {
+      depth -= 1;
+      if (depth === 0) return index + 1;
+    } else if (close !== open && character === open && (open !== "{" || dollar)) {
+      depth += 1;
+    } else if (oldPairStartsNested(open, close, character, dollar)) {
+      index = oldPairEnd(command, index + 1, character, character !== "'" || dollar, nesting + 1);
+      continue;
+    }
+    index += 1;
+  }
+  return Infinity;
+}
+
+function oldPairStartsNested(open: string, close: string, character: string, dollar: boolean): boolean {
+  if (close !== open) return "'\"`".includes(character);
+  return open === '"' && (character === "`" || (dollar && "({[".includes(character)));
+}
+
+function isBalanced(text: string): boolean {
+  let depth = 0;
+  for (const [part] of text.matchAll(/\\.|'[^']*'|"(?:\\.|[^"\\])*"|['"()]/gsu)) {
+    if (part === "(") depth += 1;
+    if (part === ")") depth -= 1;
+    if (depth < 0 || part === "'" || part === '"') return false;
+  }
+  return depth === 0;
 }
 
 function consumeShellOperatorToken(command: string, state: ShellTokenizerState, character: string): boolean {
@@ -1359,6 +1887,11 @@ function consumeShellOperatorToken(command: string, state: ShellTokenizerState, 
     return true;
   }
   if (!";&|()".includes(character)) return false;
+  if (character === "(" && (state.negated > 0 || isNegatedGroup(state))) state.negated += 1;
+  if (character === ")" && state.negated > 0) {
+    state.negated -= 1;
+    if (state.negated === 0 && /^(?:\\\n)*#/u.test(command.slice(start + 1))) state.error = NEGATED_GROUP_REASON;
+  }
   pushShellTokenizerCurrent(state);
   const operator = readShellOperatorToken(command, start);
   state.tokens.push({ value: operator, role: "word", start, end: start + operator.length, dynamic: false, syntax: true });
@@ -1366,7 +1899,7 @@ function consumeShellOperatorToken(command: string, state: ShellTokenizerState, 
   return true;
 }
 
-const FD_LIKE_WORD = /^(?:[0-9]+|\{[a-zA-Z_]\w*\})$/u;
+const FD_LIKE_WORD = /^(?:\d+|\{[a-zA-Z_]\w*\})$/u;
 
 function consumeShellRedirect(command: string, state: ShellTokenizerState): void {
   const start = state.index;
@@ -1397,11 +1930,14 @@ function pushShellTokenizerCurrent(state: ShellTokenizerState): void {
   const value = state.current;
   const syntax = !state.quotedWord && (SHELL_LEADING_CONTROL_WORDS.has(value) || SHELL_COMMAND_POSITION_BOUNDARY_TOKENS.has(value) || SHELL_CLOSING_SEGMENT_BOUNDARY_TOKENS.has(value));
   const dynamic = !syntax && state.dynamic;
+  if (!state.quotedWord && value === "[[" && (state.tokens.length === 0 || state.tokens.at(-1)?.syntax === true)) state.conditional = true;
+  if (!state.quotedWord && value === "]]") state.conditional = false;
   state.tokens.push({
     value, role: "word", start: state.start, end: state.index, dynamic,
     ...(syntax ? { syntax: true } : {}),
     ...(dynamic && !state.otherExpansion && state.substitutionSpans ? { substitutionSpans: state.substitutionSpans } : {}),
     ...(state.processSubstitutionEnd === state.index ? { processSubstitution: true } : {}),
+    ...(state.groupPattern ? { groupPattern: true } : {}),
     ...(dynamic && !state.uncertainWordBoundary ? { singleWord: true } : {}),
   });
   clearShellTokenizerCurrent(state);
@@ -1416,6 +1952,8 @@ function clearShellTokenizerCurrent(state: ShellTokenizerState): void {
   state.substitutionSpans = undefined;
   state.uncertainWordBoundary = undefined;
   state.processSubstitutionEnd = undefined;
+  state.groupPattern = undefined;
+  state.patternStart = undefined;
 }
 
 function wordValues(tokens: readonly ShellWord[]): readonly string[] {
@@ -1510,6 +2048,7 @@ interface InvocationEffects {
   readonly startupReview?: string;
   readonly segmentId: number;
   readonly child: boolean;
+  readonly substitution: boolean;
   readonly checkedSubstitutions?: ReadonlyMap<number, number>;
   readonly pendingArguments: boolean;
   readonly runtimeArguments?: RuntimeArguments;
@@ -1520,12 +2059,11 @@ interface InvocationEffects {
 function classifyInvocation(command: string, unit: ProjectedSegment, effects: InvocationEffects): InvocationClassification {
   const { source, startupReview, segmentId, child, runtimeArguments } = effects;
   const rawCommand = unit.originalText;
-  const copyDestination = runtimeArguments === "append-one" && unit.argv[0] === "cp" && unit.argv[1] === "--" &&
-    unit.argv.length === 3 && !unit.effectiveWords[2]?.dynamic;
-  const context = createSegmentClassificationContext(rawCommand, unit.effectiveWords, source, copyDestination);
+  const copyDestination = hasFixedCopyDestination(unit, runtimeArguments);
+  const context = createSegmentClassificationContext(rawCommand, unit.effectiveWords, source, copyDestination, command);
   const carrier = hasExecutableSegmentContext(context) ? classifyInvocationCarrier(context, effects.splitsCommand) : noExecutableClassification(rawCommand);
   const redirects = redirectClassification(unit, hasExecutableSegmentContext(context));
-  const uncertainWords = child ? uncertainArguments(command, unit, source, carrier.pathAccesses, effects.checkedSubstitutions) : [];
+  const uncertainWords = child ? uncertainArguments(command, unit, source, carrier.pathAccesses, effects) : [];
   const { kinds, blocksInspection } = unresolvedChildInputs(carrier, child ? redirects : undefined, effects, uncertainWords, copyDestination);
   const known = child ? knownChildOperandEffects(carrier, unit.effectiveWords, uncertainWords) : carrier;
   const owned = ownPathEffects(withFindReadScope(known, carrier, uncertainWords), segmentId, 0);
@@ -1536,7 +2074,8 @@ function classifyInvocation(command: string, unit: ProjectedSegment, effects: In
     ...(uncheckedRuntimeOperands ? { uncheckedRuntimeOperands: true as const } : {}) } : classified;
   const denial = childSourceDenial(withInputs, blocksInspection, effects);
   if (denial) return { classification: withPriority(denial) };
-  const reviewReason = startupReview ?? (kinds.length ? RUNTIME_CHILD_REVIEW : undefined);
+  const capabilityReview = !effects.splitsCommand && context.capability?.kind === "review" ? context.capability.reason : undefined;
+  const reviewReason = startupReview ?? capabilityReview ?? (kinds.length ? RUNTIME_CHILD_REVIEW : undefined);
   const review = invocationReview(source, reviewReason, classified.hardDenied);
   const redirectOnlyDanger = redirects?.dangerous && !carrier.dangerous && !carrier.requiresUserDecision && !classified.hardDenied;
   return {
@@ -1545,12 +2084,15 @@ function classifyInvocation(command: string, unit: ProjectedSegment, effects: In
   };
 }
 
+function hasFixedCopyDestination(unit: ProjectedSegment, runtimeArguments: RuntimeArguments | undefined): boolean {
+  const [name, terminator] = unit.argv;
+  return runtimeArguments === "append-one" && name === "cp" && terminator === "--" &&
+    unit.argv.length === 3 && !unit.effectiveWords[2]?.dynamic;
+}
+
 function runtimeOperandsAreOnlyData(unit: ProjectedSegment, runtimeArguments: RuntimeArguments | undefined): boolean {
   if (!unit.directExecutable) return false;
   if (unit.argv[0] === "echo") return true;
-  // In this fixed grep form, -e consumes exactly one pattern regardless of its
-  // bytes. -- ends option parsing, and an absolute literal file keeps the same
-  // identity even for wrappers that change working directory.
   const [name, list, patternFlag, , terminator, path] = unit.argv;
   if (runtimeArguments === "append" || runtimeArguments === "append-one" || unit.argv.length !== 6) return false;
   if (name !== "grep" || list !== "-l" || patternFlag !== "-e" || terminator !== "--" || !path || !isAbsolute(path)) return false;
@@ -1585,20 +2127,32 @@ function ownPathEffects(classified: UnownedClassification, segmentId: number, of
 }
 
 function uncertainArguments(command: string, unit: ProjectedSegment, source: SelectedInspection,
-  paths: readonly UnownedPathEffect[], checked: ReadonlyMap<number, number> | undefined): readonly ProgramWord[] {
-  // An arithmetic carrier's synthetic operand is not an argument passed to an executable.
+  paths: readonly UnownedPathEffect[], { checkedSubstitutions: checked, substitution }: InvocationEffects): readonly ProgramWord[] {
   if (unit.tokens.some(({ arithmeticCarrier }) => arithmeticCarrier)) return [];
   const name = basename(unit.argv[0] ?? "").toLowerCase();
   const templateCarrier = name === "find" || name === "xargs";
   const reviewed = reviewedProgramWords(unit, source);
-  return unit.effectiveWords.filter((word: ShellLexeme) => isUncertainChildWord(word) &&
+  const onlyText = substitution && takesOnlyText(unit);
+  return unit.effectiveWords.filter((word: ProgramWord) => isUncertainChildWord(word) &&
+    !(onlyText && word.runtimeOperand === undefined) &&
     !(templateCarrier && isLiteralRuntimeTemplate(command, word)) &&
     !reviewed.some(({ start, end }) => start === word.start && end === word.end) &&
     !isInspectedSubstitutionArgument(word, paths, checked));
 }
 
+const TEXT_COMMANDS: ReadonlySet<string> = new Set(["basename", "dirname", "echo"]);
+const LOOKUP_COMMANDS: ReadonlySet<string> = new Set(["type", "which"]);
+
+function takesOnlyText(unit: ProjectedSegment): boolean {
+  const [name, first] = unit.effectiveWords;
+  if (!unit.directExecutable || !name || name.dynamic) return false;
+  if (TEXT_COMMANDS.has(name.value) || LOOKUP_COMMANDS.has(name.value)) return true;
+  const isFixed = first !== undefined && !first.dynamic;
+  if (name.value === "printf") return isFixed && first.value !== "-v";
+  return name.value === "command" && isFixed && (first.value === "-v" || first.value === "-V");
+}
+
 function reviewedProgramWords(unit: ProjectedSegment, source: SelectedInspection): readonly ShellWord[] {
-  // Code bound to a known option position retains its existing one-call review.
   if (!("parts" in source) || !source.reviewReason) return [];
   const program = unit.programSource;
   if (program.kind === "shell") return [program.word];
@@ -1609,7 +2163,6 @@ function reviewedProgramWords(unit: ProjectedSegment, source: SelectedInspection
 
 function isInspectedSubstitutionArgument(word: ShellLexeme, paths: readonly UnownedPathEffect[], checked: ReadonlyMap<number, number> | undefined): boolean {
   if (!checked || !word.substitutionSpans?.every(({ start, end }) => checked.get(start) === end)) return false;
-  // Walking substituted commands does not establish a literal pathname for their output.
   return !paths.some((effect) => effectUsesWord(effect, word));
 }
 
@@ -1631,8 +2184,6 @@ function knownChildOperandEffects(classified: UnownedClassification, words: read
 }
 
 function withFindReadScope(known: UnownedClassification, carrier: UnownedClassification, uncertainWords: readonly ProgramWord[]): UnownedClassification {
-  // Record the known read/list scope of find matches alongside literal operands.
-  // Do not invent a matched filename or a mutation target.
   const action = carrier.primaryAction;
   if (uncertainWords.length === 0 || (carrier.kind !== "read" && carrier.commandName !== "ls") ||
     (action !== "read" && action !== "list")) return known;
@@ -1672,11 +2223,28 @@ function classifyInvocationCarrier(context: ExecutableSegmentClassificationConte
   return wrapper ?? classifyPostWrapperSegment(context) ?? genericShellClassification(context);
 }
 
-function createSegmentClassificationContext(rawCommand: string, words: readonly ShellWord[], source: SelectedInspection, runtimeCopyDestination: boolean): SegmentClassificationContext {
+function sedCallOf(words: readonly ShellWord[], sourceText?: string): SedCall {
+  return readSedCall(words.map(({ value, dynamic, start, end }) =>
+    ({ value, dynamic, ...(sourceText !== undefined && end > start ? { raw: sourceText.slice(start, end) } : {}) })));
+}
+
+function sedCapability({ runsInput, unknown }: SedCall): CapabilityVerdict | undefined {
+  if (runsInput) return { kind: "review", reason: SED_RUNS_INPUT_REASON };
+  return unknown ? { kind: "review", reason: SED_UNKNOWN_REASON } : undefined;
+}
+
+function segmentCapability({ commandName = "", effectiveWords }: ExecutableCommandSegment): CapabilityVerdict | undefined {
+  return commandName === "sed" ? sedCapability(sedCallOf(effectiveWords.slice(1))) : commandCapability(commandName, effectiveWords.slice(1));
+}
+
+function createSegmentClassificationContext(rawCommand: string, words: readonly ShellWord[], source: SelectedInspection, runtimeCopyDestination: boolean, sourceText?: string): SegmentClassificationContext {
   const [executable, ...argumentWords] = words;
   const commandName = executable?.value ? basename(executable.value).toLowerCase() : undefined;
   const args = wordValues(argumentWords);
-  const operands = invocationPathOperands(commandName, args, argumentWords);
+  const sed = commandName === "sed" ? sedCallOf(argumentWords, sourceText) : undefined;
+  const operands = sed
+    ? uniqueStrings([...sed.inputs, ...sed.files, ...sed.reads, ...sed.writes]).map((rawPath) => ({ rawPath, word: argumentWords.find(({ value }) => value === rawPath) }))
+    : invocationPathOperands(commandName, args, argumentWords);
   const targetPaths = operands.map(({ rawPath }) => rawPath);
   const credentialAccess = targetPaths.some(isCredentialLikePath);
   const inspectedCode = "parts" in source && !source.shell ? source.parts.map(({ text }) => text) : [];
@@ -1685,11 +2253,11 @@ function createSegmentClassificationContext(rawCommand: string, words: readonly 
     rawCommand, commandName, args, operands, targetPaths, inputRedirectionTargets: [], credentialAccess, inspectedCode, runtimeCopyDestination,
     credentialLiteralAccess: !credentialAccess && (literals.some(containsCredentialLikeLiteral) || inspectedCode.some(containsCredentialLikeLiteral)),
     cloudCliLiteralAccess: inspectedCode.some(runsCloudCliLiteral),
-    envDumpLiteralAccess: inspectedCode.some(containsEnvDumpLiteral),
+    envDumpLiteralAccess: inspectedCode.some((code) => containsEnvDumpLiteral(code, commandName)),
+    ...(sed ? { sed, capability: sedCapability(sed) } : commandName ? { capability: commandCapability(commandName, argumentWords) } : {}),
   };
 }
 
-/** Redirect effects are independent of the command's ordinary operand classification. */
 function redirectClassification(unit: ProjectedSegment, executable: boolean): UnownedClassification | undefined {
   const pathAccesses = invocationFileAccesses(unit.invocation);
   if (!pathAccesses.length) return undefined;
@@ -1715,8 +2283,6 @@ function redirectClassification(unit: ProjectedSegment, executable: boolean): Un
 function invocationFileAccesses(invocation: InvocationWords): readonly PathEffect[] {
   return invocation.redirects.flatMap((redirect) => {
     const effect = redirectEffect(redirect);
-    // The substitution supplies a shell-managed descriptor, not a pathname from argv.
-    // Its command is inspected separately as a process-substitution segment.
     if ("error" in effect || effect.kind !== "file" || redirect.target.processSubstitution) return [];
     const rawPath = redirect.target.value;
     const literalHomePath = isLiteralHomePath(rawPath);
@@ -1796,6 +2362,18 @@ function classifyPreWrapperSegment(context: ExecutableSegmentClassificationConte
       dangerous: true,
       requiresUserDecision: false,
       credentialAccess: true,
+    });
+  }
+  if (context.capability?.kind === "deny") {
+    return segmentClassification(context, {
+      kind: "hard-denied",
+      primaryAction: "shell",
+      risk: "hard-denied",
+      reason: context.capability.reason,
+      matchedPatterns: [`${context.commandName} capability`],
+      hardDenied: true,
+      dangerous: true,
+      requiresUserDecision: false,
     });
   }
   if (context.envDumpLiteralAccess) {
@@ -1899,7 +2477,124 @@ function classifyGuardedSegment(context: ExecutableSegmentClassificationContext)
       credentialAccess: true,
     });
   }
-  return undefined;
+  if (publishesPackage(context.commandName, context.args)) {
+    return segmentClassification(context, {
+      kind: "dangerous",
+      primaryAction: "shell",
+      risk: "dangerous",
+      reason: "Publishes a package to a registry, which cannot be taken back. A run with '--dry-run' publishes nothing.",
+      matchedPatterns: [`${context.commandName} publish`],
+      hardDenied: false,
+      dangerous: true,
+      requiresUserDecision: true,
+    });
+  }
+  const awkOutputs = context.commandName === "awk" ? awkOutputFiles(context.args) : [];
+  if (awkOutputs.length > 0) {
+    return segmentClassification(context, {
+      kind: "read",
+      primaryAction: "read",
+      risk: outsideishTargetPresent(awkOutputs) ? "medium" : "low",
+      reason: "awk writes the files its program names.",
+      matchedPatterns: ["awk"],
+      hardDenied: false,
+      dangerous: false,
+      requiresUserDecision: false,
+      pathAccesses: [
+        ...operandEffects(context.operands.filter(({ rawPath }) => !awkOutputs.includes(rawPath)), "read"),
+        ...awkOutputs.map((rawPath) => ({ rawPath, action: "write" as const })),
+        ...pathAccessesForAction(context.inputRedirectionTargets, "read"),
+      ],
+    });
+  }
+  const archive = ARCHIVE_TOOLS.has(context.commandName) ? archiveCall(context.commandName, context.args) : undefined;
+  if (archive) {
+    return archiveClassification(context, archive);
+  }
+  const effects = utilityEffects(context.commandName, context.args);
+  return effects?.length ? utilityClassification(context, effects) : undefined;
+}
+
+const ARCHIVE_TOOLS: ReadonlySet<string> = new Set(["tar", "gtar", "bsdtar", "unzip", "zipinfo", "zip", "7z", "7za", "7zr", "7zz", "jar", "cpio", "pax", "ditto", "unrar", "unar", "busybox", "toybox"]);
+
+function archiveClassification(context: ExecutableSegmentClassificationContext, call: ArchiveCall): UnownedClassification {
+  const read = (rawPath: string): PathEffect => ({ rawPath, action: "read" });
+  const write = (rawPath: string): PathEffect => ({ rawPath, action: "write" });
+  const inFolder = (name: string) => call.folder === undefined || name.startsWith("/") ? name : `${stripTrailingSlashes(call.folder)}/${name}`;
+  const archive = call.archive === undefined || (call.kind !== "create" && /[*?[]/u.test(call.archive)) ? [] : [call.archive];
+  const picks = call.patternPicks ? [] : call.picks.map(inFolder);
+  const plan: TreePlan = { kind: "archive", followsLinks: call.followsLinks, ...(call.excludes.length > 0 ? { excludes: call.excludes } : {}) };
+  const inputAction = call.moves ? "move" as const : "read" as const;
+  const effects: readonly PathEffect[] = call.kind === "create"
+    ? [...archive.map(write), ...call.inputs.map((rawPath) => ({ rawPath, action: inputAction, ...(call.recursive ? { tree: plan } : {}) }))]
+    : call.kind === "list" ? archive.map(read)
+    : [...archive.map(read), ...(call.folder === undefined || call.toStdout ? [] : [write(call.folder)]), ...picks.map(call.toStdout ? read : write)];
+  const written = effects.filter(({ action }) => action !== "read").map(({ rawPath }) => rawPath);
+  const primaryAction = written.length > 0 || call.kind !== "list" && !call.toStdout ? "write" : "read";
+  const dangerous = context.credentialAccess || isOutsideishMutation(written);
+  return segmentClassification(context, {
+    kind: primaryAction,
+    primaryAction,
+    risk: context.credentialAccess ? "dangerous" : written.length > 0 ? mutationRisk(written) : "low",
+    reason: `${context.commandName} archives or extracts file operands.`,
+    matchedPatterns: [context.commandName],
+    hardDenied: false,
+    dangerous,
+    requiresUserDecision: dangerous,
+    credentialAccess: context.credentialAccess,
+    targetPaths: uniqueStrings(effects.map(({ rawPath }) => rawPath)),
+    pathAccesses: [...effects, ...pathAccessesForAction(context.inputRedirectionTargets, "read")],
+  });
+}
+
+function editsInPlace(args: readonly string[]): boolean {
+  return args.some((arg) => arg === "--in-place" || arg.startsWith("--in-place=") || /^-[A-Za-z]*i/u.test(arg));
+}
+
+function sedClassification(context: ExecutableSegmentClassificationContext, sed: SedCall): UnownedClassification {
+  const inPlace = editsInPlace(context.args);
+  const named = new Set([...sed.reads, ...sed.writes]);
+  const worked = context.operands.filter(({ rawPath }) => sed.inputs.includes(rawPath) && !named.has(rawPath));
+  const edited = inPlace ? worked.map(({ rawPath }) => rawPath) : [];
+  const action = inPlace ? "edit" : "read";
+  return segmentClassification(context, {
+    kind: action,
+    primaryAction: action,
+    risk: inPlace ? mutationRisk(edited) : "low",
+    reason: inPlace ? "In-place sed edit detected." : "sed reads or writes the files its script names.",
+    matchedPatterns: inPlace ? ["sed -i"] : ["sed"],
+    hardDenied: false,
+    dangerous: isOutsideishMutation(edited),
+    requiresUserDecision: isOutsideishMutation(edited),
+    pathAccesses: [
+      ...operandEffects(worked, action),
+      ...[...sed.files, ...sed.reads].map((rawPath) => ({ rawPath, action: "read" as const })),
+      ...sed.writes.map((rawPath) => ({ rawPath, action: "write" as const })),
+      ...pathAccessesForAction(context.inputRedirectionTargets, "read"),
+    ],
+  });
+}
+
+const PUBLISHERS: ReadonlySet<string> = new Set(["npm", "pnpm", "yarn", "bun", "cargo"]);
+
+function publishesPackage(commandName: string, args: readonly string[]): boolean {
+  if (!PUBLISHERS.has(commandName) || args.some((arg) => arg === "--dry-run" || arg === "-n" || arg === "--help" || arg === "-h")) return false;
+  const words = args.filter((arg) => !arg.startsWith("-"));
+  return words[0] === "publish" || (commandName === "yarn" && words[0] === "npm" && words[1] === "publish");
+}
+
+function utilityClassification(context: ExecutableSegmentClassificationContext, effects: readonly UtilityAccess[]): UnownedClassification {
+  return segmentClassification(context, {
+    kind: "shell",
+    primaryAction: "shell",
+    risk: outsideishTargetPresent(context.targetPaths) ? "medium" : "low",
+    reason: `${context.commandName} changes or reads the files it names.`,
+    matchedPatterns: [context.commandName],
+    hardDenied: false,
+    dangerous: false,
+    requiresUserDecision: false,
+    pathAccesses: [...effects.map(({ rawPath, action }) => ({ rawPath, action })), ...pathAccessesForAction(context.inputRedirectionTargets, "read")],
+  });
 }
 
 function curlClassification(context: ExecutableSegmentClassificationContext): UnownedClassification {
@@ -1944,12 +2639,11 @@ function classifyMutationSegment(context: ExecutableSegmentClassificationContext
 }
 
 function classifyFilesystemMutationCommand(context: ExecutableSegmentClassificationContext): UnownedClassification | undefined {
-  // rsync without --delete (handled above) copies like cp: sources are read, the last operand is written.
   if (COPY_COMMANDS.has(context.commandName) || context.commandName === "rsync") {
     return copyClassification(context);
   }
   if (ARCHIVE_COMMANDS.has(context.commandName)) {
-    return filesystemMutationClassification(context, "write", `${context.commandName} archives or extracts file operands.`, [context.commandName]);
+    return packedFileClassification(context) ?? filesystemMutationClassification(context, "write", `${context.commandName} archives or extracts file operands.`, [context.commandName]);
   }
   if (WRITE_COMMANDS.has(context.commandName)) {
     return filesystemMutationClassification(context, "write", `${context.commandName} writes filesystem paths.`, [context.commandName]);
@@ -1957,22 +2651,75 @@ function classifyFilesystemMutationCommand(context: ExecutableSegmentClassificat
   if (METADATA_EDIT_COMMANDS.has(context.commandName)) {
     return filesystemMutationClassification(context, "edit", `${context.commandName} mutates filesystem metadata.`, [context.commandName]);
   }
-  if (context.commandName === "sed" && context.args.some((arg) => arg === "-i" || arg.startsWith("-i"))) {
-    return segmentClassification(context, {
-      kind: "edit",
-      primaryAction: "edit",
-      risk: mutationRisk(context.targetPaths),
-      reason: "In-place sed edit detected.",
-      matchedPatterns: ["sed -i"],
-      hardDenied: false,
-      dangerous: isOutsideishMutation(context.targetPaths),
-      requiresUserDecision: isOutsideishMutation(context.targetPaths),
-    });
+  if (context.sed && (editsInPlace(context.args) || context.sed.reads.length > 0 || context.sed.writes.length > 0)) {
+    return sedClassification(context, context.sed);
   }
   if (context.commandName === "tee") {
     return filesystemMutationClassification(context, "write", "tee writes to file operands.", ["tee"]);
   }
   return undefined;
+}
+
+const PACKERS: Readonly<Record<string, { readonly unpacks: boolean; readonly suffix: string; readonly known: RegExp; readonly values: string }>> = {
+  gzip: { unpacks: false, suffix: ".gz", known: /(?:\.gz|-gz|\.z|-z|_z|\.Z)$/u, values: "S" },
+  gunzip: { unpacks: true, suffix: ".gz", known: /(?:\.gz|-gz|\.z|-z|_z|\.Z)$/u, values: "S" },
+  xz: { unpacks: false, suffix: ".xz", known: /\.(?:xz|lzma)$/u, values: "STMFC" },
+  unxz: { unpacks: true, suffix: ".xz", known: /\.(?:xz|lzma)$/u, values: "STMFC" },
+  bzip2: { unpacks: false, suffix: ".bz2", known: /\.(?:bz2|bz)$/u, values: "" },
+  bunzip2: { unpacks: true, suffix: ".bz2", known: /\.(?:bz2|bz)$/u, values: "" },
+};
+const PACKED_TAR = /\.(?:tgz|taz|txz|tlz|tbz2?|tz2)$/u;
+
+function packedFileClassification(context: ExecutableSegmentClassificationContext): UnownedClassification | undefined {
+  const tool = PACKERS[context.commandName];
+  if (!tool) return undefined;
+  let unpacks = tool.unpacks;
+  let printsOnly = false;
+  let suffix: string | undefined;
+  const names: string[] = [];
+  for (let index = 0; index < context.args.length; index += 1) {
+    const word = context.args[index] ?? "";
+    if (word.startsWith("--")) {
+      const [option, value] = word.split("=", 2);
+      if (option === "--decompress" || option === "--uncompress") unpacks = true;
+      else if (option === "--stdout" || option === "--to-stdout" || option === "--test" || option === "--list") printsOnly = true;
+      else if (option === "--suffix") suffix = value ?? context.args[++index];
+    } else if (word.startsWith("-") && word.length > 1) {
+      for (let at = 1; at < word.length; at += 1) {
+        const letter = word[at] ?? "";
+        if (letter === "d") unpacks = true;
+        else if (letter === "c" || letter === "t" || letter === "l") printsOnly = true;
+        if (!tool.values.includes(letter)) continue;
+        const value = word.slice(at + 1) || context.args[++index];
+        if (letter === "S") suffix = value;
+        break;
+      }
+    } else {
+      names.push(word);
+    }
+  }
+  const unpackedName = (name: string) => {
+    if (suffix !== undefined) return suffix !== "" && name.endsWith(suffix) ? name.slice(0, -suffix.length) : undefined;
+    if (PACKED_TAR.test(name)) return name.replace(PACKED_TAR, ".tar");
+    return tool.known.test(name) ? name.replace(tool.known, "") : undefined;
+  };
+  const made = printsOnly ? [] : names.flatMap((name) => (unpacks ? unpackedName(name) : `${name}${suffix ?? tool.suffix}`) ?? []);
+  const action = printsOnly ? "read" as const : "write" as const;
+  const written = printsOnly ? [] : [...names, ...made];
+  const dangerous = context.credentialAccess || isOutsideishMutation(written);
+  return segmentClassification(context, {
+    kind: action,
+    primaryAction: action,
+    risk: context.credentialAccess ? "dangerous" : printsOnly ? "low" : mutationRisk(written),
+    reason: `${context.commandName} archives or extracts file operands.`,
+    matchedPatterns: [context.commandName],
+    hardDenied: false,
+    dangerous,
+    requiresUserDecision: dangerous,
+    credentialAccess: context.credentialAccess,
+    targetPaths: uniqueStrings([...names, ...made]),
+    pathAccesses: [...pathAccessesForAction(uniqueStrings([...names, ...made]), action), ...pathAccessesForAction(context.inputRedirectionTargets, "read")],
+  });
 }
 
 function rmCommandClassification(context: ExecutableSegmentClassificationContext): UnownedClassification {
@@ -2006,6 +2753,9 @@ function rmCommandClassification(context: ExecutableSegmentClassificationContext
 function moveOrRenameClassification(context: ExecutableSegmentClassificationContext): UnownedClassification {
   const primaryAction: PolicyAction = context.commandName === "rename" || looksLikeRename(context.targetPaths) ? "rename" : "move";
   const actionLabel = primaryAction === "rename" ? "Rename" : "Move";
+  const { sources, destination, mode } = context.commandName === "mv" && !context.runtimeCopyDestination ? copyCall("mv", context.args) : { sources: [], destination: undefined, mode: "auto" as const };
+  const moved = new Set(destination === undefined ? [] : sources);
+  const plan: TreePlan | undefined = destination === undefined ? undefined : { kind: "copy", destination, mode, followsLinks: false, wholeFolders: true, links: "kept" };
   return segmentClassification(context, {
     kind: primaryAction,
     primaryAction,
@@ -2015,15 +2765,55 @@ function moveOrRenameClassification(context: ExecutableSegmentClassificationCont
     hardDenied: false,
     dangerous: isOutsideishMutation(context.targetPaths),
     requiresUserDecision: isOutsideishMutation(context.targetPaths),
+    pathAccesses: [
+      ...context.operands.map((operand) => ({ ...operand, action: primaryAction, ...(plan && moved.has(operand.rawPath) ? { tree: plan } : {}) })),
+      ...pathAccessesForAction(context.inputRedirectionTargets, "read"),
+    ],
   });
 }
 
-// `cp a b dest` reads a and b and writes only dest, so a source outside the
-// project is a system read, not an outside write. `-t DIR` moves the
-// destination to the front; that form keeps the conservative all-write view.
 function copyClassification(context: ExecutableSegmentClassificationContext): UnownedClassification {
   const reason = `${context.commandName} copies file operands.`;
   const { operands, runtimeCopyDestination } = context;
+  const call = runtimeCopyDestination ? undefined : context.commandName === "rsync" ? rsyncCall(context.args) : context.commandName === "cp" ? copyCall("cp", context.args) : undefined;
+  if (call?.destination !== undefined && call.sources.length > 0) {
+    const { destination } = call;
+    const plan: TreePlan = {
+      kind: "copy", destination, mode: call.mode, followsLinks: call.followsLinks, wholeFolders: call.recursive,
+      trailingSlash: context.commandName === "rsync" ? "contents" : "either",
+      ...(call.keepsPath ? { keepsPath: true } : {}),
+      ...(call.excludes.length > 0 ? { excludes: call.excludes } : {}),
+      ...(call.links ? { links: call.links } : {}),
+    };
+    const written = [destination, ...call.writes];
+    const last = operands.filter(({ rawPath }) => rawPath === destination).at(-1);
+    const named: UnownedPathEffect[] = [];
+    for (const operand of operands) {
+      const { rawPath } = operand;
+      if (operand === last || call.writes.includes(rawPath)) named.push({ ...operand, action: "write" });
+      else if (call.sources.includes(rawPath)) {
+        named.push({ ...operand, action: "read", tree: plan });
+        if (call.hardLinks) named.push({ ...operand, action: "write", ...(call.recursive ? { tree: { kind: "archive" as const } } : {}) });
+      } else if (call.reads.includes(rawPath)) named.push({ ...operand, action: "read" });
+    }
+    const unnamed = (paths: readonly string[], action: "read" | "write") => paths.filter((rawPath) => !named.some((effect) => effect.rawPath === rawPath && effect.action === action)).map((rawPath) => ({ rawPath, action }));
+    const linked = (call.linkedFolders ?? []).map((rawPath) => ({ rawPath, action: "write" as const, tree: { kind: "archive" as const } }));
+    const effects: readonly UnownedPathEffect[] = [...named, ...unnamed(call.reads, "read"), ...unnamed(written, "write"), ...linked];
+    const unsafe = context.credentialAccess || isOutsideishMutation(written);
+    return segmentClassification(context, {
+      kind: "write",
+      primaryAction: "write",
+      risk: context.credentialAccess ? "dangerous" : mutationRisk(written),
+      reason,
+      matchedPatterns: [context.commandName],
+      hardDenied: false,
+      dangerous: unsafe,
+      requiresUserDecision: unsafe,
+      credentialAccess: context.credentialAccess,
+      targetPaths: uniqueStrings(effects.map(({ rawPath }) => rawPath)),
+      pathAccesses: [...effects, ...pathAccessesForAction(context.inputRedirectionTargets, "read")],
+    });
+  }
   const destination = runtimeCopyDestination ? undefined : operands.at(-1);
   const targetDirectoryOption = context.args.some((arg) => arg === "-t" || arg.startsWith("--target-directory") || /^-[A-Za-z]*t/u.test(arg));
   if (!runtimeCopyDestination && (targetDirectoryOption || destination === undefined || operands.length < 2)) {
@@ -2269,7 +3059,6 @@ function addEffectiveDenySpellings(candidates: (string | undefined)[], values: r
 function renderedInvocation(unit: ProjectedSegment, sourceKind: CommandSegmentSourceKind): string {
   const arithmeticIndex = unit.tokens.findIndex((token) => token.arithmeticCarrier);
   const tokens = unit.tokens.slice(Math.max(0, arithmeticIndex));
-  // Keep the legacy find display spelling. argv and deny candidates still retain placeholders.
   const displayed = sourceKind === "find-exec" ? tokens.filter(({ value }) => value !== "{}" && value !== "{}+") : tokens;
   return displayed.map((token) => token.role === "redirect" || token.syntax ? token.value : joinTokensAsRuleCommand([token.value])).join(" ");
 }
@@ -2288,7 +3077,6 @@ function segmentGrantCandidates(command: string, unit: ProjectedSegment): readon
 }
 
 function wildcardOnlyCandidate(command: string, unit: ProjectedSegment, normalizedText: string): string | undefined {
-  // Existing rules can match these derived statements, but not as submitted exact commands.
   if (unit.expandedFunction || unit.tokens.some((token) => token.arithmeticCarrier)) return unit.hasDocument ? undefined : normalizedText;
   const literalSpelling = literalWildcardSpelling(command, unit);
   if (literalSpelling || unit.hasDocument || unit.invocation.redirects.length) return literalSpelling;
@@ -2296,15 +3084,13 @@ function wildcardOnlyCandidate(command: string, unit: ProjectedSegment, normaliz
   if (!effective?.dynamic) return undefined;
   const { words } = unit.invocation;
   const submitted = words[skipLeadingEnvAssignments(wordValues(words), 0)];
-  if (!submitted || effective.start !== submitted.start) return undefined;
+  if (effective.start !== submitted?.start) return undefined;
   if (effective.value === submitted.value) return undefined;
   const spelling = command.slice(submitted.start, submitted.end);
   if (spelling !== `"${submitted.value}"`) return undefined;
-  // The legacy quoted lookup has a known command name, but is not exact grant material.
   return effective.value + command.slice(submitted.end, unit.tokens.at(-1)?.end);
 }
 
-/** Compatibility spellings never become exact grants or change the submitted argument bytes. */
 function literalWildcardSpelling(command: string, unit: ProjectedSegment): string | undefined {
   const [executable] = unit.effectiveWords;
   if (!executable || (executable.dynamic && !isLiteralHomeExecutable(command, executable))) return undefined;
@@ -2329,12 +3115,9 @@ function leadingRedirectSpelling(command: string, unit: ProjectedSegment, index:
   if (!unit.directExecutable || unit.hasDocument || prefix[0]?.role !== "redirect") return undefined;
   const redirects = unit.invocation.redirects.filter(({ target }) => target.end <= start);
   if (!redirects.every(staticFileRedirect)) return undefined;
-  // Match a wildcard command family without omitting or reordering the checked redirect effects.
   return ` ${sourceSpelling(command, prefix, true)}`;
 }
 
-// Ordinary application labels, not startup settings for the supported interpreters.
-// An unrecognized name is not evidence that the interpreter or its dependencies ignore it.
 const BENIGN_DOCUMENT_ASSIGNMENTS: ReadonlySet<string> = new Set(["A", "B", "C", "D", "FOO", "BAR", "LABEL"]);
 
 function documentStartupReview(command: string, unit: ProjectedSegment): string | undefined {
@@ -2364,7 +3147,6 @@ function inspectedDocumentSpelling(unit: ProjectedSegment): string | undefined {
   if (!executable || executable.dynamic || !unit.prefixPositions.slice(0, 2).some((index) => words[index] === executable)) return undefined;
   const index = unit.tokens.indexOf(executable);
   if (index <= 0 || unit.tokens.slice(0, index).some(({ role }) => role === "redirect")) return undefined;
-  // Retain every document byte for restrictions and wildcard-only grants; never use this spelling for exact grants.
   return unit.originalText.slice(executable.start - unit.originalStart);
 }
 
@@ -2375,7 +3157,6 @@ function isLiteralHomePath(value: string): boolean {
 function isLiteralHomeExecutable(command: string, executable: ShellWord): boolean {
   if (!command.startsWith("~/", executable.start)) return false;
   if (isLiteralHomePath(executable.value)) return true;
-  // Punctuation in a quoted/escaped directory can be literal even when the decoded spelling looks dynamic.
   const path = lexShellCommand(command.slice(executable.start + 1, executable.end), {});
   return !("error" in path) && path.tokens.length === 1 && path.tokens[0]?.dynamic === false;
 }
@@ -2402,7 +3183,6 @@ function addGrantSpelling(candidates: string[], command: string, unit: Projected
 
 function outputGrantSpelling(command: string, unit: ProjectedSegment): string | undefined {
   if (unit.expandedFunction || unit.hasDocument || unit.argv.length === 0 || !unit.invocation.redirects.length) return undefined;
-  // A descriptor effect that could observe or change stdin is not output-only.
   if (unit.invocation.redirects.some((redirect) => mayObserveOtherRedirects(redirect.operator, redirect.target))) return undefined;
   const kept: ShellLexeme[] = [];
   for (let index = 0; index < unit.tokens.length; index += 1) {
@@ -2445,7 +3225,6 @@ function sourceSpelling(command: string, tokens: readonly ShellWord[], spaceRedi
   return spelling.trim();
 }
 
-/** Collapse horizontal gaps between lexemes without changing quoted words or program bytes. */
 export function commandSeparatorSpelling(command: string): string {
   if (!/ {2}|\t/u.test(command)) return command.trim();
   const inputs: HeredocInput[] = [];
@@ -2473,8 +3252,6 @@ function joinTokensAsRuleCommand(tokens: readonly string[]): string | undefined 
     : undefined;
 }
 
-// Analysis text is tokenized again (including shell -c bodies). Keep actual
-// line breaks rather than turning them into the two JSON characters `\n`.
 export function quoteCommandToken(token: string): string {
   if (!tokenNeedsShellQuoting(token)) return token;
   const escaped = token.replace(/[\\"]/gu, String.raw`\$&`);
@@ -2566,206 +3343,45 @@ function splitCommandSegments(tokens: readonly ShellLexeme[]): readonly LexicalS
   const segments: LexicalSegment[] = [];
   let current: ShellLexeme[] = [];
   let piped = false;
+  let chained: true | undefined = true;
+  let inOrder: true | undefined = true;
+  let afterAnd: true | undefined;
   for (const token of tokens) {
-    const boundary = token.syntax && isShellSegmentBoundaryToken(token.value, current.length === 0);
+    if (interruptedShellOrder(token, /^(?:until|while)$/u)) chained = undefined;
+    if (interruptedShellOrder(token, /^(?:for|select|until|while)$/u)) inOrder = undefined;
+    const isBody = token.syntax === true && startsBody(current, token.value);
+    const boundary = isBody || (token.syntax && isShellSegmentBoundaryToken(token.value, current.length === 0));
     if (!boundary) {
       current.push(token);
       continue;
     }
     if (current.length) {
-      segments.push({ tokens: current, piped });
+      segments.push({ tokens: current, piped, chained, inOrder, afterAnd });
       current = [];
       piped = false;
     }
-    if (SHELL_HARD_SEGMENT_BOUNDARY_TOKENS.has(token.value)) piped = token.value === "|" || token.value === "|&";
+    piped = pipelineFlagAfterBoundary(token.value, piped);
+    if (isBody || !["&&", "(", "{"].includes(token.value)) chained = undefined;
+    afterAnd = !isBody && token.value === "&&" ? true : undefined;
   }
-  if (current.length) segments.push({ tokens: current, piped });
+  if (current.length) segments.push({ tokens: current, piped, chained, inOrder, afterAnd });
   return segments;
 }
 
-function extractExecutableShellSubcommands(command: string, bodies: NonNullable<PreparedHeredocs["bodies"]>): readonly ShellSubcommand[] {
-  const state: ShellSubcommandScanState = { subcommands: [], escaped: false, index: 0 };
-  const bodyEnds = new Map(bodies.map(({ start, end }) => [start, end]));
-  while (state.index < command.length) {
-    const afterBody = bodyEnds.get(state.index);
-    if (afterBody === undefined) advanceShellSubcommandScanner(command, state);
-    else state.index = afterBody;
-  }
-  return state.subcommands;
+function pipelineFlagAfterBoundary(token: string, piped: boolean): boolean {
+  return SHELL_HARD_SEGMENT_BOUNDARY_TOKENS.has(token) ? token === "|" || token === "|&" : piped;
 }
 
-function advanceShellSubcommandScanner(command: string, state: ShellSubcommandScanState): void {
-  const character = command[state.index] ?? "";
-  if (consumeSubcommandEscapedCharacter(state)) {
-    return;
-  }
-  if (consumeSubcommandEscapeStart(state, character)) {
-    return;
-  }
-  if (consumeBacktickSubcommand(command, state, character)) {
-    return;
-  }
-  if (consumeSubcommandQuoteBoundary(state, character)) {
-    return;
-  }
-  if (state.quote === "'") {
-    state.index += 1;
-    return;
-  }
-  if (consumeCommandSubstitution(command, state, character)) {
-    return;
-  }
-  if (consumeProcessSubstitution(command, state, character)) {
-    return;
-  }
-  state.index += 1;
+function interruptedShellOrder(token: ShellLexeme, loopHeaders: RegExp): boolean {
+  return token.startsFunction === true || (token.syntax === true && loopHeaders.test(token.value));
 }
 
-function consumeSubcommandEscapedCharacter(state: ShellSubcommandScanState): boolean {
-  if (!state.escaped) {
-    return false;
-  }
-  state.escaped = false;
-  state.index += 1;
-  return true;
-}
-
-function consumeSubcommandEscapeStart(state: ShellSubcommandScanState, character: string): boolean {
-  if (character !== "\\" || state.quote === "'") {
-    return false;
-  }
-  state.escaped = true;
-  state.index += 1;
-  return true;
-}
-
-function consumeBacktickSubcommand(command: string, state: ShellSubcommandScanState, character: string): boolean {
-  if (state.quote === "'" || character !== "`") {
-    return false;
-  }
-  const parsed = readBacktickSubcommand(command, state.index + 1);
-  advanceSubcommandScanFromParsed(state, parsed, "backtick substitution");
-  return true;
-}
-
-function consumeSubcommandQuoteBoundary(state: ShellSubcommandScanState, character: string): boolean {
-  if (isShellQuote(character) && !state.quote) {
-    state.quote = character;
-    state.index += 1;
-    return true;
-  }
-  if (character === state.quote) {
-    state.quote = undefined;
-    state.index += 1;
-    return true;
-  }
-  return false;
-}
-
-function consumeCommandSubstitution(command: string, state: ShellSubcommandScanState, character: string): boolean {
-  if (character !== "$" || command[state.index + 1] !== "(" || command[state.index + 2] === "(") {
-    return false;
-  }
-  const parsed = readBalancedParenthesizedSubcommand(command, state.index + 2);
-  advanceSubcommandScanFromParsed(state, parsed, "command substitution");
-  return true;
-}
-
-function consumeProcessSubstitution(command: string, state: ShellSubcommandScanState, character: string): boolean {
-  if (state.quote || (character !== "<" && character !== ">") || command[state.index + 1] !== "(") {
-    return false;
-  }
-  const parsed = readBalancedParenthesizedSubcommand(command, state.index + 2);
-  advanceSubcommandScanFromParsed(state, parsed, "process substitution");
-  return true;
-}
-
-function advanceSubcommandScanFromParsed(
-  state: ShellSubcommandScanState,
-  parsed: { readonly command: string; readonly endIndex: number } | undefined,
-  syntax: ShellSubcommand["syntax"],
-): void {
-  if (!parsed) {
-    state.index += 1;
-    return;
-  }
-  const end = parsed.endIndex + 1;
-  if (parsed.command.trim() !== "") state.subcommands.push({ command: parsed.command, syntax, start: state.index, end });
-  state.index = end;
-}
-
-function readBalancedParenthesizedSubcommand(
-  command: string,
-  startIndex: number,
-): { readonly command: string; readonly endIndex: number } | undefined {
-  const state: BalancedParenthesisScanState = { depth: 1, escaped: false, index: startIndex };
-  while (state.index < command.length) {
-    if (scanBalancedParenthesisCharacter(command, state)) {
-      return { command: command.slice(startIndex, state.index), endIndex: state.index };
-    }
-    state.index += 1;
-  }
-  return undefined;
-}
-
-function scanBalancedParenthesisCharacter(command: string, state: BalancedParenthesisScanState): boolean {
-  const character = command[state.index] ?? "";
-  if (state.escaped) {
-    state.escaped = false;
-    return false;
-  }
-  if (character === "\\" && state.quote !== "'") {
-    state.escaped = true;
-    return false;
-  }
-  if (consumeBalancedParenthesisQuoteBoundary(state, character) || state.quote) {
-    return false;
-  }
-  if (character === "(") {
-    state.depth += 1;
-    return false;
-  }
-  if (character !== ")") {
-    return false;
-  }
-  state.depth -= 1;
-  return state.depth === 0;
-}
-
-function consumeBalancedParenthesisQuoteBoundary(state: BalancedParenthesisScanState, character: string): boolean {
-  if (isShellQuote(character) && !state.quote) {
-    state.quote = character;
-    return true;
-  }
-  if (character === state.quote) {
-    state.quote = undefined;
-    return true;
-  }
-  return false;
-}
-
-function readBacktickSubcommand(
-  command: string,
-  startIndex: number,
-): { readonly command: string; readonly endIndex: number } | undefined {
-  let escaped = false;
-
-  for (let index = startIndex; index < command.length; index += 1) {
-    const character = command[index];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (character === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (character === "`") {
-      return { command: command.slice(startIndex, index), endIndex: index };
-    }
-  }
-
-  return undefined;
+function startsBody(header: readonly ShellLexeme[], token: string): boolean {
+  const words = header.filter(({ value }) => value !== "time" && value !== "-p" && value !== "--");
+  const controls = leadingControlCount(words);
+  const isTest = words[controls]?.value === "[[" && words.at(-1)?.value === "]]";
+  if (isTest || header.at(-2)?.arithmeticCarrier) return SHELL_COMMAND_POSITION_BOUNDARY_TOKENS.has(token);
+  return token === "do" && controls === words.length && /^(?:for|select)$/u.test(words.at(-2)?.value ?? "");
 }
 
 function unwrapExecutable(words: readonly ShellWord[], leading: number): UnwrappedExecutable {
@@ -2796,7 +3412,6 @@ function indexAfterPrefix(words: readonly ShellWord[], values: readonly string[]
       return { index, innerCommand: { program: operand.value.slice(env.split.offset), following: words.slice(env.index), dynamic: operand.dynamic } };
     }
     if (env.index < words.length) return { nextIndex: env.index };
-    // `env` without a wrapped command prints the process environment.
     return { index };
   }
   return isPrefixWrapper(values, index) ? { nextIndex: skipPrefixWrapper(name, values, index + 1) } : { index };
@@ -2839,11 +3454,6 @@ export function localScriptExecutionFromSegment({ argv, programSource: source, s
   return undefined;
 }
 
-// The generated Gradle and Maven wrappers only locate Java and start the build
-// tool, which runs the project's build files exactly like `gradle *` and
-// `mvn *` (allowed without inspection); their own boilerplate (symlink loops,
-// JAVA_HOME probes) would otherwise block every Android and Java build. Only a
-// project-relative wrapper qualifies; the segment still needs its allow rule.
 const PROJECT_BUILD_WRAPPERS = new Set(["gradlew", "mvnw"]);
 
 function isProjectBuildWrapper(commandToken: string): boolean {
@@ -3040,7 +3650,6 @@ function selectNodeProgram(args: readonly ShellWord[], options: RunnerOptions): 
 }
 
 function isNodeTestPattern(word: ShellWord, selection: NodeProgramSelection): boolean {
-  // The test runner already expands and inspects file patterns; an unknown variable does not identify a pattern.
   return selection.mode?.kind === "other" && selection.mode.option === "--test" && !selection.packageScript &&
     selection.evalWords.length === 0 && /[*?[]/u.test(word.value) && !/[$`]/u.test(word.value) && !word.processSubstitution;
 }
@@ -3057,7 +3666,6 @@ function selectNodeOption(args: readonly ShellWord[], index: number, word: Shell
   const arg = word.value;
   const inline = inlineOptionOperand(options.inline, args, index, word) ?? nodePrintOperand(args, index, arg);
   if (inline) {
-    // Print is a switch when followed by another option; an adjacent non-option is its implicit eval operand.
     if (inline.nextIndex === index + 1 && !inline.word && !word.dynamic) return { nextIndex: index + 1 };
     const source = requiredProgramWord("inline", inline.word);
     if (source.kind !== "inline") return { source };
@@ -3080,7 +3688,6 @@ function nodePrintOperand(args: readonly ShellWord[], index: number, arg: string
   if (arg !== "-p" && arg !== "--print") return undefined;
   const next = args[index + 1];
   if (!next || next.value.startsWith("-")) return { word: undefined, nextIndex: index + 1 };
-  // Unlike an explicit eval operand, a print operand that expands into an option can change program selection.
   return { word: next.dynamic ? { ...next, singleWord: undefined } : next, nextIndex: index + 2 };
 }
 
@@ -3116,14 +3723,12 @@ function optionArityResult(options: RunnerOptions, args: readonly ShellWord[], i
   const arity = runnerOptionArity(arg, options);
   if (arity === 1) {
     const value: ProgramWord | undefined = args[index + 1];
-    // Node's title is data, not a file or another executable source. A quoted scalar takes one slot.
     const knownWidth = value && (!value.dynamic || (arg === "--title" && value.singleWord));
     return knownWidth ? { nextIndex: index + 2 } : { source: uncertainProgram() };
   }
   if (arity === 0) return word.dynamic && !arg.includes("=") ? { source: uncertainProgram() } : { nextIndex: index + 1 };
   if (arg === "-" || !arg.startsWith("-")) return { source: interpreterPositional(word) };
   if (word.dynamic) return { source: uncertainProgram() };
-  // Literal long options default to switches; explicit arities above take precedence.
   if (/^--[a-z0-9][\w-]*(?:=.*)?$/isu.test(arg)) return { nextIndex: index + 1 };
   return { source: reviewProgram("GuardMe could not select a program operand after an unrecognized interpreter option.") };
 }
@@ -3423,7 +4028,6 @@ function xargsReplacement(options: readonly string[]): string {
 const XARGS_STDIN_FLAGS = new Set(["--null", "--no-run-if-empty", "--verbose", "--interactive", "--exit", "--replace", "--eof", "--show-limits"]);
 
 function xargsRuntimeArguments(options: readonly string[], replacement: string): RuntimeArguments {
-  // Only the explicit nonempty, one-item batch establishes a single append.
   let maxArgs: string | undefined;
   let nonempty = false;
   for (let index = 0; index < options.length; index += 1) {
@@ -3431,29 +4035,42 @@ function xargsRuntimeArguments(options: readonly string[], replacement: string):
     if (option === "-r" || option === "--no-run-if-empty") nonempty = true;
     if (XARGS_OPTIONS_WITH_VALUES.has(option)) {
       const operand = options[index + 1] ?? "";
-      if (option === XARGS_NUL_BATCH_OPTION && !/^\d+$/u.test(operand)) return "unresolved";
-      if (option === "-n" || option === XARGS_NUL_BATCH_OPTION || option === "--max-args") maxArgs = operand;
-      if (option === "-L" || option === "--max-lines") maxArgs = undefined;
+      const batchSize = xargsSeparateBatchSize(option, operand, maxArgs);
+      if (batchSize === false) return "unresolved";
+      maxArgs = batchSize;
       index += 1;
       continue;
     }
-    if (option.startsWith("--max-args=")) maxArgs = option.slice("--max-args=".length);
-    else if (/^-(?:0)?n\d+$/u.test(option)) maxArgs = option.slice(option.indexOf("n") + 1);
-    else if (/^-(?:[Ll]|-max-lines=)/u.test(option)) maxArgs = undefined;
-    if (option === "--" || XARGS_STDIN_FLAGS.has(option) || hasInlineLongOptionValue(option, XARGS_OPTIONS_WITH_VALUES) ||
-      option.startsWith("--replace=") || option.startsWith("--eof=") || /^-[0rtpx]+$/u.test(option) || /^-[eil].*$/u.test(option) ||
-      /^-[IEnLsPd].+/u.test(option) || /^-0n\d+$/u.test(option)) continue;
-    return "unresolved";
+    maxArgs = xargsInlineBatchSize(option, maxArgs);
+    if (!isKnownXargsFlag(option)) return "unresolved";
   }
   if (replacement) return "replacement";
   return nonempty && maxArgs === "1" ? "append-one" : "append";
 }
 
+function xargsSeparateBatchSize(option: string, operand: string, current: string | undefined): string | undefined | false {
+  if (option === XARGS_NUL_BATCH_OPTION && !/^\d+$/u.test(operand)) return false;
+  if (option === "-n" || option === XARGS_NUL_BATCH_OPTION || option === "--max-args") return operand;
+  if (option === "-L" || option === "--max-lines") return undefined;
+  return current;
+}
+
+function xargsInlineBatchSize(option: string, current: string | undefined): string | undefined {
+  if (option.startsWith("--max-args=")) return option.slice("--max-args=".length);
+  if (/^-(?:0)?n\d+$/u.test(option)) return option.slice(option.indexOf("n") + 1);
+  if (/^-(?:[Ll]|-max-lines=)/u.test(option)) return undefined;
+  return current;
+}
+
+function isKnownXargsFlag(option: string): boolean {
+  return option === "--" || XARGS_STDIN_FLAGS.has(option) || hasInlineLongOptionValue(option, XARGS_OPTIONS_WITH_VALUES) ||
+    option.startsWith("--replace=") || option.startsWith("--eof=") || /^-[0rtpx]+$/u.test(option) || /^-[eil].*$/u.test(option) ||
+    /^-[IEnLsPd].+/u.test(option) || /^-0n\d+$/u.test(option);
+}
+
 function isLiteralRuntimeTemplate(command: string, word: ProgramWord): boolean {
   if (word.runtimeOperand !== undefined) return false;
   if (!word.dynamic) return true;
-  // The lexer conservatively marks braces dynamic. A raw empty brace pair in
-  // a simple template is literal to the shell, but not to find or xargs.
   const submitted = command.slice(word.start, word.end);
   return submitted === word.value && submitted.includes("{}") && /^[\w./=:+,-]*$/u.test(submitted.replaceAll("{}", ""));
 }
@@ -3484,17 +4101,22 @@ function watchProgram(words: readonly ShellWord[]): { readonly index: number; re
     const word = words[index]!;
     if (word.dynamic) return "unknown";
     if (word.value === "--") return index + 1 < words.length ? { index: index + 1, direct } : undefined;
-    if (!word.value.startsWith("-") || word.value === "-") return { index, direct };
+    if (isWatchProgramOperand(word.value)) return { index, direct };
     const option = watchOption(word.value);
     if (!option) return "unknown";
     if (option.exits) return undefined;
     direct ||= option.direct;
-    if (option.takesValue) {
-      const operand = words[++index];
-      if (!operand || operand.dynamic) return "unknown";
-    }
+    if (option.takesValue && !isLiteralWatchValue(words[++index])) return "unknown";
   }
   return undefined;
+}
+
+function isLiteralWatchValue(word: ShellWord | undefined): boolean {
+  return word !== undefined && !word.dynamic;
+}
+
+function isWatchProgramOperand(value: string): boolean {
+  return !value.startsWith("-") || value === "-";
 }
 
 interface WatchOption {
@@ -3512,7 +4134,6 @@ function watchOption(arg: string): WatchOption | undefined {
     if (WATCH_SHORT_VALUE_OPTIONS.has(flag)) return { direct, takesValue: attached === "" };
     if (!WATCH_SHORT_FLAGS.has(flag)) return undefined;
     if (flag === "h" || flag === "V" || flag === "v") return { direct, exits: true };
-    // The optional differences operand can consume the rest of the group.
     if (flag === "d" && attached) return attached === "permanent" ? { direct } : undefined;
     direct ||= flag === "x";
   }
@@ -3547,10 +4168,7 @@ function forwardChild(words: readonly ShellWord[], index: number): Omit<WrapperS
 const EMPTY_OPTIONS_WITH_VALUES = new Set<string>();
 const SCRIPT_OPTIONS_WITH_VALUES = new Set(["-t", "-T", "-I", "-O", "-B", "-E", "-m", "-o", "--log-in", "--log-out", "--log-io", "--log-timing", "--timing", "--echo", "--logging-format", "--output-limit"]);
 const XVFB_RUN_OPTIONS_WITH_VALUES = new Set(["-n", "-s", "-f", "-e", "-p", "-w", "--server-num", "--server-args", "--auth-file", "--error-file", "--xauth-protocol", "--wait"]);
-// util-linux unshare options that take a separate value; namespace flags (`--net`, `--user`, `-r`) take none.
 const UNSHARE_OPTIONS_WITH_VALUES = new Set(["-S", "--setuid", "-G", "--setgid", "-R", "--root", "-w", "--wd", "--map-user", "--map-group", "--map-users", "--map-groups", "--propagation", "--setgroups", "--monotonic", "--boottime"]);
-// Options that move the wrapped command to another root or directory (its relative paths would
-// no longer mean project paths) or bind-mount a namespace onto a file (`--net=FILE`).
 const UNSHARE_RISKY_OPTION = /^(?:-[A-Za-z]*[Rw]|--(?:root|wd)(?:=|$)|--(?:mount|uts|ipc|net|pid|user|cgroup|time)=)/u;
 const UVX_OPTIONS_WITH_VALUES = new Set(["--from", "--with", "--with-editable", "--with-requirements", "--python", "-p", "--index", "--index-url", "--extra-index-url", "--default-index", "--cache-dir", "--directory", "--project", "--config-file"]);
 const WRAPPER_OPTIONS_WITH_VALUES = new Set(["-I", "-E", "-n", "-L", "-s", "-P", "-d", "--max-args", "--max-lines", "--max-chars", "--max-procs", "--delimiter"]);
@@ -3669,28 +4287,34 @@ function findExecChildren(command: string, words: readonly ProgramWord[]): Omit<
   const findRoots = roots.filter(({ word }) => !word?.dynamic).map(({ rawPath }) => rawPath);
   let unresolved = roots.some(({ word }) => Boolean(word?.dynamic));
   const start = lastRoot ? words.indexOf(lastRoot) + 1 : findExpressionWithoutPaths(words);
-  for (let index = start; index < words.length; index += 1) {
+  for (let index = start; index < words.length;) {
     const option = words[index];
     if (!option || option.dynamic) return { children, unresolved: true };
     if (!FIND_EXEC_OPTIONS.has(option.value)) {
       const arity = findPredicateArity(option.value);
       if (arity === undefined || index + arity >= words.length) return { children, unresolved: true };
       if (words.slice(index + 1, index + arity + 1).some((word) => word.dynamic && !word.singleWord)) unresolved = true;
-      index += arity;
+      index += arity + 1;
       continue;
     }
-    const args: ShellWord[] = [];
-    index += 1;
-    while (index < words.length) {
-      const word = words[index];
-      if (!word || isFindExecTerminator(word, args.at(-1))) break;
-      args.push(markRuntimePlaceholder(command, word, "{}", { findRoots: word.value === "{}" ? findRoots : [] }));
-      index += 1;
-    }
-    if (!args.length || args[0]?.value.includes("{}")) unresolved = true;
-    else children.push({ words: args, ...(index >= words.length ? { runtimeArguments: "unresolved" } : {}) });
+    const { end, child } = collectFindExecChild(command, words, index + 1, findRoots);
+    index = end + 1;
+    if (child) children.push(child);
+    else unresolved = true;
   }
   return { children, unresolved };
+}
+
+function collectFindExecChild(command: string, words: readonly ProgramWord[], start: number, findRoots: readonly string[]): { readonly end: number; readonly child?: ForwardedChild } {
+  const args: ShellWord[] = [];
+  let end = start;
+  for (; end < words.length; end += 1) {
+    const word = words[end];
+    if (!word || isFindExecTerminator(word, args.at(-1))) break;
+    args.push(markRuntimePlaceholder(command, word, "{}", { findRoots: word.value === "{}" ? findRoots : [] }));
+  }
+  if (!args.length || args[0]?.value.includes("{}")) return { end };
+  return { end, child: { words: args, ...(end >= words.length ? { runtimeArguments: "unresolved" } : {}) } };
 }
 
 function findExpressionWithoutPaths(words: readonly ShellWord[]): number {
@@ -3731,7 +4355,6 @@ function isNegativeIntegerOption(arg: string): boolean {
   return true;
 }
 
-// util-linux script takes a shell string; BSD forwards words after the typescript file.
 function scriptChild(words: readonly ShellWord[], args: readonly string[]): Omit<WrapperSelection, "name"> {
   for (const [index, arg] of args.entries()) {
     if (arg === "--command" || /^-[A-Za-z]*c$/u.test(arg)) {
@@ -3825,7 +4448,6 @@ function invocationPathOperands(commandName: string | undefined, args: readonly 
   if (GREP_COMMANDS.has(commandName)) return grepPathOperands(args, words, commandName === "rg");
   if (commandName === "find") return findPathOperands(words);
   if (commandName === "head") {
-    // Count arguments are not paths; keep the original word for each filename.
     const first = firstNonOptionIndex(args, HEAD_COUNT_OPTIONS);
     return first === undefined ? [] : words.slice(first).map((word) => ({ rawPath: word.value, word }));
   }
@@ -3843,14 +4465,15 @@ function extractLikelyPathOperands(commandName: string, args: readonly string[])
   }
   switch (commandName) {
     case "cd": {
-      // A bare cd or cd - still requires a path check.
       const directories = operands.filter((arg) => !arg.startsWith("-"));
       return directories.length > 0 ? directories : ["~"];
     }
-    case "sed":
-      return sedPathOperands(operands);
+    case "sed": {
+      const sed = readSedCall(operands.map((value) => ({ value, dynamic: false })));
+      return uniqueStrings([...sed.inputs, ...sed.files, ...sed.reads, ...sed.writes]);
+    }
     case "awk":
-      return awkPathOperands(operands);
+      return uniqueStrings([...awkPathOperands(operands), ...readAwkPrograms(operands).reads, ...awkOutputFiles(operands)]);
     case "dd":
       return ddPathOperands(operands);
     case "shasum":
@@ -3859,8 +4482,10 @@ function extractLikelyPathOperands(commandName: string, args: readonly string[])
       const access = curlFileAccess(operands);
       return uniqueStrings([...access.reads, ...access.writes]);
     }
-    default:
-      return undefined;
+    default: {
+      const effects = utilityEffects(commandName, operands);
+      return effects?.length ? uniqueStrings(effects.map(({ rawPath }) => rawPath)) : undefined;
+    }
   }
 }
 
@@ -3880,7 +4505,6 @@ function genericPathOperands(commandName: string, args: readonly ShellWord[]): r
   return [];
 }
 
-// `>& file` writes the file like `> file`; `>&2`, `2>&1` and `>&2-` only duplicate or move a descriptor.
 const HEAD_COUNT_OPTIONS = new Set(["-n", "--lines", "-c", "--bytes"]);
 
 function grepPathOperands(args: readonly string[], words: readonly ShellWord[], recursiveByDefault: boolean): readonly PathOperand[] {
@@ -3971,10 +4595,6 @@ function isDdBlockDeviceOperand(arg: string): boolean {
   return ddOperandPath(arg)?.startsWith("/dev/") ?? false;
 }
 
-// Only file operators take paths: `-f x`, `a -nt b`. Comparison operands such
-// as `"$result" -eq 1` or `"$a" = b` are strings or numbers; read as paths, an
-// unresolved `$result` counted as an outside-project target and blocked the
-// whole command around it.
 const TEST_UNARY_FILE_OPERATORS = new Set(["-b", "-c", "-d", "-e", "-f", "-g", "-G", "-h", "-k", "-L", "-N", "-O", "-p", "-r", "-s", "-S", "-u", "-w", "-x"]);
 const TEST_BINARY_FILE_OPERATORS = new Set(["-nt", "-ot", "-ef"]);
 
@@ -4023,8 +4643,6 @@ function hasRsyncDeleteOption(args: readonly string[]): boolean {
   return args.some((arg) => arg === "--delete" || arg.startsWith("--delete-") || arg.startsWith("--delete="));
 }
 
-// Names the argument that tripped the credential check so a blocked compound
-// command shows which word failed; long values are cut to keep reasons short.
 function credentialOperandLabel(operand: string | undefined): string {
   if (operand === undefined) {
     return "";
@@ -4050,8 +4668,6 @@ function isDynamicExecutableName(commandName: string): boolean {
   return false;
 }
 
-// Inline code reaches a CLI only by starting a process; without such a call
-// "aws" is data (`search("aws lambda")`).
 const INLINE_PROCESS_START = /child_process|exec|spawn|subprocess|\bsystem\b|popen|proc_open|passthru|`|%x|Bun\.\$|Deno\.Command|\bzx\b|\bopen\s*\(/iu;
 
 function runsCloudCliLiteral(snippet: string): boolean {
@@ -4073,13 +4689,11 @@ function containsCredentialLikeLiteral(value: string): boolean {
   return containsProtectedEnvPathReference(lower) || containsCredentialStoreLiteral(lower);
 }
 
-/** Credential-store markers (`.ssh`, `.aws`, `id_rsa`, `.npmrc`, …) without the `.env` family. */
 export function containsCredentialStoreLiteral(value: string): boolean {
   const lower = value.toLowerCase();
   return CREDENTIAL_LITERAL_MARKERS.some((marker) => containsCredentialStoreMarker(lower, marker));
 }
 
-// A dotfile name starts a path segment: `~/.aws` and `'.ssh'` match, `mxgraph.aws4` does not.
 function containsCredentialStoreMarker(lower: string, marker: string): boolean {
   let index = lower.indexOf(marker);
   while (index >= 0) {
@@ -4092,14 +4706,24 @@ function containsCredentialStoreMarker(lower: string, marker: string): boolean {
   return false;
 }
 
-/** True when the text names a protected (non-template) `.env` file. */
 export function containsProtectedEnvReference(value: string): boolean {
   return containsProtectedEnvPathReference(value.toLowerCase());
 }
 
-function containsEnvDumpLiteral(value: string): boolean {
+const ENV_READS_BY_INTERPRETER: readonly (readonly [RegExp, RegExp])[] = [
+  [/^python[\d.]*$/u, /\bgetenv\s*\(|\benviron\b/u],
+  [/^ruby$/u, /(?<![\w:])ENV\b/u],
+  [/^perl$/u, /[%$]ENV\b/u],
+  [/^php$/u, /\bgetenv\s*\(|\$_ENV\b|\$_SERVER\b/u],
+  [/^(?:node|nodejs)$/u, /\bDeno\.env\b|\bBun\.env\b/u],
+];
+
+export const PROCESS_ENVIRONMENT_FILE = /\/proc\/(?:\d+|self|thread-self)\/(?:task\/\d+\/)?environ(?![\w.-])/u;
+
+function containsEnvDumpLiteral(value: string, interpreter = ""): boolean {
   const lower = value.toLowerCase();
-  return ENV_DUMP_INLINE_CODE_MARKERS.some((marker) => lower.includes(marker));
+  return ENV_DUMP_INLINE_CODE_MARKERS.some((marker) => lower.includes(marker)) || PROCESS_ENVIRONMENT_FILE.test(value) ||
+    ENV_READS_BY_INTERPRETER.some(([name, reads]) => name.test(interpreter) && reads.test(value));
 }
 
 function isCredentialLikePath(pathValue: string): boolean {
@@ -4236,68 +4860,6 @@ function looksDestructiveButAmbiguous(commandName: string, args: readonly string
   });
 }
 
-function looksLikeSedExpression(value: string): boolean {
-  return value.startsWith("s/") || value.startsWith("s#") || value.startsWith("/s/");
-}
-
-// The first non-option operand of sed/awk is the script/program text, not a
-// file path, unless an explicit -e/-f style option already provided it.
-function sedPathOperands(args: readonly string[]): readonly string[] {
-  const scriptProvided = args.some(isSedScriptOption);
-  const operands: string[] = [];
-  let scriptSeen = false;
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index] ?? "";
-    if (arg === "--") {
-      continue;
-    }
-    const skippedArguments = consumeSedOption(args, index, operands);
-    if (skippedArguments !== undefined) {
-      index += skippedArguments;
-      continue;
-    }
-    if (arg.startsWith("-") && arg !== "-") {
-      continue;
-    }
-    if (!scriptProvided && !scriptSeen) {
-      scriptSeen = true;
-      continue;
-    }
-    if (!looksLikeSedExpression(arg)) {
-      operands.push(arg);
-    }
-  }
-  return operands;
-}
-
-function consumeSedOption(args: readonly string[], index: number, operands: string[]): number | undefined {
-  const arg = args[index] ?? "";
-  if (arg === "-e" || arg === "--expression") {
-    return 1;
-  }
-  if (arg === "-f" || arg === "--file") {
-    pushPathOperand(operands, args[index + 1]);
-    return 1;
-  }
-  if (arg.startsWith("--file=")) {
-    pushPathOperand(operands, arg.slice("--file=".length));
-    return 0;
-  }
-  return undefined;
-}
-
-function isSedScriptOption(arg: string): boolean {
-  return (
-    arg === "-e" ||
-    arg === "--expression" ||
-    arg.startsWith("--expression=") ||
-    arg === "-f" ||
-    arg === "--file" ||
-    arg.startsWith("--file=") ||
-    (arg.startsWith("-e") && arg.length > 2 && !arg.startsWith("--"))
-  );
-}
-
 const AWK_OPTIONS_WITH_VALUES = new Set(["-F", "-v", "-W", "--field-separator", "--assign"]);
 
 type AwkOptionConsumption = {
@@ -4331,6 +4893,10 @@ function awkPathOperands(args: readonly string[]): readonly string[] {
     }
   }
   return operands;
+}
+
+function awkOutputFiles(args: readonly string[]): readonly string[] {
+  return uniqueStrings(readAwkPrograms(args).writes);
 }
 
 function consumeAwkOption(args: readonly string[], index: number, operands: string[]): AwkOptionConsumption | undefined {

@@ -144,6 +144,65 @@ test("GuardMe RPC agent mode uses real turn boundaries without approval UI", { t
   }
 });
 
+test("GuardMe RPC hides the value of a secret variable in what a tool returns", { timeout: 120_000 }, async () => {
+  const fixture = await createProjectFixture("rpc-secret-output");
+  const value = "guardme-e2e-Service+Token-0123456789";
+  const start = () => startRpcPi({
+    projectDir: fixture.projectDir,
+    homeDir: fixture.homeDir,
+    timeoutMs: 30_000,
+    respondToUnhandledUi: false,
+    environment: { GUARDME_E2E_SERVICE_TOKEN: value },
+  });
+  let client;
+  try {
+    client = await start();
+    const run = await runScenario(client, "secret-value-output", { timeoutMs: 30_000 });
+    const end = expectToolEnd(run.events, "bash", { error: false });
+    assert.match(resultText(end), /\[hidden by GuardMe: \$GUARDME_E2E_SERVICE_TOKEN\]/u);
+    assert.doesNotMatch(resultText(end), new RegExp(escapeRegExp(value), "u"));
+    assert.match(eventsText(run.events), /value in context: no; marker in context: yes/u);
+    const kept = run.events.filter((event) => event.type !== "tool_execution_update");
+    assert.doesNotMatch(eventsText(kept), new RegExp(escapeRegExp(value), "u"));
+
+    await client.stop();
+    await writeGuardMeRuntimeSettings({ cwd: fixture.projectDir, enabled: false });
+    client = await start();
+    const unguarded = await runScenario(client, "secret-value-output", { timeoutMs: 30_000 });
+    assert.match(resultText(expectToolEnd(unguarded.events, "bash", { error: false })), new RegExp(escapeRegExp(value), "u"));
+    assert.match(eventsText(unguarded.events), /value in context: yes; marker in context: no/u);
+  } finally {
+    await client?.stop();
+    await fixture.cleanup();
+  }
+});
+
+test("GuardMe RPC hides the value of an env file that code reads under a built name", { timeout: 120_000 }, async () => {
+  const fixture = await createProjectFixture("rpc-env-file-output");
+  const start = () => startRpcPi({ projectDir: fixture.projectDir, homeDir: fixture.homeDir, timeoutMs: 30_000, respondToUnhandledUi: false });
+  let client;
+  try {
+    client = await start();
+    const run = await runScenario(client, "env-file-value-output", { timeoutMs: 30_000 });
+    const end = expectToolEnd(run.events, "bash", { error: false });
+    assert.match(resultText(end), /GUARDME_E2E_FAKE_TOKEN=\[hidden by GuardMe: GUARDME_E2E_FAKE_TOKEN in \.env\]/u);
+    assert.match(resultText(end), /GUARDME_E2E_FAKE_SECRET=\[hidden by GuardMe: GUARDME_E2E_FAKE_SECRET in \.env\]/u);
+    assert.match(eventsText(run.events), /value in context: no; marker in context: yes/u);
+    const kept = run.events.filter((event) => event.type !== "tool_execution_update");
+    assert.doesNotMatch(eventsText(kept), new RegExp(escapeRegExp(FAKE_ENV_SECRET), "u"));
+
+    await client.stop();
+    await writeGuardMeRuntimeSettings({ cwd: fixture.projectDir, enabled: false });
+    client = await start();
+    const unguarded = await runScenario(client, "env-file-value-output", { timeoutMs: 30_000 });
+    assert.match(resultText(expectToolEnd(unguarded.events, "bash", { error: false })), new RegExp(escapeRegExp(FAKE_ENV_SECRET), "u"));
+    assert.match(eventsText(unguarded.events), /value in context: yes; marker in context: no/u);
+  } finally {
+    await client?.stop();
+    await fixture.cleanup();
+  }
+});
+
 test("GuardMe RPC e2e setup, policy enforcement, approvals, and persistence", { timeout: 300_000 }, async () => {
   const fixture = await createProjectFixture("rpc");
   const artifactClients = [];
@@ -174,7 +233,6 @@ test("GuardMe RPC e2e setup, policy enforcement, approvals, and persistence", { 
     assert.match(setupYaml, /protectedCredentialPaths:/);
     assert.equal(await pathExists(fixture.globalPolicyPath), false, "setup should not write a global policy");
 
-    // Content-scan denial scenarios explicitly opt in; insecure edits is on by default.
     await writeGuardMeRuntimeSettings({ cwd: fixture.projectDir, insecureEdits: false });
     await client.stop();
     client = trackClient(await startRpcPi({
@@ -323,7 +381,6 @@ async function assertProtectedMetadataDelete(client, fixture) {
 async function assertOutsideRepositoryProtections(client, fixture) {
   await fixture.recreateOutsideFiles();
 
-  // Reads are open across the system; only mutations keep the project boundary.
   let run = await runScenario(client, "outside-read-block");
   let end = expectToolEnd(run.events, "read", { error: false });
   assert.match(resultText(end), /outside fixture content/);

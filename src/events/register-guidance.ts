@@ -4,11 +4,8 @@ import { renderMatchedRules } from "../ui/render-policy-summary.ts";
 import { sanitizeTerminalText, stripAnsiEscapes } from "../ui/text.ts";
 import { clearGuardMeGuidance, getGuardMeSessionState, type GuardMeGuidanceEvent } from "./session-store.ts";
 
-/** Register GuardMe model-facing guidance hooks. */
 export function registerGuidance(pi: ExtensionAPI): void {
   pi.on("before_agent_start", (event) => {
-    // Pi 1.2+ also starts custom runs; keep guidance for a user prompt.
-    // Legacy Pi user events have no messageType and must still receive it.
     if ("messageType" in event && event.messageType === "custom") {
       return;
     }

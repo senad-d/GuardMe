@@ -20,7 +20,6 @@ import {
 export interface GuardMeConfigPaths {
   readonly globalPolicyPath: string;
   readonly localPolicyPath: string;
-  /** Set by GUARDME_SESSION_POLICY: a rule file shared by every agent of one orchestrated run. */
   readonly sessionPolicyPath?: string;
   readonly displayGlobalPolicyPath: typeof GLOBAL_POLICY_PATH;
   readonly displayLocalPolicyPath: typeof LOCAL_POLICY_PATH;
@@ -41,9 +40,7 @@ export interface LoadedGuardMeConfig {
   readonly paths: GuardMeConfigPaths;
   readonly files: readonly PolicyConfigFileResult[];
   readonly diagnostics: readonly PolicyDiagnostic[];
-  /** Size and mtime of the policy files when they were read; a change means another process saved a rule. */
   readonly signature?: string;
-  /** The environment the config was resolved with; a reload uses it again. */
   readonly environment?: Readonly<Record<string, string | undefined>>;
 }
 
@@ -56,8 +53,8 @@ export interface LoadGuardMeConfigOptions {
 
 const MAX_POLICY_FILE_BYTES = 1024 * 1024;
 export const SESSION_POLICY_ENV = "GUARDME_SESSION_POLICY";
+const SESSION_POLICY_READ_ONLY_REASON = "GuardMe's session policy should be changed through an approval or by the orchestrator that set it.";
 
-// Session rules of this Pi process when GUARDME_SESSION_POLICY names no file.
 let sessionMemoryPolicy: GuardMePolicyConfig = createEmptyPolicyConfig();
 
 export function getSessionMemoryPolicy(): GuardMePolicyConfig {
@@ -68,10 +65,6 @@ export function setSessionMemoryPolicy(config: GuardMePolicyConfig = createEmpty
   sessionMemoryPolicy = config;
 }
 
-/**
- * A linked git worktree uses the project policy of its main checkout, so a
- * project rule saved from a worktree outlives it and applies to the others.
- */
 export function projectPolicyRoot(cwd: string): string {
   const root = resolve(cwd);
   try {
@@ -83,7 +76,6 @@ export function projectPolicyRoot(cwd: string): string {
     const commonDir = resolve(gitDir, readFileSync(join(gitDir, "commondir"), "utf8").trim());
     return basename(commonDir) === ".git" ? dirname(commonDir) : root;
   } catch {
-    // No .git, a main checkout (.git is a directory) or a submodule (no commondir).
     return root;
   }
 }
@@ -141,8 +133,11 @@ export async function loadGuardMeConfig(options: LoadGuardMeConfigOptions): Prom
     : await loadPolicyConfigFile(paths.localPolicyPath, "local");
   const sessionFile = paths.sessionPolicyPath ? await loadPolicyConfigFile(paths.sessionPolicyPath, "session") : undefined;
   const files = [globalFile, localFile, ...(sessionFile ? [sessionFile] : [])];
+  const guardedConfig = paths.sessionPolicyPath
+    ? { ...builtInConfig, readOnlyPaths: [...builtInConfig.readOnlyPaths, { pattern: paths.sessionPolicyPath, reason: SESSION_POLICY_READ_ONLY_REASON }] }
+    : builtInConfig;
   const merged = mergePolicyConfigs([
-    sourcePolicyConfig("builtin", builtInConfig),
+    sourcePolicyConfig("builtin", guardedConfig),
     ...files.filter((file) => file.found).map((file) => sourcePolicyConfig(file.sourceKind, file.config, file.path)),
     ...(sessionFile ? [] : [sourcePolicyConfig("session", sessionMemoryPolicy)]),
   ]);
@@ -167,7 +162,7 @@ export async function loadGuardMeConfig(options: LoadGuardMeConfigOptions): Prom
 
 export async function policyFilesSignature(paths: GuardMeConfigPaths): Promise<string> {
   const stats = await Promise.all(
-    [paths.globalPolicyPath, paths.localPolicyPath, paths.sessionPolicyPath].map((path) => (
+    [paths.globalPolicyPath, paths.localPolicyPath, paths.sessionPolicyPath].map(async (path) => (
       path ? stat(path).catch(() => undefined) : undefined
     )),
   );
@@ -175,9 +170,6 @@ export async function policyFilesSignature(paths: GuardMeConfigPaths): Promise<s
 }
 
 async function skippedLocalPolicyConfigFile(path: string): Promise<PolicyConfigFileResult> {
-  // Warn only when a project policy file actually exists: its rules,
-  // approvalMode, and guardedTools are silently ignored until the project is
-  // trusted, which otherwise looks like GuardMe dropping configuration.
   const exists = await localPolicyFileExists(path);
   return {
     path,
@@ -200,8 +192,6 @@ async function skippedLocalPolicyConfigFile(path: string): Promise<PolicyConfigF
   };
 }
 
-// The project policy moved from .pi/agent/guardme.yaml to .pi/guardme.yaml;
-// the old file is no longer read, so its rules silently stop applying.
 async function movedLocalPolicyDiagnostics(cwd: string): Promise<readonly PolicyDiagnostic[]> {
   const path = join(resolve(cwd), ".pi", "agent", "guardme.yaml");
   if (!(await localPolicyFileExists(path))) {

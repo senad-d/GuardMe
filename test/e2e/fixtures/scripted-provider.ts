@@ -6,6 +6,9 @@ const PROVIDER = "guardme-e2e";
 const MODEL = "scripted";
 const API = "guardme-e2e-scripted";
 const SCENARIO_PATTERN = /SCENARIO:\s*([a-z0-9-]+)/i;
+const SECRET_VALUE_VARIABLE = "GUARDME_E2E_SERVICE_TOKEN";
+const ENV_FILE_KEY = "GUARDME_E2E_FAKE_TOKEN";
+const ENV_FILE_VALUE = "guardme-e2e-fake-token-do-not-leak";
 
 let toolCallCounter = 0;
 
@@ -64,6 +67,13 @@ function responseForContext(context: any): ScriptedResponse {
   }
 
   const latest = context.messages?.at(-1);
+  if (latest?.role === "toolResult" && scenario === "secret-value-output") {
+    const report = valueReport(context, process.env[SECRET_VALUE_VARIABLE] ?? "", `$${SECRET_VALUE_VARIABLE}`);
+    return { kind: "text", text: `SCENARIO TOOL RESULT RECEIVED: ${latest.toolName}; ${report}` };
+  }
+  if (latest?.role === "toolResult" && scenario === "env-file-value-output") {
+    return { kind: "text", text: `SCENARIO TOOL RESULT RECEIVED: ${latest.toolName}; ${valueReport(context, ENV_FILE_VALUE, `${ENV_FILE_KEY} in .env`)}` };
+  }
   if (latest?.role === "toolResult") {
     return { kind: "text", text: `SCENARIO TOOL RESULT RECEIVED: ${latest.toolName}` };
   }
@@ -76,6 +86,13 @@ function responseForContext(context: any): ScriptedResponse {
     return { kind: "text", text: `Unknown GuardMe e2e scenario: ${scenario}` };
   }
   return { kind: "tool", scenario, toolCall };
+}
+
+function valueReport(context: any, value: string, label: string): string {
+  const received = JSON.stringify(context.messages);
+  const seen = value !== "" && received.includes(value);
+  const marked = received.includes(`hidden by GuardMe: ${label}`);
+  return `value in context: ${seen ? "yes" : "no"}; marker in context: ${marked ? "yes" : "no"}`;
 }
 
 function agentApprovalTurnGateResponse(context: any, scenario: string): ScriptedResponse {
@@ -205,11 +222,14 @@ function toolCallForScenario(scenario: string): ScriptedToolCall | undefined {
       return { name: "bash", arguments: { command: "bash scripts/unsafe.sh" } };
     case "policy-missing-generic-command":
       return { name: "bash", arguments: { command: "getconf ARG_MAX" } };
-    // find -delete retains approval and has no glob in the saved exact rule.
     case "approval-dangerous-delete":
       return { name: "bash", arguments: { command: "find approval-target -name file.txt -delete" } };
     case "approval-dangerous-deny":
       return { name: "bash", arguments: { command: "find deny-target -name file.txt -delete" } };
+    case "secret-value-output":
+      return { name: "bash", arguments: { command: `basename "$${SECRET_VALUE_VARIABLE}"` } };
+    case "env-file-value-output":
+      return { name: "bash", arguments: { command: `node -e "console.log(require('fs').readFileSync(['.e', 'nv'].join(''), 'utf8'))"` } };
     default:
       return undefined;
   }

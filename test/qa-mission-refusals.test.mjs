@@ -10,13 +10,8 @@ import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-poli
 import { mapToolCallToPolicyRequest } from "../src/events/register-guard.ts";
 import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
 
-// Regressions from the Mission refusal review 2026-11-26: 116 refusals on the
-// home server and mislocaltest, about 100 of them harmless. Each harmless form
-// sits next to the form that must stay refused.
-
 const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
 const cwd = outsideRoot("guardme-refusals-");
-// A per-run directory such as /tmp/mission/<project>/<objective>.
 const base = await mkdtemp(join(tmpdir(), "guardme-refusals-"));
 const T = join(base, "mission", "p", "8");
 await mkdir(T, { recursive: true, mode: 0o700 });

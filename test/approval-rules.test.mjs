@@ -54,14 +54,11 @@ test("an approval saves the kind of command, not its literal text", () => {
     ["cargo test --all", "cargo test *"],
     ["apt-get install -y jq", "apt-get install *"],
     ["make build", "make build *"],
-    // No subcommand to keep: the literal command.
     ["git -C /tmp status", "git -C /tmp status"],
     ["kubectl --token abc get pods", "kubectl --token abc get pods"],
-    // Wrappers and interpreters run their arguments.
     ["sudo apt-get update", "sudo apt-get update"],
     ["python3 -c 'print(1)'", "python3 -c 'print(1)'"],
     ["/bin/bash -c ls", "/bin/bash -c ls"],
-    // Not a plain word: a variable or a quoted name.
     ["$TOOL --version", "$TOOL --version"],
     ['"my tool" -v', '"my tool" -v'],
   ];
@@ -133,7 +130,6 @@ test("a rule another agent saves in the shared session file applies without a re
   assert.equal(prompts.length, 1);
   assert.match(await readFile(sessionPolicy, "utf8"), /denyCommands:\n\s+- pattern: "acme-fonts \*"/);
   assert.equal(denied?.block, true);
-  // Orchestrators retry a refusal that says "GuardMe coaching"; a deny rule must not.
   assert.doesNotMatch(denied.reason, /GuardMe coaching/);
   const warning = getGuardMeSessionState().warnings.records.findLast((entry) => entry.type === "warning");
   assert.equal(warning.matchedRules[0].source.kind, "session");
@@ -180,7 +176,6 @@ test("one approval covers the wrapper and the command it wraps, and a wrapper ru
   assert.equal(prompts.length, 1);
   assert.match(prompts[0].title, /Additional unapproved segment: acme-render --headless\./);
   assert.match(prompts[0].title, /Saves: nice \* \(every nice command\); an allow also saves: acme-render \*/);
-  // The saved wrapper rule does not cover another wrapped command, and a deny rule on the wrapped command is final.
   assert.equal((await evaluateGuardedToolCall(bash("nice -n 5 acme-other"), ctx))?.block, true);
   await writeFile(sessionPolicy, `${await readFile(sessionPolicy, "utf8")}\ndenyCommands:\n  - pattern: "acme-render *"\n`, "utf8");
   const denied = await evaluateGuardedToolCall(bash(wrapped), ctx);

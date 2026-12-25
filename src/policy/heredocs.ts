@@ -6,7 +6,6 @@ export interface PreparedHeredocs {
   readonly command: string;
   readonly error?: string;
   readonly ranges?: readonly { readonly start: number; readonly end: number }[];
-  /** Body text spans (after the header line, through the closing delimiter) in the original command. */
   readonly bodies?: readonly { readonly start: number; readonly end: number }[];
 }
 
@@ -38,11 +37,6 @@ interface HeredocScan {
   quote?: "'" | '"';
   escaped: boolean;
   complexLine: boolean;
-  /**
-   * A pipe, group or substitution came before a heredoc header on this line
-   * (its consumer is unknown), or after a data heredoc (`cat <<'EOF' | sh`
-   * hands the body on to a command that runs it).
-   */
   unsafeRouting: boolean;
   pending: Heredoc[];
   replacements: Replacement[];
@@ -65,12 +59,6 @@ const STDIN_CODE_OPTIONS: Readonly<Record<string, string>> = {
 };
 const DATA_CONSUMERS = new Set(["cat", "wc"]);
 
-/**
- * Produce analysis-only inline-code equivalents for supported quoted stdin
- * heredocs. Never execute or rewrite the tool input. Quoted data stays data;
- * shell/interpreter bodies keep their existing command/content checks.
- * Unsupported routing fails closed rather than silently discarding a body.
- */
 export function prepareShellHeredocs(command: string, onDocument?: (doc: HeredocInput) => void): PreparedHeredocs {
   if (!command.includes("<<")) {
     return { command };
@@ -138,7 +126,6 @@ function advanceUnquotedHeredocScan(command: string, state: HeredocScan, char: s
     }
     return;
   }
-  // `a && python3 - <<'PY'`: the heredoc feeds the command after the operator.
   if ((char === "&" || char === "|") && command[state.index + 1] === char && state.pending.length === 0) {
     state.commandStart = state.index + 2;
     state.index += 2;
@@ -150,6 +137,7 @@ function advanceUnquotedHeredocScan(command: string, state: HeredocScan, char: s
   }
   if (char === ";") {
     state.commandStart = state.index + 1;
+    if (state.pending.length === 0) state.complexLine = false;
   }
   state.index += 1;
 }
@@ -160,11 +148,9 @@ function isDataHeredoc(heredoc: Heredoc): boolean {
 
 function consumeHeredocHeader(command: string, state: HeredocScan): void {
   const operator = state.index;
-  // `python3 - <<'PY' | tee log`: the body is inspected as inline code and
-  // what follows the header is ordinary shell, classified like any other.
   state.unsafeRouting ||= state.complexLine;
   const before = command.slice(state.commandStart, operator);
-  const descriptor = /(?:^|\s)([0-9]+|\{[a-zA-Z_]\w*\})$/u.exec(before)?.[1];
+  const descriptor = /(?:^|\s)(\d+|\{[a-zA-Z_]\w*\})$/u.exec(before)?.[1];
   const start = operator - (descriptor?.length ?? 0);
   const parsedOperator = readRedirectOperator(command, start);
   if (!parsedOperator || "error" in parsedOperator) {
@@ -189,9 +175,6 @@ function consumeHeredocHeader(command: string, state: HeredocScan): void {
   state.index = delimiter.end;
 }
 
-// `PATH=… node <<'JS'` and `env FOO=1 python3 <<'PY'` still feed the body
-// to node/python3; the assignments stay in the analysed command text, where
-// the classifier checks them like any other prefix assignment.
 const LEADING_ASSIGNMENT = /^[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+/u;
 
 function stripLeadingAssignments(prefix: string): string {
@@ -246,7 +229,6 @@ function advanceQuotedDelimiter(command: string, state: QuotedDelimiterScan): vo
 }
 
 function consumeDelimiterEscape(command: string, state: QuotedDelimiterScan): void {
-  // Keep supported delimiters simple: shell-special quoting is not guessed.
   const next = command[state.index + 1];
   if (!next || /\s/u.test(next) || (state.quote === '"' && !'\\$`"'.includes(next))) {
     state.invalid = true;
@@ -274,7 +256,6 @@ function consumeHeredocBodies(command: string, state: HeredocScan): void {
     const option = Object.hasOwn(STDIN_CODE_OPTIONS, heredoc.consumer) ? STDIN_CODE_OPTIONS[heredoc.consumer] : undefined;
     const { start: headerStart, markerStart, end, marker } = heredoc;
     state.documents.push({ start: headerStart, markerStart, end, marker, text: body.text });
-    // Keep the legacy analysis string for structural callers; classifiers use the exact document instead.
     state.replacements.push({ start: headerStart, end, text: option ? ` ${option} ${quoteLiteralShellWord(body.text.slice(0, -1))} ` : " " });
     state.index = body.end;
   }

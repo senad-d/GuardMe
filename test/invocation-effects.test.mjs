@@ -702,3 +702,23 @@ test("child invocations before code: R18 retain unknown arguments and destinatio
     literal: [undefined, false, ["read:known.txt", "read:sibling.txt", "write:open.txt"]],
   });
 });
+
+test("package scripts P1: a script started without 'run' and the scripts of an install are found", () => {
+  const scripts = (command) => detectPackageScriptExecutions(command).map(({ packageManager, scriptName, rawPath }) => `${packageManager} ${scriptName} ${rawPath}`);
+  assert.deepEqual(scripts("yarn build"), ["yarn build package.json"]);
+  assert.deepEqual(scripts("pnpm lint:fix"), ["pnpm lint:fix package.json"]);
+  assert.deepEqual(scripts("bun dev"), ["bun dev package.json"]);
+  assert.deepEqual(scripts("yarn --cwd app build"), ["yarn build app/package.json"]);
+  for (const command of ["npm install", "npm ci", "npm i left-pad", "pnpm add left-pad", "bun install", "yarn", "yarn --frozen-lockfile", "npm rebuild"]) {
+    assert.deepEqual(scripts(command).map((script) => script.split(" ")[1]), ["install", "prepare"], command);
+  }
+  assert.deepEqual(scripts("npm pack").map((script) => script.split(" ")[1]), ["pack", "prepare"]);
+  assert.deepEqual(scripts("npm publish").map((script) => script.split(" ")[1]), ["publish", "prepublishOnly", "pack", "prepare"]);
+  assert.deepEqual(scripts("npm version patch"), ["npm version package.json"]);
+  assert.deepEqual(scripts("npm restart"), ["npm restart package.json"]);
+  for (const command of ["npm ci --ignore-scripts", "npm install --ignore-scripts", "yarn why x", "pnpm dlx cowsay", "pnpm exec tsc", "bun index.ts", "bun ./scripts/x.mjs", "npm outdated", "yarn workspace app build", "npm --version"]) {
+    assert.deepEqual(scripts(command), [], command);
+  }
+  assert.deepEqual(scripts("npm run build"), ["npm build package.json"]);
+  assert.deepEqual(scripts("yarn run build"), ["yarn build package.json"]);
+});

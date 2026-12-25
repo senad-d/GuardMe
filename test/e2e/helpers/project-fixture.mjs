@@ -9,8 +9,6 @@ export const SAFE_SCRIPT_CONTENT = "#!/bin/sh\necho safe\n";
 export const SAFE_NOTE_CONTENT = "original safe note\n";
 export const EDITED_SAFE_NOTE_CONTENT = "edited safe note\n";
 
-// OS-temp paths are allowed by default; use the home cache so discovery and
-// outside-project denial scenarios exercise the real policy boundaries.
 const FIXTURE_BASE = join(realpathSync(homedir()), ".cache", "guardme-tests");
 const FIXTURE_PREFIX = join(FIXTURE_BASE, "guardme-e2e-");
 

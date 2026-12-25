@@ -21,6 +21,12 @@ test("shell tokenizer preserves quoted command strings and redirection targets",
   assert.deepEqual(tokenizeShellCommand("echo ok\naws sts get-caller-identity"), ["echo", "ok", ";", "aws", "sts", "get-caller-identity"]);
 });
 
+test("shell tokenizer keeps the brackets of a regex in its word and reads a group pattern as *", () => {
+  assert.deepEqual(tokenizeShellCommand("[[ a =~ x(b # c)|d ]] || echo @(a # b)y ?(c;d)"), ["[[", "a", "=~", "x(b # c)|d", "]]", "||", "echo", "*y", "*"]);
+  assert.deepEqual(tokenizeShellCommand("[[ a =~ (b) ]]; echo =~ (c)"), ["[[", "a", "=~", "(b)", "]]", ";", "echo", "=~", "(", "c", ")"]);
+  assert.deepEqual(tokenizeShellCommand("!(a); f+() { b; }"), ["!", "(", "a", ")", ";", "f+", "(", ")", "{", "b", ";", "}"]);
+});
+
 test("shell tokenizer preserves ANSI-C escapes and descriptor redirection tokens", () => {
   assert.deepEqual(tokenizeShellCommand("printf $'a\\n' 2>>err.log 1>&2 0<>input"), [
     "printf",
@@ -32,7 +38,8 @@ test("shell tokenizer preserves ANSI-C escapes and descriptor redirection tokens
     "0<>",
     "input",
   ]);
-  assert.deepEqual(tokenizeShellCommand("echo a\\\r\nb"), ["echo", "ab"]);
+  assert.deepEqual(tokenizeShellCommand("echo a\\\nb"), ["echo", "ab"]);
+  assert.deepEqual(tokenizeShellCommand("echo a\\\r\nb"), ["echo", "a\r", ";", "b"]);
 });
 
 test("cloud CLIs are hard denied through common wrappers", () => {
@@ -282,7 +289,6 @@ test("credential reads are detected without reading files", () => {
   assert.equal(shellTest.hardDenied, false);
   assert.equal(shellTest.credentialAccess, true);
   assert.equal(shellTest.primaryAction, "list");
-  // Comparison operands are values, not paths; file operators keep theirs.
   assert.deepEqual(classifyShellCommand('test "$result" -eq 1').targetPaths, []);
   assert.deepEqual(classifyShellCommand('[ "$a" = .env ]').targetPaths, []);
   assert.deepEqual(classifyShellCommand("[[ -f a.txt ]]").targetPaths, ["a.txt"]);
@@ -406,6 +412,13 @@ test("package script execution targets are detected through package manager alia
   assert.deepEqual(detectPackageScriptExecutions("yarn test").map((execution) => execution.scriptName), ["test"]);
   assert.deepEqual(detectPackageScriptExecutions("bun run test").map((execution) => execution.scriptName), ["test"]);
   assert.deepEqual(detectPackageScriptExecutions("npm exec aws sts get-caller-identity"), []);
+});
+
+test("package script shorthand distinguishes file names from script names", () => {
+  for (const name of ["scripts/build", "build.mjs", "build.json", "build.sh"]) {
+    assert.deepEqual(detectPackageScriptExecutions(`bun ${name}`), [], name);
+  }
+  assert.deepEqual(detectPackageScriptExecutions("bun build.js-assets").map(({ scriptName }) => scriptName), ["build.js-assets"]);
 });
 
 test("package script execution targets honor package-manager cwd options", () => {
@@ -539,7 +552,6 @@ test("an unquoted substitution stays inside the outer command's segment", () => 
     ["substitution", "which node", "which"],
     ["top-level", '"$(which node)" app.mjs', "$(which node)"],
   ]);
-  // `;` inside backticks belongs to the substituted commands, which are still checked.
   assert.deepEqual(segmentsOf("echo `ls; rm x` y"), [
     ["backtick-substitution", "ls", "ls"],
     ["backtick-substitution", "rm x", "rm"],
@@ -565,7 +577,6 @@ test("an arithmetic command or for-loop header runs no command, and a substituti
   assert.deepEqual(segments("if ((n > 3)); then ls; fi").map(([, name]) => name), [":", "ls"]);
   assert.equal(classifyShellCommand("((x = $(rm -rf build)))").primaryAction, "delete");
   assert.equal(classifyShellCommand("for ((i=$(rm -rf build); i<3; i++)); do :; done").primaryAction, "delete");
-  // A subshell in a subshell is not arithmetic.
   assert.equal(classifyShellCommand("((rm -rf build); ls)").primaryAction, "delete");
 });
 

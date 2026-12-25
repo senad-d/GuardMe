@@ -182,7 +182,6 @@ test("approval select fallback returns the selected decision", async () => {
         assert.match(title, /GuardMe approval required/);
         assert.match(title, /Target: SECRET_KEY=<redacted> rm -rf build/);
         assert.match(title, /Saves: rm -rf build \(this exact command\)/);
-        // Dangerous: the deny group leads, so the list's first row is "Deny once".
         assert.deepEqual(options, [
           "Deny once", "Deny for session", "Deny for project", "Deny globally",
           "Allow once", "Allow for session", "Allow for project", "Allow globally",

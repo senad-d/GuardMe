@@ -1,6 +1,3 @@
-// Read-only tool installations agents inspect while working: `which node`,
-// `head -1 $(which pnpm)`, version checks. Nothing here is writable, and the
-// credential path classifier still protects keyword-named files inside them.
 export const TOOL_LOCATION_PATTERNS = [
   "/opt/homebrew/**",
   "/usr/local/bin/**",
@@ -17,7 +14,6 @@ export const TOOL_LOCATION_PATTERNS = [
   "~/Library/pnpm/**",
   "~/.asdf/installs/**",
   "~/.local/share/mise/**",
-  // Directory roots need their own patterns: /** matches descendants only.
   "~/.local/share/fnm",
   "~/.local/share/fnm/**",
   "~/go/bin",

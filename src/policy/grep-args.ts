@@ -1,32 +1,20 @@
-// Option-aware argument split for grep and rg. Treating every non-option word
-// as a path made search text such as `rg '\.env|token' src` look like a
-// credential file reference and hard-denied ordinary content searches.
-
 interface GrepPathArgument {
   readonly value: string;
   readonly index: number;
 }
 
 export interface GrepArgsSplit {
-  /** Positional words after the search pattern (or all of them when the pattern came from -e/-f). */
   readonly operands: readonly string[];
-  /** Files the tool reads through options such as -f or --ignore-file. */
   readonly optionFiles: readonly string[];
-  /** Positional and option-file paths, in that order, with their original argv indexes. */
   readonly pathArguments: readonly GrepPathArgument[];
-  /** Argument indexes that hold search text or exclusion globs, never files the tool opens. */
   readonly nonPathIndexes: ReadonlySet<number>;
-  /** Actual option spellings, excluding separate values and attached short-option values. */
   readonly options: readonly string[];
-  /** True when the pattern came from -e/--regexp/-f/--file or rg runs without a pattern (--files). */
   readonly explicitPattern: boolean;
 }
 
-// Short options whose next word (or attached rest) is a value.
 const GREP_SHORT_VALUE_OPTIONS = new Set(["A", "B", "C", "e", "f", "m", "d", "D"]);
 const RG_SHORT_VALUE_OPTIONS = new Set(["A", "B", "C", "e", "f", "g", "j", "m", "M", "r", "t", "T", "d", "E"]);
 
-// Long options whose next word is a value when not written as --opt=value.
 const GREP_LONG_VALUE_OPTIONS = new Set([
   "after-context", "before-context", "context", "regexp", "file", "max-count", "include", "exclude",
   "exclude-dir", "exclude-from", "label", "binary-files", "devices", "directories", "group-separator",
@@ -39,19 +27,16 @@ const RG_LONG_VALUE_OPTIONS = new Set([
   "dfa-size-limit", "regex-size-limit", "hyperlink-format",
 ]);
 
-// Count options: only a numeric next word is consumed, so an optional-value
-// form (BSD `--context`) never swallows a real operand.
 const COUNT_OPTIONS = new Set(["A", "B", "C", "m", "M", "j", "d", "after-context", "before-context", "context", "max-count", "max-columns", "threads", "max-depth", "maxdepth"]);
-const PATTERN_OPTIONS = new Set(["e", "regexp"]);
+const PATTERN_OPTIONS = new Set(["e", "reg", "rege", "regex", "regexp"]);
 const PATTERN_FILE_OPTIONS = new Set(["f", "file"]);
 const FILE_VALUE_OPTIONS = new Set(["exclude-from", "ignore-file"]);
 const EXCLUSION_OPTIONS = new Set(["exclude", "exclude-dir"]);
 const GLOB_OPTIONS = new Set(["g", "glob", "iglob"]);
 const RG_PATTERNLESS_FLAGS = new Set(["--files", "--type-list"]);
 
-// Generic exclusion flags (trivy, tar, rsync, linters): their values name
-// what the tool must skip, so a protected name there is never accessed.
 const GENERIC_EXCLUSION_OPTIONS = new Set(["--skip-files", "--skip-dirs", "--exclude", "--exclude-dir", "--ignore"]);
+const IGNORE_FLAG_COMMANDS = new Set(["base32", "base64", "basenc", "join", "uniq"]);
 
 interface OptionValue {
   readonly name: string;
@@ -116,7 +101,6 @@ export function isGrepRecursiveFlag(arg: string): boolean {
   return /^-[A-Za-z]+$/u.test(arg) && /[rR]/u.test(arg);
 }
 
-/** Returns true when the option supplied the search pattern. */
 function recordOptionValue(option: OptionValue, index: number, optionFiles: GrepPathArgument[], nonPathIndexes: Set<number>): boolean {
   const valueIndex = option.valueIndex ?? index;
   if (PATTERN_OPTIONS.has(option.name)) {
@@ -179,17 +163,13 @@ function nextWordValue(args: readonly string[], index: number, name: string): Op
   return { name, value: next, valueIndex: index + 1, consumedNext: true };
 }
 
-/**
- * Arguments that can name a file the command touches. Search text, negated
- * globs and exclusion values are left out; a search pattern that starts with
- * `/` or `~` stays in, because it may be a mis-parsed path operand.
- */
 export function credentialScanArgs(commandName: string | undefined, args: readonly string[], isGrep: boolean): readonly string[] {
   const skipped = isGrep ? splitGrepArgs(args, commandName === "rg").nonPathIndexes : new Set<number>();
   const kept: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? "";
-    if (isGenericExclusionValue(args, index)) {
+    const isFile = args[index - 1] === "--ignore" && IGNORE_FLAG_COMMANDS.has(commandName ?? "");
+    if (!isFile && isGenericExclusionValue(args, index)) {
       continue;
     }
     if (skipped.has(index) && !arg.startsWith("/") && !arg.startsWith("~")) {

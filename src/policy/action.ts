@@ -93,32 +93,24 @@ export interface PathTarget {
   readonly exists?: boolean;
   readonly isInsideProject?: boolean;
   readonly hadTraversal?: boolean;
-  /**
-   * Set for protected descendants synthesized by discovery scanning (broad
-   * grep/find/rg roots), as opposed to paths the command targets directly.
-   * Protections on discovery targets are approval-gated instead of
-   * hard-denied, except zeroAccessPaths.
-   */
   readonly discovery?: boolean;
-  /**
-   * Set when every access to this path is a shell existence/metadata test
-   * (`test -d`, `[ -e ]`). Such paths skip the outside-project gate; credential
-   * and protected-path rules still apply.
-   */
   readonly existenceCheck?: boolean;
-  /** Set when a shell `cd` targets this path; it keeps the project boundary for reads. */
   readonly directoryChange?: boolean;
-  /** Root of a recursive content search (grep -r, rg) outside the project. */
   readonly recursiveSearch?: boolean;
-  /** False when that search skips dot-entries below its root (rg without --hidden). */
   readonly searchIncludesHidden?: boolean;
-  /**
-   * Action of this shell path access, including redirections. A command can
-   * access the same path in several ways; separate targets retain each action
-   * instead of replacing it with the command's primary action.
-   * Unset means the request action applies.
-   */
   readonly action?: PolicyAction;
+  readonly fromEnteredFolder?: true;
+  readonly behindLink?: readonly number[];
+  readonly linkDoubt?: string;
+  readonly loopValue?: true;
+  readonly bulk?: true;
+  readonly fresh?: string;
+  readonly landsAt?: readonly string[];
+  readonly wholeProject?: true;
+}
+
+export interface ShellArgument extends PathTarget {
+  readonly folderAllowed?: true;
 }
 
 export interface CommandTarget {
@@ -139,8 +131,10 @@ export interface PolicyRequest {
   readonly action: PolicyAction;
   readonly cwd: string;
   readonly targets: readonly PolicyTarget[];
+  readonly shellArguments?: readonly ShellArgument[];
+  readonly reached?: readonly PathTarget[];
+  readonly partialTrees?: readonly PathTarget[];
   readonly command?: string;
-  /** Submitted spelling is available for denials, not grants. */
   readonly originalCommand?: string;
   readonly reviewMode?: "once";
   readonly riskHint?: RiskLevel;
@@ -150,23 +144,28 @@ export interface PolicyRequest {
   readonly policyMissingGuidance?: string;
   readonly policyMissingRecommendation?: string;
   readonly requiresExactCommandAllow?: boolean;
-  /** Shell delete/move targets inside the project that git tracks (`tree`: a directory holding tracked files). */
   readonly trackedPaths?: readonly TrackedPath[];
-  /** Executable tokens that resolve to a native binary inside the project or the session TMPDIR. */
   readonly nativeExecutables?: readonly string[];
-  /**
-   * Session TMPDIR, canonical and as given, when it is a private directory
-   * under an OS temp root; `cd`, `test` and script runs there count like
-   * project paths.
-   */
   readonly scratchRoots?: readonly string[];
-  /** Shell directory of an inspected script after a resolved `cd`; relative operands resolve against it. */
   readonly shellDirectory?: string;
+  readonly links?: readonly MadeLink[];
+  readonly runtimeFilesListed?: true;
 }
 
 export interface TrackedPath {
   readonly raw: string;
   readonly tree: boolean;
+}
+
+export interface MadeLink {
+  readonly link: string;
+  readonly target?: string;
+  readonly text?: string;
+  readonly anyChild?: true;
+  readonly replaces?: true;
+  readonly doubt?: string;
+  readonly needsTarget?: true;
+  readonly madeBy?: number;
 }
 
 interface PolicyDecisionBase {
@@ -179,9 +178,7 @@ interface PolicyDecisionBase {
   readonly recommendation?: string;
   readonly reasonCode?: PolicyReasonCode;
   readonly suggestedCommandRule?: string;
-  /** The failing shell segment as written, when suggestedCommandRule generalises it. */
   readonly commandSegment?: string;
-  /** Rules for the other unapproved segments of the same command, which one saved allow writes too. */
   readonly additionalCommandRules?: readonly string[];
 }
 

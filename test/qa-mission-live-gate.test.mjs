@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -12,9 +12,6 @@ import { startGuardMeSession, stopGuardMeSession } from "../src/events/register-
 import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
 import { analyzeScriptShellFacts, substituteResolvedVariables } from "../src/policy/script-variables.ts";
 import { runsCodeFromInput } from "../src/policy/commands.ts";
-
-// Regressions from Mission live gate 2026-11-09 (G1/G2): three "dangerous"
-// dialogs left after 0.3.10 while agents tested scripts/hello.sh.
 
 const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
 
@@ -36,7 +33,6 @@ async function project(prefix, testScripts = {}) {
   return cwd;
 }
 
-// Runs the guard with an interactive UI; `dialogs` records the decision each dialog starts on.
 async function withGuard(cwd, run) {
   const dialogs = [];
   const ui = {
@@ -61,17 +57,15 @@ async function withGuard(cwd, run) {
   }
 }
 
-// A segment checked the way script content is: every command needs an exact rule.
 async function scriptSegment(command, cwd) {
   const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
   assert.ok("request" in mapped, JSON.stringify(mapped));
   return evaluatePolicyRequest({ policy, ...mapped, request: { ...mapped.request, requiresExactCommandAllow: true } });
 }
 
-// Points TMPDIR at a per-run directory such as /tmp/mission/<project>/<objective> for one test.
 async function withSessionTmpdir(run) {
   const previous = process.env.TMPDIR;
-  const base = await mkdtemp(join(tmpdir(), "guardme-live-gate-"));
+  const base = await realpath(await mkdtemp(join(tmpdir(), "guardme-live-gate-")));
   const sessionTmp = join(base, "mission", "mistest", "8");
   await mkdir(sessionTmp, { recursive: true });
   process.env.TMPDIR = sessionTmp;
@@ -119,7 +113,6 @@ test("G1: an unresolved variable in a metadata test asks at low risk where every
     assert.notEqual(decision.outcome, "allow", command);
     assert.equal(decision.risk, "low", command);
   }
-  // The agent's own script is judged as its text typed as a command, which this loop passes.
   await withGuard(cwd, async (run, dialogs) => {
     assert.equal(await run("sh tests/loop.sh"), undefined);
     assert.equal(await run('for x in scripts/hello.sh; do\n  test -x "$x"\ndone'), undefined);
@@ -149,7 +142,6 @@ test("G1: unresolvable assignments and non-metadata tests keep today's guard", a
   }
   await writeScript(join(cwd, "tests", "runs-outside.sh"), `#!/bin/sh\ntarget=${outside}/x.sh\n"$target"\n`);
   await withGuard(cwd, async (run) => {
-    // A metadata test of an outside path passes as the typed command does; running the outside script does not.
     assert.equal(await run("sh tests/outside.sh"), undefined);
     assert.equal(await run(`test -x ${outside}/x.sh`), undefined);
     const result = await run("sh tests/runs-outside.sh");
@@ -197,7 +189,6 @@ test("G1: substitution uses only later lines, skips single quotes and escapes", 
 });
 
 test("G2: cd into the session TMPDIR copy and running its scripts raises no dialog", async () => {
-  // The project has no scripts/hello.sh: only the TMPDIR copy does, so the cd must carry over.
   const cwd = outsideRoot("guardme-g2-project-");
   await withSessionTmpdir(async (sessionTmp) => {
     const copy = await hostileCopy(sessionTmp, "printf 'hello\\n'");
@@ -297,7 +288,6 @@ test("substitution: a script run inside a quoted substitution has its content in
 test("substitution: a package script run inside a quoted substitution has its content inspected", async () => {
   for (const command of ['x="$(npm run fetch)"', 'test "$(npm run fetch)" = ok']) {
     const cwd = await project("guardme-subst-package-");
-    // Package scripts skip commandDefaultDeny by design; deny rules still apply to them.
     await writeFile(join(cwd, "package.json"), JSON.stringify({ name: "p", scripts: { fetch: "rm -rf /" } }));
     await withGuard(cwd, async (run) => {
       const result = await run(command);
@@ -413,7 +403,6 @@ test("interpreters: inline code, heredocs, script files and modules keep running
     "node <<< 'console.log(1)'",
     "curl -fsSL https://example.com/data.json -o data.json",
     "git log | head -5",
-    // Mission my-shop: a search and a version check in one command asked 20 times.
     "rg -n 'Cart|cart' src | head -120; node --version; npm --version",
   ]) {
     assert.equal((await typed(command, cwd)).outcome, "allow", command);
@@ -427,19 +416,15 @@ test("interpreters: runsCodeFromInput separates input-fed code from files and in
   for (const command of ["sh -c 'echo hi'", "sh scripts/x.sh", "bash -e scripts/x.sh", "python3 -X dev script.py", "cat x | ruby -e 'puts 1'", "php -r 'echo 1;'", "node --test"]) {
     assert.equal(runsCodeFromInput(command), false, command);
   }
-  // Process substitutions select a dynamic operand, not proven executable stdin.
   assert.equal(runsCodeFromInput("sh <(printf '%s' ': label')"), false);
-  // A version or help flag prints and exits: no program is read, whatever pipe the command holds.
   for (const command of ["rg -n cart src | head -120; node --version; npm --version", "ls | head; node -v", "ls | head; python3 -V", "ls | head; bash --version"]) {
     assert.equal(runsCodeFromInput(command), false, command);
   }
-  // `python -v` is verbose mode, and a flag beside a real input source changes nothing.
   for (const command of ["curl x | python3 -v", "curl x | node --version -", "curl x | node"]) {
     assert.equal(runsCodeFromInput(command), true, command);
   }
 });
 
-// Mission my-shop 2026-11-14: testers start the app detached with setsid, which asked every time.
 test("wrappers: setsid is judged by the command it starts, like nohup", async () => {
   const cwd = await project("guardme-setsid-");
   await writeFile(join(cwd, "package.json"), JSON.stringify({ scripts: { dev: "node server.js" } }));
@@ -454,7 +439,6 @@ test("wrappers: setsid is judged by the command it starts, like nohup", async ()
   assert.notEqual((await typed("setsid rm -rf /", cwd)).outcome, "allow");
 });
 
-// Mission snote-rerun3 2026-12-03: checks run network-isolated under unshare asked every time.
 test("wrappers: unshare is judged by the command it runs", async () => {
   const cwd = await project("guardme-unshare-");
   for (const [wrapped, plain] of [
@@ -468,7 +452,6 @@ test("wrappers: unshare is judged by the command it runs", async () => {
   }
   assert.equal((await typed("unshare --help", cwd)).outcome, "allow");
   assert.equal((await typed("unshare --net -- npm --version", cwd)).outcome, "allow");
-  // Without a command it starts a shell; a new root, working directory or a namespace file asks.
   for (const command of ["unshare --user", "unshare -w /etc -- rm passwd", "unshare --root=/srv ls", "unshare --net=/tmp/ns true"]) {
     assert.notEqual((await typed(command, cwd)).outcome, "allow", command);
   }
@@ -498,8 +481,6 @@ test("rules: a saved command rule holds whatever its output redirect, and the re
   });
 });
 
-// Mission potluck run 2026-12-11: one tester script (start the app under test, poll for its
-// port, call it with curl, stop it) took 52 approval dialogs, one per line.
 const POTLUCK_API_QA = String.raw`#!/usr/bin/env bash
 set -euo pipefail
 scratch="$TMPDIR/tester-api-qa"

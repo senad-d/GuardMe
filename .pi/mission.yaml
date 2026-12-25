@@ -1,4 +1,3 @@
-# Mission configuration; Settings › Mission in the web app edits it.
 rules:
   - name: "dependabot"
     enabled: true

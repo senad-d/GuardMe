@@ -84,7 +84,6 @@ export interface GuardMeCommandContext {
 
 type GuardMeStatusContext = Pick<GuardMeCommandContext, "cwd" | "homeDir" | "isProjectTrusted">;
 
-/** Register the /guardme command. */
 export function registerGuardMeCommand(pi: ExtensionAPI): void {
   pi.registerCommand(GUARDME_COMMAND_NAME, {
     description: "Open GuardMe configuration, general settings, policies, rules, and setup",

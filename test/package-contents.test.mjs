@@ -23,7 +23,6 @@ function packWorkspace(t, files = manifest.files) {
   mkdirSync(join(cwd, "src"));
   copyFileSync(new URL("../src/extension.ts", import.meta.url), join(cwd, "src/extension.ts"));
 
-  // Do not load operator npm config, inherit credentials, or execute lifecycle scripts.
   const env = {
     PATH: nodeDirectory,
     HOME: cwd,
@@ -100,7 +99,6 @@ test("the checker reports working plans alongside legacy violations without reje
 });
 
 test("the checker retains existing forbidden classes and its CLI fails on a violation", async (t) => {
-  // Admit one real document on purpose. The checker must enforce the boundary even when files does not.
   const { cwd, env } = packWorkspace(t, [taskPlan]);
   mkdirSync(join(cwd, "scripts"));
   copyFileSync(new URL("../scripts/check-package-contents.mjs", import.meta.url), join(cwd, checkerPath));

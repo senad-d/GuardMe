@@ -8,6 +8,15 @@ import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-poli
 import { createBuiltInDefaultPolicy } from "../src/config/schema.ts";
 import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
 import { expandStableShellVariables, matchPolicyPathPattern, normalizePolicyPath, pathTargetFromNormalizedPath } from "../src/policy/paths.ts";
+import { stripTrailingSlashes } from "../src/policy/text-utils.ts";
+
+test("path suffix trimming removes only trailing forward slashes", () => {
+  assert.equal(stripTrailingSlashes(""), "");
+  assert.equal(stripTrailingSlashes("///"), "");
+  assert.equal(stripTrailingSlashes("/one//two///"), "/one//two");
+  assert.equal(stripTrailingSlashes("note/\n"), "note/\n");
+  assert.equal(stripTrailingSlashes("name\\/"), "name\\");
+});
 
 async function pathIdentityTree(t) {
   const scratch = await mkdtemp(join(tmpdir(), "guardme-path-identity-"));
@@ -232,4 +241,19 @@ test("stable shell expansion preserves trailing separators and ignores other env
   assert.equal(expandStableShellVariables('cat "$TMPDIR/file"', { TMPDIR: "/tmp/unsafe path" }), 'cat "$TMPDIR/file"');
   const longValue = `/tmp/${"/".repeat(20_000)}suffix/`;
   assert.equal(expandStableShellVariables('cat "${TMPDIR}file"', { TMPDIR: longValue }), `cat "${longValue}file"`);
+});
+
+test("a pattern that can match a process environment counts as one, read from its text alone", async () => {
+  const { mayBeProcessEnvironmentPath } = await import("../src/policy/paths.ts");
+  const matching = [
+    "/proc/self/environ", "/proc/1/environ", "/proc/thread-self/environ", "/proc/1/task/2/environ", "/proc/*/environ", "/proc/[0-9]*/environ", "/proc/[1-9][0-9][0-9][0-9][0-9]/environ",
+    "/proc/s?lf/environ", "/proc/self/env*", "/proc/self/e?viron", "/proc/4242*/environ", "/proc/*/task/*/environ", "/proc/1/task/[0-9]*/environ", "/pro?/1/environ", "/*/1/environ",
+    "/proc/*/e*", "/proc/**/environ", "/**/environ", "/proc/[!a-z]*/environ", "/proc/thread-*/environ", "/proc/./self/environ",
+  ];
+  const other = [
+    "/proc/cpuinfo", "/proc/self/status", "/proc/*/status", "/proc/self/environment", "/proc/x*/environ", "/proc/[a-r]*/environ", "/process/1/environ", "/data/proc/1/environ",
+    "proc/1/environ", "/proc/1/task/x*/environ", "/proc/1/fd/*", "/proc/*/cmdline", "/proc/1/environ/more", "/home/*/environ", "/proc", "/proc/*",
+  ];
+  assert.deepEqual(matching.filter((path) => !mayBeProcessEnvironmentPath(path)), []);
+  assert.deepEqual(other.filter(mayBeProcessEnvironmentPath), []);
 });

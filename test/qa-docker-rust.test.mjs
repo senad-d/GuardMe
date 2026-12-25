@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -11,9 +11,6 @@ import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-poli
 import { evaluateGuardedToolCall, mapToolCallToPolicyRequest } from "../src/events/register-guard.ts";
 import { startGuardMeSession, stopGuardMeSession } from "../src/events/register-lifecycle.ts";
 import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
-
-// Regressions from Mission QA_DOCKER_RUST_2026-11-09 (G1-G6): a Rust port
-// whose agents installed rustup under their run's TMPDIR.
 
 const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
 
@@ -27,7 +24,7 @@ const shell = (command, cwd) => evaluate("bash", { command }, cwd);
 
 async function withTmpDir(run) {
   const previous = process.env.TMPDIR;
-  process.env.TMPDIR = await mkdtemp(join(tmpdir(), "guardme-qa-run-"));
+  process.env.TMPDIR = await realpath(await mkdtemp(join(tmpdir(), "guardme-qa-run-")));
   try {
     await run(process.env.TMPDIR);
   } finally {
@@ -122,7 +119,6 @@ test("G4: native binaries built in the project or TMPDIR run; other binaries and
     const script = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command: "./run.sh" } }, cwd);
     assert.equal(script.request.nativeExecutables, undefined, "scripts keep script inspection");
 
-    // The whole guard: local-script inspection must not refuse the binary as uninspectable.
     const ctx = { cwd, hasUI: false, mode: "print", isProjectTrusted: () => true, ui: { setStatus: () => {}, notify: () => {} } };
     await startGuardMeSession(ctx, { homeDir: join(elsewhere, "home"), environment: {} });
     try {
@@ -156,7 +152,6 @@ test("G6: outside-project refusals name the blocked path", async () => {
   assert.match(write.reason, /Outside-project write .*Blocked path: /);
 });
 
-// Mission my-shop 2026-11-14: an agent's cleanup of its own scratch files waited 267 minutes.
 test("scratch cleanup: a glob in the session's own TMPDIR is removed unattended, other globs are not", async () => {
   await withTmpDir(async (scratch) => {
     const cwd = outsideRoot("guardme-scratch-glob-");
@@ -165,7 +160,6 @@ test("scratch cleanup: a glob in the session's own TMPDIR is removed unattended,
     for (const command of [`rm -f ${scratch}/tester-ava-*`, `rm -rf ${scratch}/results/*.json`, `rm -f ${scratch}/tester-ava-* && rm -rf ${scratch}/results`]) {
       assert.equal((await shell(command, cwd)).outcome, "allow", command);
     }
-    // A glob outside the scratch directory, one that climbs out of it, and one in the project keep asking.
     for (const command of [`rm -f ${join(scratch, "..")}/other-*`, `rm -rf ${scratch}/../*`, `rm -rf ${scratch}/*/../../x*`, "rm -rf src/*", "rm -rf *"]) {
       assert.notEqual((await shell(command, cwd)).outcome, "allow", command);
     }

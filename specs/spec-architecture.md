@@ -83,6 +83,7 @@ Create these implementation files when feature work begins:
 | --- | --- | --- | --- |
 | Command | `/guardme` | Show status, config paths, merged policy summary, setup/help | Implement after config/policy modules exist |
 | Event | `tool_call` | Enforce policy before LLM tool calls execute | Must cover `bash`, `read`, `write`, `edit`, `grep`, `find`, `ls` |
+| Event | `tool_result` | Hide the values of secret variables and of the project's env files in what a tool returns | Covers every tool; the output shown while a command runs is not changed |
 | Event | `before_agent_start` | Add policy guidance after recorded blocked/coached/policy-missing events | Keep concise; do not leak sensitive paths or command output |
 | Event | `session_start` | Load/validate policy, reconstruct warning state, set status | No background jobs |
 | Event | `session_shutdown` | Clear status and release in-memory state | No persistent processes |

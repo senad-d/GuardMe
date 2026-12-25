@@ -1,5 +1,3 @@
-// Development-only shim for local typechecking/runtime smoke tests.
-// The published extension still declares the real pi coding agent as a peer.
 import { Editor } from "@earendil-works/pi-tui";
 
 export class DynamicBorder {

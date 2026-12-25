@@ -22,19 +22,19 @@ The built-in defaults and policies created by Setup's sensible-defaults option i
 - `noDeletePaths`: the `.git` directory, `.git/**` contents, and common package lockfiles.
 - `denyPaths`: `.env`, `.npmrc`, `.pypirc`, `.netrc`, and similar token-bearing files. All `.env.*` files are protected from delete/move/rename by the starter policy, including broad destructive commands aimed at a parent directory containing direct `.env.*` descendants. Non-template variants such as `.env.local` and `.env.production` are additionally read/write protected by the built-in credential classifier; template names (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`) stay readable and editable.
 - `readOnlyPaths`: GuardMe policy and runtime-settings files, so LLM tool calls cannot rewrite policy or toggle GuardMe directly. Outside the project, only readOnlyPaths rules anchored to an absolute or `~/` location grant reads; relative and `**/`-prefixed globs protect against writes without opening reads across the disk.
-- `denyCommands`: cloud CLIs, privilege escalation (`sudo`, `sudoedit`, `doas`), unsafe permission changes, environment dumps (`env` with no wrapped command, `printenv`), and credential-printing subcommands (`gh auth token`, `git credential`, npm authToken lookups).
+- `denyCommands`: cloud CLIs, privilege escalation (`sudo`, `sudoedit`, `doas`), unsafe permission changes, environment dumps (`env` with no wrapped command, `printenv`), and credential-printing subcommands (`gh auth token`, `git credential`, npm authToken lookups). The forms under [Commands that show secrets or need a person](#commands-that-show-secrets-or-need-a-person) are refused the same way without a rule.
 - Unattended mutations: `rm`, `rmdir` and `mv` (including recursive `rm`) of concrete paths are allowed by the default `rm *`, `rmdir *` and `mv *` rules once the path protections pass, when every target is inside the project or under an `allowPaths` rule granting the action (the temp directories by default), so agents can remove or rename their own files. The project root, globs, shell variables other than the stable ones below, `~`, other outside paths, and every other delete-capable command (`find -delete`, `rsync --delete`, `git clean -f`) still require an exact allow rule or user approval.
 - Tool locations: Homebrew (`/opt/homebrew`, `/usr/local/{bin,lib,opt,Cellar}`), system binaries and libraries (`/bin`, `/usr/bin`, `/usr/lib`, `/usr/share`), version-manager installs (nvm, Volta, pnpm, asdf, mise, fnm), and user tool directories (`~/go/bin`, `~/.cargo/bin`, `~/.local/bin`, `~/.gem`) are readable and listable, so `which`, `head -1 $(which tool)` and version checks work; these allowances grant no mutations and credential-like names stay protected.
 - Temp directories: `/tmp`, `/var/tmp` and the macOS per-user temp directory (`/var/folders/*/*/T`) are allowed for read, list, write, edit, delete, move and rename, so scratch files, logs and downloads do not interrupt an agent. Credential-like names and `.env` files stay protected inside them. A project checked out under the temp directory is covered by the same allowance, which weakens the discovery gates there.
-- Shell syntax and builtins: the command after `if`, `while`, `until`, `elif` or `!` is what the rules see; `for`, `select` and `case` headers execute nothing and match like the no-op. `cd` is a list action whose operand goes through the path checks, so `cd` into or out of the project is governed like `ls`. `export`, `unset`, `wait`, `exit`, `return`, `type`, `read`, `jobs`, `disown`, `shift`, `local`, `umask`, `hash`, `false` and `:` are allowed; exporting `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `NODE_OPTIONS` or `BASH_ENV` is denied because it redirects which programs later segments run.
-- Functions and traps: `name () { ... }` and `function name { ... }` headers execute nothing; the body is classified as ordinary segments. `trap` with a function defined in the same command or with `-` adds nothing; `trap` with a quoted command string is classified by that string; `trap` with any other bare word stays unclassified.
+- Shell syntax and builtins: the command after `if`, `while`, `until`, `elif` or `!` is what the rules see; `for`, `select` and `case` headers execute nothing and match like the no-op. `cd` is a list action whose operand goes through the path checks, so `cd` into or out of the project is governed like `ls`. `export` with a name, `unset`, `wait`, `exit`, `return`, `type`, `read`, `jobs`, `disown`, `shift`, `local`, `umask`, `hash`, `false` and `:` are allowed; exporting `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `NODE_OPTIONS` or `BASH_ENV` is denied because it redirects which programs later segments run. The brackets of the regex behind `=~` in `[[ ... ]]` and of a group pattern such as `@(a|b)` belong to their word, as for bash: a `#`, a `;` or a new line in them ends nothing, and a substitution in them is checked. Text that bash versions read differently is refused, and the reason says how to write it: a `case` inside `$(...)`, single quotes in arithmetic such as `$(( '1' ))`, a substitution between single quotes inside `"${...}"`, `<(` in arithmetic, a command in arithmetic with a bracket or quote that has no partner, `$((a); b)` without a space between the brackets, a `${...}` that bash 3.2 ends at another place than later versions, a bracket outside quotes inside a `${...}` in `$(...)`, a comment inside `$(...)` that ends with a backslash, `${ command; }`, which bash 5.3 runs, and more than ten nested levels. bash 3.2 ends `${...}` at its first `}` outside quotes, and later versions first read a `$(...)` or `$((...))` in it to its end, so GuardMe compares both ends. Between double quotes it compares where the quoted text ends, so `"${x:-$(echo a })}"` is read. A backslash and a new line between `$`, `<` or `>` and the bracket, quote or `$` behind it are refused as well: the shell drops both before it reads on, so `$`, such a line break and `(ls)` run `ls`. A line can go on at any other place. `$$` is the shell's process id: outside of quotes and of `${...}`, a `{` or a quote behind it starts nothing, so the line behind `echo $${x` is a command. Between double quotes, inside `${...}` and in the brackets of a word, bash 3.2 reads the `$` before a bracket or quote alone and later versions read `$$`, so `"$${x}"` and `"$$(x)"` are refused there. The same goes for text that the shell reads in two ways: `!(...)` without a space, which is a negated group or, after `shopt -s extglob`, a pattern, when it holds a `#` or a here-document or a `#` follows it, and inside the brackets of a regex or a pattern a `<<`, a `${...}` with a bracket, or a command with a bracket or quote that has no partner.
+- Functions and traps: `name () { ... }` and `function name { ... }` headers execute nothing; the body is classified as ordinary segments. A call is judged by the body of its function only when the definition surely ran and still holds: it is a statement of its own before the call, outside every block, subshell, pipeline and other function, its name is neither quoted nor a special builtin such as `eval`, and the command holds no `unset` and no sourced file. Otherwise the call counts as the command with that name, so `rm -rf src; rm() { :; }` is a dangerous `rm`. `trap` with such a function or with `-` adds nothing; `trap` with a quoted command string is classified by that string; `trap` with any other bare word stays unclassified.
 - Security scanners: `semgrep`, `osv-scanner`, `govulncheck`, `gosec`, `bandit`, `pip-audit`, `brakeman`, `bundle-audit`, and `zizmor` are allowed command families alongside `gitleaks`, `trivy`, `grype`, and `snyk`. Deny rules, parsed path protections, script inspection, and compound-command checks still apply; allowing a scanner is not an OS sandbox for its internal file access or behavior.
 - Toolchains and dev tools: JVM (`java`, `mvn`, `gradle` and their wrappers), .NET, PHP, Ruby, Rust and Python linters, JavaScript test runners and the dev servers and bundlers `npx` launches (`vite`, `serve`, `next`, `playwright`, `webpack` and others) are allowed; `npx` itself is allowed but the tool it launches is checked as its own segment. The project's own `./gradlew` and `./mvnw` run without content inspection, like `gradle` and `mvn`: their generated boilerplate would otherwise block every build; a wrapper outside the project or reached through `..` is still inspected.
 - Image tools and app platforms: lookups and host facts (`command -v`/`-V`, `pgrep`, `id`, `df`, `free`, `nproc`), the tools the Mission container and EC2 image install (database clients `psql`, `mysql`, `redis-cli`; HTTPie, `dig`; `rsvg-convert`, `ffmpeg`, `drawio`; `gcc`/`clang`, `cmake`, `gem`, `rustup`; `k6`, `act`, `pre-commit`, `sonar-scanner`, `terraform-docs`; narrow `openssl` subcommands), Electron (`electron`, `electron-builder`, `electron-forge`, `electron-packager`, `electron-vite`, `electron-rebuild`, `asar`) and Android (`adb`, `emulator`, `sdkmanager`, `avdmanager`, `aapt`/`aapt2`, `apksigner`, `zipalign`, `bundletool`, Kotlin, Flutter, Expo, React Native, Capacitor). `xvfb-run`, `uvx` and `unshare` are wrappers: the command they launch is checked as its own segment. `unshare` without a command starts a shell and is judged as `sh`; with `--root`, `--wd` (`-R`, `-w`) or a namespace file (`--net=FILE`) it needs an exact rule or approval.
 - Stable shell variables: `$HOME`, `$TMPDIR` and `$PWD` (bare or braced, outside single quotes) are checked as the literal paths the shell expands them to from the agent's environment, so scratch under `$TMPDIR` passes like its path. A variable the command itself assigns, exports or unsets, `$PWD` after `cd`, any command with a heredoc, and relative or unusual values keep the unresolved-variable handling.
 - Agent mode (`approvalMode: agent`) has no dialog and no user to ask: a refusal no retry can lift says it is final and names the way that passes (a path in the project or under `$TMPDIR`, a script file instead of a heredoc or inline code); a policy-missing command keeps its one later-turn retry.
-- `dangerousCommands`: forced git clean, `find -delete`, and `rsync --delete` patterns (recursive `rm` outside the project, on globs or on the project root is classified dangerous without a rule), plus file-writing side channels that skip content scanning (`git apply`, `git … core.hooksPath`, `npm pkg set`, `npm set-script`).
-- `protectedCredentialPaths`: cloud, Docker, npm, and netrc credential paths. Keyword-named files (`secrets.yaml`, `my-token.txt`, `credentials.json`) are hard-denied by the built-in credential path classifier, which matches keywords on word boundaries so code files such as `tokenizer.ts` or `secretary.md` are not blocked.
+- `dangerousCommands`: forced git clean, `find -delete`, and `rsync --delete` patterns (recursive `rm` outside the project, on globs or on the project root is classified dangerous without a rule), plus file-writing side channels that skip content scanning (`git apply`, `git … core.hooksPath`, `npm pkg set`, `npm set-script`). Commands that publish or delete on a remote need approval too: `npm`/`pnpm`/`yarn`/`bun`/`cargo publish` without `--dry-run`, `npm unpublish`, `npm deprecate`, `npm token create`/`revoke`, `npm access set`/`grant`/`revoke`, `npm owner add`/`rm`, `gem push`, `twine upload`, `git push --delete`, `git push origin :branch`, `git push --mirror`, `gh repo delete`, `gh secret set`, `gh release delete` and `gh api … DELETE`.
+- `protectedCredentialPaths`: cloud, Docker, npm, and netrc credential paths, database client logins (`~/.pgpass`, `~/.my.cnf`), build tool settings with passwords (`~/.m2/settings.xml`, `~/.gradle/gradle.properties`), the settings of other assistants (`~/.claude.json`, `~/.codex/auth.json`), Pi's model list (`~/.pi/agent/models.json`), and the system files `/etc/shadow` and `/etc/sudoers`. Keyword-named files (`secrets.yaml`, `my-token.txt`, `credentials.json`) are hard-denied by the built-in credential path classifier, which matches keywords on word boundaries so code files such as `tokenizer.ts` or `secretary.md` are not blocked.
 - Built-in credential path classification also catches case variants and glob-like operands such as `Secret.TXT`, `.SSH`, `.SSH*`, or ambiguous `.env*` shell globs before default project allows apply, plus non-template `.env.*` variants such as `.env.local`. Exact template paths such as `.env.example` are not hard-blocked by the built-in classifier unless your policy denies them. Environment reads in inline interpreter code (`process.env`, `os.environ`, `import.meta.env`) are also hard-denied.
 - `allowCommands`: balanced starter command families (`pwd *`, `ls *`, `cat *`, `head *`, `tail *`, `wc *`, `grep *`, `find *`, `rg *`), text/file utilities (`awk *`, `sed *`, `cut *`, `sort *`, `diff *`, `tee *`, `tar *`, and similar), package managers and runners (`npm *`, `npx *`, `pnpm *`, `yarn *`, `bun *`), language toolchains (`node *`, `python3 *`, `pip *`, `cargo *`, `go *`, `tsc *`, `eslint *`, `vitest *`), and `git *`. These patterns are still constrained by deny/path/script protections, and wrapped commands (`xargs *`, `timeout *`, `script *`, `zutty -e`, package runners) still have their inner commands checked segment by segment.
 
@@ -49,7 +49,7 @@ Path protections retain every parsed path/action pair rather than applying the c
 - Curl config files (`-K`/`--config`), remote-derived output names (`-O`/`-J`), expanded options, multiple transfer groups and unresolved file operands require exact approval. Static inspection covers recognized explicit file arguments, not all curl behavior: implicit `.curlrc` settings and future/unrecognized options are not inspected. Mixed read/write commands conservatively apply the write action to all extracted paths. This is not a filesystem sandbox.
 - Supported quoted stdin heredocs are parsed as a unit. Node/Python/Ruby/Perl/PHP bodies receive the existing inline-code checks, shell interpreter bodies receive shell-command checks, and literal `cat`/`wc` stdin stays data. JavaScript imports, arrays and backticks do not become shell commands. The transformation is analysis-only; tool input is never rewritten. Multiple documents, quoted/escaped delimiters and `<<-` tab stripping preserve body boundaries and trailing commands.
 - GuardMe checks visible inline code before asking for consent to uninspected bytes. Consent is for this call only and does not approve any separate command restriction. When a separate approval is needed after that consent, GuardMe asks in the same call.
-- Unquoted, malformed, unsupported-consumer or ambiguously routed heredocs (including pipelines and non-stdin descriptors) fail closed with a heredoc-specific diagnostic. Quoting a delimiter does not disable interpreter credential/environment/cloud guards or authorize shell commands in its body. Proposed file content and scripts outside the project and the session scratch folder retain their exact-command approval requirement, with full heredoc units retained for inspection.
+- Unquoted, malformed, unsupported-consumer or ambiguously routed heredocs (including pipelines and non-stdin descriptors) fail closed with a heredoc-specific diagnostic. Only the command that takes the heredoc counts: a pipeline or a substitution in an earlier command of the same line, before a `;`, is judged on its own, as it is before a line end (`ls | wc -l; python3 - <<'PY'`). Quoting a delimiter does not disable interpreter credential/environment/cloud guards or authorize shell commands in its body. Proposed file content and scripts outside the project and the session scratch folder retain their exact-command approval requirement, with full heredoc units retained for inspection.
 
 ## YAML shape
 
@@ -113,6 +113,8 @@ protectedCredentialPaths:
     reason: "Cloud credentials are protected"
 ```
 
+A tool mapped to `bash` that starts its command in a folder of its own (`cwd`, `workdir`, `workingDirectory` or `working_directory` in its input) is judged as `cd <folder> && <command>`: a relative name counts from that folder, and the folder goes through the checks of `cd`. Pi's own `bash` tool takes no folder.
+
 The built-in mappings `bash`, `read`, `write`, `edit`, `grep`, `find`, and `ls` always map to themselves and cannot be remapped. Global aliases load first, then aliases from a trusted project policy are added. Repeating the same alias-to-contract mapping is deduplicated; a conflicting later mapping reports an error and the earlier mapping remains effective. Project aliases are ignored when the project is untrusted. GuardMe does not infer third-party tool semantics: an unknown or unmapped tool remains outside enforcement. Use `/guardme diagnostics` or the Policies pane to inspect every effective mapping and distinguish built-ins from configured aliases.
 
 Supported path actions are `read`, `list`, `write`, `edit`, `delete`, `move`, and `rename`. Command rules match normalized executable shell segments with simple glob syntax where `*` and `?` can match path separators inside command arguments. A trailing argument wildcard ending in ` *` is optional, so `ls *` matches both `ls` and `ls -lh`, and basename candidates allow `ls *` to match `/bin/ls -lh` during policy evaluation. Redirection operators are syntax within an executable segment, not standalone commands, so a pattern such as `2>*` does not independently allow stderr redirection. GuardMe recognizes the exact `/dev/null` path as a built-in sink, so that redirection leaves the underlying command classification intact; redirects to regular files remain write operations. Command rules do not support `actions`; command rules that include `actions` are rejected instead of being applied with surprising scope. Deny and dangerous command rules are also checked against executable shell segments, absolute executable paths, and common wrapper/subcommand forms, so `sudo`, `sudoedit`, `chmod 777`, or `rm -rf` appended after another command is still governed by the matching rule. `command`, `builtin`, `noglob`, `nohup` and `exec` are prefix wrappers: the wrapped command is what gets classified and matched. Unsupported policy `version` values are reported as errors and their rules are ignored. Rules with malformed, empty, or path-incompatible `actions` lists are reported and are not broadened into all-action allow rules.
@@ -131,7 +133,7 @@ Supported path actions are `read`, `list`, `write`, `edit`, `delete`, `move`, an
 
 - `allowPaths`: permits matching path actions when no deny or hard protection matches.
 - `denyPaths`: blocks matching path actions and wins over `allowPaths`.
-- `zeroAccessPaths`: blocks all access, including reads, lists, writes, edits, deletes, moves, and renames.
+- `zeroAccessPaths`: blocks all access, including reads, lists, writes, edits, deletes, moves, and renames. For shell commands it does not depend on the command: see [What `zeroAccessPaths` stops in shell commands](#what-zeroaccesspaths-stops-in-shell-commands) and [What `zeroAccessPaths` does not stop](#what-zeroaccesspaths-does-not-stop).
 - `readOnlyPaths`: allows read/list but blocks mutations.
 - `noDeletePaths`: blocks delete, destructive move, and destructive rename, including broad destructive commands aimed at a directory containing protected descendants such as `.git`.
 - `allowCommands`: permits matching executable shell segments only when no deny rule, hard-deny, protected path rule, outside-project path requirement, or script-content violation matches. Wildcard allow rules can approve non-dangerous safe command families such as `pwd *`, `ls *`, `cat *`, `grep *`, and `find *` after path gates pass. Exact allow command rules are required for dangerous, delete, move, and rename shell segments. A compound command is allowed only when every executable segment is allowed, or when a compatible exact whole-command rule matches after all deny/path gates pass.
@@ -139,19 +141,352 @@ Supported path actions are `read`, `list`, `write`, `edit`, `delete`, `move`, an
 - `dangerousCommands`: blocks the first matching fingerprint with coaching; repeated fingerprints require user approval.
 - `protectedCredentialPaths`: protects credential-like paths such as cloud config directories and secret files.
 
+### File patterns in shell commands
+
+In `wc -l src/*.ts`, `cat docs/{a,b}.md` or `sed -i s/a/b/ src/*.ts`, GuardMe finds the files behind the pattern and checks each one like a typed name. The shell then runs the command as typed, and the pattern itself needs no approval. One protected file behind it refuses the call, and the reason names that file. This holds for every command that GuardMe knows to read files, and for `sed -i`.
+
+- A pattern behind a wrapper is checked the same way: `time wc -l src/*.ts`, `timeout 5 wc -l src/*.ts`, `npx prettier --check docs/*.md`. A pattern for a child that writes or deletes (`time rm docs/*.md`) stays refused.
+- `**` matches one folder level, as in a bash without `globstar`: `src/**/*.ts` is read as `src/*/*.ts`.
+- A pattern is read in the folder that the call is in when it uses the pattern. Before any folder change that is the start folder (`wc -l src/*.ts && cd docs`). Behind `cd FOLDER &&` it is that folder (`cd docs && wc -l *.md`).
+
+A pattern that GuardMe cannot check stays refused, and the reason says why:
+
+- It matches no file, or the call reaches more than 512 files.
+- It holds a variable, a command, a group such as `@(a|b)`, quoted pattern characters, or the home folder of another user.
+- A file name behind it starts with a dash, so the command would take it as an option.
+- GuardMe cannot tell the folder or how patterns match: a `cd` that may fail before the pattern (`cd docs; cat *.md`), a `cd` to a folder that a variable names, `pushd`, a folder change in a loop, `shopt`, `eval`, a sourced file, a `trap` for another signal than `EXIT`, or `GLOBIGNORE`.
+- It is in a redirect, a substitution, a nested shell such as `bash -c`, or a shell script. A pattern in a `package.json` script is checked in the folder of that package.
+- `BASH_ENV`, `ENV` or `BASHOPTS` is set for Pi, because the shell can then start with other options.
+
+Name the files instead, or search a folder: `rg -g '*.ts' text src`.
+
+What `?`, a set such as `[a-z]` and a capital letter match depends on the version and language of the shell. GuardMe compares them loosely, so a protected file with a similar name can refuse the call. It looks at the files that exist before the call, not at one that the call itself creates.
+
+### Loop variables
+
+In `for f in docs/*.md; do head -5 "$f"; done`, GuardMe reads the list of the loop and checks each file that `$f` names, as if the call named it. A protected file in the list refuses the call, and the reason names that file: `for f in .env docs/a.md; do cat "$f"; done`.
+
+- The list may hold names, patterns, brace lists (`src/{a,b}.ts`), a range of numbers or letters (`{1..3}`), `~/` paths and `$HOME`.
+- The variable may stand in a longer name (`"$d/main.tf"`) and inside a command substitution (`"$(basename "$f")"`).
+- This goes for a command that reads or lists. A place to write is not read this way: `cp "$f" "$f.bak"` and `> "$f.log"` are judged as before.
+
+GuardMe leaves the variable unread, and the call is judged as before, when:
+
+- A value comes from a command (`for f in $(ls)`), from `read`, or from another variable.
+- The call sets the variable another way too, reads it before the loop, defines a function, or uses `eval` or a sourced file.
+- A file name holds a space or another special character and the call uses the variable without double quotes.
+- The variable is used in a nested shell (`sh -c 'cat "$f"'`), where it has another value.
+- The list holds more than 256 names.
+
+### Path rules behind a folder change
+
+A file name in a command counts from the folder of the call and from every folder that the call can run that command in. So a rule holds behind `cd` as it does for the full path. With `denyPaths: closed/**`, GuardMe refuses `cd closed && cat one.txt` like `cat closed/one.txt`, and the reason names `closed/one.txt`. This goes for:
+
+- `denyPaths`, `protectedCredentialPaths`, `readOnlyPaths` and `noDeletePaths`, also the built-in ones: `cd .pi && echo x > guardme.yaml` and `cd .git/hooks && echo x > pre-commit` are refused.
+- The boundary of the project. Behind `cd` to a folder outside the project, a write, an edit or a delete with a relative name needs an `allowPaths` rule for that folder, as for its full path.
+- A script. `cd src && bash x.sh` runs `src/x.sh`, so GuardMe inspects that file and not an `x.sh` in the folder of the call. The names in the script start in `src` too. `cd src && npm run build` reads the nearest `package.json` from `src` upward.
+
+GuardMe follows `cd`, `pushd`, `env -C`, a folder option of a command (`git -C`, `make -C`, `tar -C`, `--cwd`, `--prefix`, `--directory`), the folder that `find … -execdir` names, and a folder of `CDPATH` when the name is there. A command counts from the folders entered before it. Behind `cd src &&` that is `src`. Behind `cd src;` or on the next line it is `src` and the folder of the call, because the command also runs when `cd` fails. In a loop or a function a name counts from every folder of the call, and a `cd` inside `$(…)` counts only there.
+
+GuardMe does not follow:
+
+- A folder that only a sourced file (`source`, `.`), an `alias` or a shell option such as `cdable_vars` changes.
+- A folder with a value it does not know, such as `git -C "$dir"`. `cd "$dir"` is refused.
+- `find . -execdir` in the folders below the one it names.
+
+A link that the call itself makes is followed: `ln -s docs d && cd d && echo x > a.md` is judged as a write of `docs/a.md`. See [Links that a call makes](#links-that-a-call-makes).
+
+A `cd` inside `( … )` counts for the commands behind the brackets too. So `(cd closed && ls); cat one.txt` is refused, although `cat` runs in the folder of the call.
+
+`denyPaths` rules that deny reading and `protectedCredentialPaths` hold for every command behind a folder change too: `cd closed && sort one.txt` is refused like `sort closed/one.txt`. See [Path rules for every word of a command](#path-rules-for-every-word-of-a-command).
+
+Each `cd` can double the folders that a later name counts from, because the command also runs when `cd` fails. GuardMe checks up to 20,000 pairs of a word and a folder in one call and refuses a call above that, with the reason. Change the folder in fewer steps, or run the commands in separate calls.
+
+### Path rules for every word of a command
+
+`denyPaths` and `protectedCredentialPaths` do not depend on the command. With `denyPaths: closed/**`, GuardMe refuses `sort closed/one.txt`, `jq . closed/one.txt`, `git add closed/one.txt` and `npx prettier --check closed/one.txt` like `cat closed/one.txt`.
+
+- A word counts when it names an existing file under the rule. A listing (`ls closed`, `find closed -name '*.txt'`, `du -sh closed`), a text (`echo closed/one.txt`, a commit message with other words) and a search pattern name no file.
+- A command that GuardMe knows keeps the judgement of its own action. A `denyPaths` rule for `[write]` leaves `sort closed/one.txt` alone, and a rule for `[read]` leaves `touch closed/one.txt` alone. This goes per command: in `ls closed/one.txt; sort closed/one.txt` the listing does not open the file for `sort`.
+- `cut` is a text utility like `sort`: `git log --oneline | cut -c1-80` and `cut -d: -f1 file` run, and a protected file is refused for it as for every other command.
+- `readOnlyPaths` and `noDeletePaths` stop changes, so they hold for the commands GuardMe knows to change files. Besides `rm`, `mv`, `cp`, `tee`, `sed -i`, `touch`, `mkdir`, `tar`, `zip`, `dd`, `curl -o` and redirects, these are `ln` (the link it creates, and for a hard link the file it names), `wget -O`/`-P`/`-o`, `unzip -d`, `sort -o`, the second file of `uniq`, `awk '{ print > "file" }'`, a sed script that writes (`sed -n 'w FILE'`, `sed 's/a/b/w FILE'`), and the git forms that name a file of the working tree: `git mv`, `git rm`, `git checkout <tree> -- <file>`, `git restore`, `git clone <url> <folder>`, `git init <folder>`, `git worktree add`/`remove`/`move`, `git archive -o` and `--output=`. A git path that only a variable gives (`git init "$dir"`) is not known and stays as it is.
+- A command that reads, writes, moves or deletes a folder reaches the files in it. A rule that covers every entry of a folder (`closed/**`, `docs/**`) holds for the folder itself: `cp -r closed out`, `tar -cf a.tar closed`, `grep -r x closed`, `cp x docs`, `mv x docs`, `rm -rf docs` and `mv docs old` are refused. A rule for some files of a folder (`src/generated/**`, `**/*.key`) holds when a folder above them is copied, moved, removed or packed: see [Archives and folders taken whole](#archives-and-folders-taken-whole).
+- The built-in rule `**/.pi/**` therefore keeps the folder of GuardMe's own policy: `rm -rf .pi`, `mv .pi old`, `cp -r x .pi` and `ln -s x .pi` are refused, and so is a delete or move of a folder that holds a `.pi` folder directly.
+
+GuardMe reads what a tar, gzip or zip archive holds and judges each file where it lands: see [Archives and folders taken whole](#archives-and-folders-taken-whole).
+
+### What `zeroAccessPaths` stops in shell commands
+
+The other path sections check the files of the commands GuardMe knows. `zeroAccessPaths` checks every word of every shell command, so a rule also holds for a command GuardMe does not know, inside `bash -c` and other wrappers, and in the shell and package scripts GuardMe inspects. No allow rule, retry or approval lifts the refusal. With a rule for `~/.pi/agent/keys.env`, GuardMe refuses:
+
+- A word that leads to the file: an argument (`sort ~/.pi/agent/keys.env`), the value of an option or key (`jq -n --rawfile k ~/.pi/agent/keys.env '$k'`, `--env-file=/home/me/.pi/agent/keys.env`), one side of a colon (`docker run -v ~/.pi/agent/keys.env:/k`), a redirect, a variable, the default value of a variable (`${f:-~/.pi/agent/keys.env}`), a pattern (`sort ~/.pi/agent/*.env`), or an existing link.
+- A name that the call hands to another command: `echo ~/.pi/agent/keys.env | xargs sort`, `sort "$(echo ~/.pi/agent/keys.env)"`, `read f <<< ~/.pi/agent/keys.env; sort "$f"`, the argument of a shell function, or a list that the call writes first. Each part of such a text counts.
+- A relative name, from wherever the call can start it: the folder of the call, every folder it changes to (`cd src`, `env -C src`, `git -C src`, or the home folder for a bare `cd`), and every folder that `find … -execdir` starts a command in. This also holds through a link, through `CDPATH`, and through a link that the call makes first. Behind `cd src &&` only `src` counts, because the call ends when `cd` fails. A name that climbs (`../keys.env`) or follows an unknown value (`$D/keys.env`, `$(pwd)/keys.env`) also counts from every folder above and from the home folder.
+- A word that names a folder which holds the file, because the command could read everything in it: `cp -r ~/.pi/agent out`, `ln -s ~/.pi/agent link`, `tar -cf a.tar ~/.pi`, `grep -r x ~/.pi`. The same holds for a search that starts in such a folder without naming it (`env -C ~/.pi rg x`), for Pi's `grep` tool, and for a folder in a variable that a command uses (`d=~/.pi/agent; jq . "$d/settings.json"`). Name the files or folders you need instead.
+- A listing of such a folder whose names go to another command: `ls ~/.pi/agent | xargs cat`, `find ~/.pi/agent -exec cat {} +`, `for f in ~/.pi/agent/*; do sort "$f"; done`.
+
+These stay allowed: a listing that shows only names or metadata (`ls ~/.pi/agent`, `find ~/.pi/agent -name '*.env'`, `du`, `stat`, `tree`), a test (`[ -d ~/.pi/agent ] && …`), text that mentions the path (`echo`, `printf`, a commit message, a search pattern that does not start with the full path), and other files in the same folder (`jq . ~/.pi/agent/settings.json`).
+
+How far a rule reaches depends on its pattern:
+
+- An absolute or `~/` rule covers every folder above the file, the project folder included. With a rule for `/work/app/keys/**`, `cp -r . out` and `npx eslint .` in `/work/app` are refused, and `npx eslint src` is not.
+- A project rule (`vault/**`) covers existing files and its own folder `vault`, but not the project folder above it: `git add .`, `npx eslint .` and `rg x .` stay allowed. A copy, a move, a removal or an archive of a folder above is judged file by file, so `cp -r . out`, `tar -czf a.tgz .` and, with a rule for `config/keys.json`, `cp -r config out` are refused.
+- A rule with `**/` before the last name covers the files, not the folders in between. With `~/work/**/key`, `cp -r ~/work out` is refused and `cp -r ~/work/app out` is not.
+- A pattern counts for every file the shell can make of it. With `**` or more than 4,096 matches it also counts as the folder before it, and an endless row of braces as any file, unless the word also holds a variable. A group such as `@(a|b)` counts as `*`, hidden files included. In quotes, `*`, `?` and braces still count, because a program can expand them itself (`npx prettier --check 'vault/*.txt'`).
+
+### What `zeroAccessPaths` does not stop
+
+GuardMe reads the words of a command. It does not see which files a program opens, so these can still read a protected file:
+
+- Interpreters, scripts and programs: `python3 -c "..."`, `node file.js`, `npm test`, a compiled test. GuardMe checks the commands in a shell or package script, not the files that the code behind them reads. The same holds for a small program inside an argument, such as `sed 'r FILE'`, `awk` with `getline`, `git -c core.pager='sort FILE'`, or an `alias`. For shell code sent as text (`echo 'sort FILE' | sh`) GuardMe asks and shows the command, and an approval runs it.
+- Names that are not in the command: read from a file (`while read f; do sort "$f"; done < list.txt`, `sort "$(cat list.txt)"`), put together by a program (`sort "$(dirname ~/.pi/agent/x)/keys.env"`), made from another name (`${f/a/b}`), or put together from a value GuardMe does not know (`sort $D/*`, `sort ${A}nt/keys.env`, `env -C $D sort ../keys.env`). With a project rule for `config/keys.json` this includes `for d in config; do jq . "$d/keys.json"; done`.
+- Code that the shell runs later from a text: `PS4='$(sort FILE)'` with `set -x`, or an array index in the value of a variable.
+- A copy made earlier, a link whose name or target the call does not give (`ln -s "$dir" out && sort out/keys.env`), and a link inside a folder that a search follows (`grep -R x .`).
+- For a protected file inside the project, commands that work on the whole project without naming it: `rg x .`, Pi's `grep` tool on the project folder, `git diff`, `git log -p`, `find . -execdir sort one.txt ';'`.
+- A mount of the whole disk (`docker run -v /:/host`). A lone `/` counts only for commands GuardMe knows to take it as a path.
+
+An agent that can run code of its own can therefore read every file its user can read. To keep a secret from such an agent, keep the file off its machine or out of its container, or run the agent as a user that cannot read the file.
+
+## Commands that show secrets or need a person
+
+Some forms of a default-allowed command print inherited secrets, hand out stored credentials, or start work GuardMe cannot see. GuardMe judges these forms by their arguments, before any allow rule.
+
+Refused, like `env` and `printenv`:
+
+- A listing of the shell variables: `export`, `export -p`, a bare `set`, `declare`, `declare -p`, `declare -x`, `typeset`. `export NAME=value`, `set -e`, `set -- a b`, `declare -f` and `declare -p NAME` are ordinary. `set $x` and `export $x` are refused, because they list the variables when `$x` is empty.
+- A process listing with environments: `ps e`, `ps eww`, `ps auxe`, and `ps -E` on macOS. `ps aux`, `ps -ef` and `ps -eo pid,etime,command` are ordinary.
+- A stored token: `gh auth token`, `gh auth status -t`/`--show-token`, `gh auth git-credential`, and the `pi auth` commands that print or change a credential (`print-api-key`, `print-bearer-token`, `login`, `logout`, `check --credentials`). `pi auth check` says whether a provider is ready and is ordinary. `git -c credential.helper='!gh auth git-credential' push` is ordinary too: git gets the token, and nothing prints it.
+- A resolved configuration: `docker compose config` and `docker-compose config`, which print every variable with its value, also from an env file. `--quiet`, `--services`, `--volumes`, `--profiles` and `--images` are ordinary. `kubectl get secret` with an output format other than `name` or `wide`.
+- The file of a process environment on Linux: `/proc/<pid>/environ`, `/proc/self/environ` and the same file of a thread, as a word of any command (`sort /proc/1/environ`, `cut -c1-80 /proc/self/environ`, `node tool.js /proc/self/environ`), as a pattern that can match one (`/proc/*/environ`), behind a folder change, in a variable, and by name inside inline code or a script. A listing or a test of the file (`ls -l`, `stat`, `test -r`) shows no value and is ordinary, and so are the other files of a process (`/proc/self/status`).
+- A program that reads the environment: a jq filter with `env` or `$ENV`, an awk program with `ENVIRON`, `npm run env`, `yarn env`, and inline code with `process.env`, `os.environ`, `os.getenv`, Ruby `ENV`, Perl `%ENV`, or PHP `getenv()`, `$_ENV` and `$_SERVER`.
+- A print of a secret variable: `echo $API_TOKEN`, `printf '%s' "$DATABASE_URL"`, `echo $API_TOKEN | base64`, `base64 <<< "$API_TOKEN"` and `declare -p API_TOKEN`, when the variable is set for the agent and named like a secret (`TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `AUTH`, `CREDENTIALS`, a database address, and similar). The reason says how to test the variable instead: `[ -n "$API_TOKEN" ] && echo set` or `${API_TOKEN:+set}`. `GUARDME_SECRET_VARIABLES` names more variables that hold a secret, separated by commas or spaces (`GUARDME_SECRET_VARIABLES=ACME_LICENSE,SERVICE_URL`). Whoever starts Pi sets it, and a command cannot change it. A length (`${#API_TOKEN}`), another use (`curl -H "Authorization: Bearer $API_TOKEN" …`), a write to a file, a pipe to a program that shows nothing (`wc -c`, `docker login --password-stdin`), an unset variable and a variable the command sets itself are ordinary.
+- A copy of a secret variable that the call prints: `x=$API_TOKEN; echo $x`. The copy counts through `export`, `local`, `declare`, `printf -v`, `read … <<< "$API_TOKEN"`, a `for` list, a name reference (`declare -n`), `${!name}` and a second copy (`y=$x`). A copy that is only tested or handed on runs: `x=$API_TOKEN; [ -n "$x" ] && echo set`, `h="Authorization: Bearer $API_TOKEN"; curl -H "$h" …`. What a command returns is no copy: `x=$(curl -H "Authorization: Bearer $API_TOKEN" …); echo "$x"` runs.
+- A secret variable in a call that turns on tracing: `set -x`, `set -o xtrace`, `set -euxo pipefail`, `bash -x`, `sh -x -c '…'`. With tracing the shell prints each command with its values, also a test such as `[ -n "$API_TOKEN" ]`. The same holds for a script that runs traced and uses the variable: `bash -x script.sh`, a first line `#!/bin/bash -x`, and `set -x` inside the script. A traced call that uses no secret variable runs.
+- A secret variable in a transfer that prints its request: `curl -v`, `curl --verbose`, `curl --trace`, `curl --trace-ascii`, `wget -d`, and `http -v` of HTTPie, with the variable in a header, a user, a body or the address. Without the verbose option the call runs. `curl -sS -o /dev/null -w "%{http_code}"` shows the status.
+- Terraform, OpenTofu and Terragrunt in a form that shows sensitive values: `terraform output -json`, `terraform output -raw NAME`, `terraform output NAME`, `terraform show -json` and `terraform state pull`, also behind `-chdir=DIR`. `terraform output` alone, `terraform show`, `terraform state list` and `terraform state show ADDRESS` hide sensitive values and run, and so do `fmt`, `validate`, `init` and `plan`.
+- A Terraform console that gets its expressions from a place GuardMe does not see (`terraform console < file`, `cat file | terraform console`), or an expression with `nonsensitive`. `echo 'EXPRESSION' | terraform console` and `terraform console <<< 'EXPRESSION'` run.
+- A mode that lets every user write a file: `chmod 777`, `0666`, `a+w`, `o+w`, in each spelling and with `-R`.
+
+Asked once per call, with no saved rule and no agent retry:
+
+- A new Pi session: `pi`, `pi -p …`, `pi --mode rpc`, with or without `--no-extensions`. Nothing shows GuardMe that the new session is guarded. `pi --version`, `pi --help`, `pi list` and `pi --list-models` are ordinary. So is a session that has no tools and prints and ends (`pi -p --no-tools …`, `pi --mode json --no-tools …`), because it can change nothing. A file given as `@file` is checked as a read.
+- `pi install`, `pi remove`, `pi uninstall`, `pi update`, `pi config` and `pi mcp`, which change which extensions Pi loads, GuardMe among them.
+- `envsubst`, which writes the values of environment variables into its output.
+- A sed script that runs its input as a command (`sed e`, `sed 's/x/y/e'`), and a sed script that GuardMe cannot read to its end, such as `sed -n "$script" file`. See [sed scripts](#sed-scripts).
+
+In `agent` mode and without an approval dialog these calls are refused.
+
+### Secret values in what a tool returns
+
+The refusals above stop a command before it runs. They cannot name every program that prints a value. So GuardMe also checks what each tool returns. Before a result is stored and sent to the model, the value of each secret variable is replaced with `[hidden by GuardMe: $NAME]`, and each secret value of an env file of the project with `[hidden by GuardMe: NAME in FILE]`.
+
+- This holds for every tool: `bash`, `read`, `grep`, and the tools of other extensions. The text, the structured content and the details of a result are checked.
+- The variables are the same as for a print: set for the agent, and named like a secret or listed in `GUARDME_SECRET_VARIABLES`.
+- The env files are `.env` and `.env.*` in the folder of the session and below it, the files that the path rules protect. GuardMe reads them itself before each result, so a changed or a new file counts at once. The values stay in memory. A key counts like a variable with the same name: `API_TOKEN=…` is hidden, `PORT=3000` and `API_URL=…` are not.
+- This covers code that reads an env file under a name it puts together, which no path rule can see. `python3 -c "print(open('.e'+'nv').read())"` runs, and the model gets `API_TOKEN=[hidden by GuardMe: API_TOKEN in .env]`.
+- A value is found as it is, in JSON, in an address (`%2F`) and as base64, also inside a longer encoded text such as `env | base64` or an `Authorization: Basic` header. For an address with a password (`postgres://user:PASSWORD@host/db`) the password is found on its own. For a value of several lines, such as a private key, each line is found.
+- No command is refused for this, and no person is asked. `basename "$API_TOKEN"`, `git log --format="$API_TOKEN"`, `make -p`, `cmake -E environment`, a copy of `env` under another name and a script that prints the variable all run. Their output shows the marker in place of the value.
+
+Left as they are, because they are no secret or would hide ordinary text:
+
+- A value shorter than 8 characters.
+- A word of letters shorter than 16 characters, such as `postgres` or `changeme`. A variable listed in `GUARDME_SECRET_VARIABLES` is hidden from 8 characters on, whatever it holds.
+- A value that is the path of a file that exists, such as `GOOGLE_APPLICATION_CREDENTIALS=/path/key.json`. In an env file the path may start at the folder of that file.
+- A value of an env file that a template file of the project holds too (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`), such as a placeholder. The template is public. A key listed in `GUARDME_SECRET_VARIABLES` is hidden all the same.
+
+A hidden value is hidden wherever it appears, also in a source file that holds the same text.
+
+Not covered:
+
+- A value that a command changes before it prints it, in a way not named above: reversed, as hex, split over lines, or encrypted.
+- The output that Pi shows while a command still runs. A person sees it on screen, and a program that drives Pi over RPC gets it as `tool_execution_update`. The result that follows is checked.
+- The output of a command that a person types with `!`.
+- A secret in another place than the environment of the agent and the env files named above: a key file, a credential store of the home folder, an env file above the folder of the session, or a value in Terraform state. The path rules protect these files.
+- An env file of more than 256 KB, more than 64 env files, and an env file that lies deeper than the first 2,000 folders of the project. The folders `node_modules`, `.git` and build output are passed over.
+- A secret under a key that is not named like one and is not listed in `GUARDME_SECRET_VARIABLES`.
+- A value that a command sends somewhere else, such as over the network.
+
+When GuardMe is switched off, results are not changed. When GuardMe cannot check a result, the result is replaced by a notice and marked as an error.
+
+### Files that find hands to a command
+
+`find … -exec` and `find … | xargs` give a command its file names at run time. When the command only reads, GuardMe lists the files itself while it checks the call and judges each one like a typed name. The call then runs as typed, with no question:
+
+- `find src -name '*.ts' | xargs wc -l`
+- `find docs -type f -exec grep -n TODO {} +`
+- `find src tests -type f \( -name '*.ts' -o -name '*.json' \) -print0 | xargs -0 wc -l | sort -n | tail -3`
+
+One protected file in the list refuses the call, and the reason names that file. Leave its folder out (`-not -path './vault/*'`) or search with `rg`.
+
+GuardMe lists the files only when all of this holds:
+
+- `find` names folders inside the project, and its tests are `-name`, `-iname`, `-path`, `-ipath`, `-type`, `-maxdepth`, `-mindepth`, `-size`, `-newer`, `-mmin -N`, `-mtime -N`, `-empty`, `-prune`, `-print` and `-print0`, with `!`, `-not`, `-a`, `-o` and brackets.
+- The command that gets the names is `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `ls`, `sed` without `-i`, `stat`, `file`, `basename`, `dirname`, `du`, `nl` or a checksum tool.
+- Between `find` and `xargs` stand only `sort`, `uniq`, `head`, `tail` and `grep` with `-E`, `-F`, `-i`, `-v`, `-w` or `-x`. `xargs` takes `-0`, `-r`, `-n` and `-P`.
+- Every other command of the call only reads or prints, so no file can appear between the check and the run. A call with `cd`, `npm`, `awk`, a script, `cp`, `mv`, `ln` or another program keeps the rule below, and so does an option that starts a program (`rg --pre`).
+- A file name with a space or another special character goes through `-print0 | xargs -0` or `-exec`.
+- The list holds no more than 512 files, and the first `find` on `PATH` is the one of the system.
+- Nothing else in the call needs an approval. When something does, GuardMe asks as described below, so the files are checked again after the answer.
+
+Every other call of this kind keeps the earlier rule. An approval releases it only when GuardMe can list the files itself: the call is a single `find` on one folder in the project, or `git ls-files`, and passes plain names to `cat`, `head`, `tail`, `wc`, `ls`, `sha256sum`, `md5sum` or `grep` (or to `rm` with `-exec`). GuardMe then checks each file and runs the command on the listed names. A call where the names are only text, such as `ls src | xargs echo`, can be approved too. Any other call is refused: list the files first and name them, or search with `rg` or `grep -r`.
+
+### Text commands inside a command substitution
+
+A command inside `$(…)` or backticks whose argument is a variable is refused, because GuardMe cannot tell which file it reaches: `x=$(cat "$f")`. A command that only handles text is not: `$(basename "$f")`, `$(dirname "$f")`, `$(echo "$x")`, `$(printf '%s' "$x")`, `$(command -v "$tool")`, `$(type "$tool")` and `$(which "$tool")` run. What such a command prints is still an unknown value, so `cat "$(echo "$f")"` is judged like `cat "$f"`. Behind a wrapper (`nice basename "$f"`) and inside a nested shell the earlier rule holds.
+
+### Commands handed to another program
+
+Some calls hand a command or a program to another program to run. GuardMe reads that text and judges it like a typed command:
+
+- git: `git rebase --exec 'CMD'`, `git bisect run CMD`, `git submodule foreach 'CMD'`, an alias (`git -c alias.x='!CMD'`), `git difftool --extcmd`, `git grep -O`, `--upload-pack`, `--receive-pack`, a transport `ext::CMD`, and a setting that names a program: `core.pager`, `core.editor`, `core.sshCommand`, `core.fsmonitor`, `diff.external`, `diff.<name>.textconv`, `merge.<name>.driver`, `filter.<name>.clean`, `pager.<command>`, `gpg.program` and the like. The setting counts with `-c`, with `git config`, and with `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`.
+- A variable that names a program: `PAGER`, `GIT_PAGER`, `MANPAGER`, `BAT_PAGER`, `EDITOR`, `VISUAL`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_EXTERNAL_DIFF`, `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_PROXY_COMMAND`, `RSYNC_RSH`, `KUBE_EDITOR`, `LESSOPEN`, `LESSCLOSE` and `npm_config_script_shell`. It counts before a command, with `export`, and set on its own (`PAGER=./x.sh; git -p log`).
+- An option that names a program: `tar --to-command`, `tar --use-compress-program` and `-I`, `rsync -e`, `zip -TT`, `rg --pre`, `sort --compress-program`, `fd -x` and `-X`, `nodemon --exec`, `bat --pager`, `wget --use-askpass`, `npm --script-shell` and `make SHELL=`.
+- A command inside a program text: `awk 'BEGIN { system("CMD") }'` (see [awk programs](#awk-programs)), `sed '1e CMD'`, `sqlite3 db '.shell CMD'`, `psql -c '\! CMD'`, `mysql -e 'system CMD'` and `gh alias set x '!CMD'`.
+- tmux: the command of `new-session`, `new-window`, `split-window`, `respawn-pane`, `display-popup`, `run-shell`, `pipe-pane` and `if-shell`, and the text of `send-keys`. The command starts at the first word that is no option of tmux, so `tmux new -d sh -c 'CMD'` is read whole.
+
+For such a command:
+
+- A deny rule, a hard refusal and the forms above hold. `git rebase --exec 'sudo ls'` is refused like `sudo ls`, and `tmux new -d 'pi -p …'` asks like `pi -p …`.
+- The files it names go through the path rules: `tmux new -d 'echo x > ~/.bashrc'` and `git rebase --exec 'cp x .pi/guardme.yaml'` are refused.
+- A script or code that it runs is inspected like one the call runs itself. `PAGER=./x.sh git log`, `git rebase --exec ./x.sh HEAD~1`, `git -c core.fsmonitor=./x.sh status`, `rg --pre ./x.sh TEXT docs` and `tmux new -d 'python3 x.py'` are judged like `./x.sh` and `python3 x.py`. This holds inside a shell script and inline code too.
+- A command that GuardMe refuses when it is typed is refused here, also when the reason is that GuardMe cannot read it: `tmux new -d -- node -e 'CODE' "$dir/out.json"`.
+- An allow rule is not needed for it, so `git rebase --exec 'npm test'` runs as before.
+
+A person is asked once per call when GuardMe cannot read what runs. In `agent` mode and without an approval dialog the call is refused:
+
+- A value names the program: `PAGER="$X" git log`, `git -c core.pager="$P" log`.
+- The program is a shell or an interpreter without a program text, so it runs what the other program feeds it: `PAGER=sh git log`, `GIT_EXTERNAL_DIFF=python3 git diff`, `rg --pre sh TEXT docs`, `tar --to-command=sh -xf a.tar`, `awk '{ print | "sh" }'`. A shell in a new tmux window (`tmux new -d bash`) and `make SHELL=/bin/bash` are ordinary.
+- The text is no shell command that GuardMe can read. Text typed with `tmux send-keys` is free of this, because it can go to any program.
+- git gets settings or helper programs from a place GuardMe does not read: `-c include.path=FILE`, `git config include.path FILE`, `GIT_CONFIG_GLOBAL=FILE`, `GIT_CONFIG=FILE`, `--config-env`, a changed `HOME` or `XDG_CONFIG_HOME` before git, `--exec-path=DIR`, `GIT_EXEC_PATH`, and `--template=DIR` of `git init` and `git clone`. `GIT_CONFIG_GLOBAL=/dev/null` and `HOME=~` are ordinary.
+- `fd -x` and `fd -X` hand files to a command at run time, and GuardMe cannot list them.
+
+Not followed: a file name that only a value of the shell gives (`tmux new -d "cmd > $LOG"`), a program named in a settings file that the call does not point to (the config of a repository reached with `git -C`, a tmux config, an npm config file), a command typed into a program that runs in a tmux window, and a program that a container or a build tool starts. A handed command inside a script file is read too: see [Scripts that a script starts](#scripts-that-a-script-starts).
+
+Inline code (`node -e`, `python3 -c`, `ruby -e`, `perl -e`, `php -r`) gets the checks of a script file: a command it starts is judged like a typed command, a start with a computed command needs approval, and a write or delete of an absolute path, a home path, GuardMe's own files, or the hooks and settings of git (`.git/hooks/*`, `.git/config`) goes through the path rules. `node -e "require('child_process').execSync('sudo ls')"` is refused, and `node -e "require('child_process').execSync('git status')"` runs.
+
+GuardMe reads the text of the call. It follows a secret variable into a copy that the call makes (see [Commands that show secrets or need a person](#commands-that-show-secrets-or-need-a-person)). It does not follow a value into a file (`echo "$API_TOKEN" > t.txt` and a later `cat t.txt`), into the argument of a function or a program (`sh -c 'echo $0' "$API_TOKEN"`), or into a command that a program builds.
+
+### sed scripts
+
+A sed script can do more than change text, so GuardMe reads it:
+
+- `w FILE`, `W FILE` and the `w` flag of `s` write a file, and `r FILE` and `R FILE` read one. Each file goes through the path rules with that action: `sed -n 'w .pi/guardme.yaml' x`, `sed -n 'w /etc/x' x` and `sed 'r closed/one.txt' x` are refused.
+- `e COMMAND` runs a command, which is judged like one handed to another program: `sed '1e sudo ls' x` is refused.
+- `e` without a command and the `e` flag of `s` run the text sed just read. That text is not in the call, so a person is asked for each call.
+- A script file (`sed -f FILE`) is read before it runs, with the same checks.
+- A script that GuardMe cannot read to its end asks a person: a script that is only a value (`sed -n "$script" x`), or one with a command sed does not have. A value inside a script is fine where it stands for a number or a part of a pattern: `sed -n "${a},${b}p" x` and `sed "s/$a/$b/" x` run.
+- With `--sandbox`, GNU sed refuses `e`, `r` and `w` itself, and GuardMe asks nothing.
+
+The scripts agents write every day run as before: `sed -n '1,20p'`, `sed 's/a/b/g'`, `sed -i 's/a/b/' file`, `sed '/^$/d'`, `sed ':a;N;$!ba;s/\n/ /g'`. `sed --in-place` counts as `sed -i`.
+
+### awk programs
+
+An awk program can run commands and open files, so GuardMe reads it:
+
+- `system("CMD")`, `"CMD" | getline` and `print … | "CMD"` run a command, which is judged like one handed to another program: `awk 'BEGIN { system("sudo ls") }'` is refused, and a script it runs is inspected.
+- `getline < "FILE"` reads a file, and `print > "FILE"` and `printf … >> "FILE"` write one. Each file goes through the path rules with that action: `awk 'BEGIN { getline x < "closed/one.txt" }'` is refused under `denyPaths: closed/**`.
+- Texts that stand next to each other count as one text. `getline line < (".e" "nv")` is a read of `.env`, and `system("./a" ".sh")` runs `./a.sh`.
+- A program file (`awk -f FILE`) and an included file (`@include "FILE"`) are read before they run, with the same checks.
+- `ENVIRON` is refused, in the call and in a program file.
+
+A person is asked once per call when GuardMe cannot read what the program does:
+
+- It puts a command or a file name together: `system(cmd)`, `print > FILENAME ".bak"`, `print $1 > $2`, `getline line < file`.
+- It changes its own list of input files: an assignment to `ARGV` or `ARGC`.
+- It loads code GuardMe does not read (`@load`, `-l`, `-i`), calls a function by a name it puts together (`@name(…)`), or writes a file through an option (`-d`, `-o`, `-p`).
+- A value of the shell is part of the program: `awk "/$pattern/ { print }"`. Pass the value as data instead: `awk -v p="$pattern" '$0 ~ p { print }'`.
+- The program cannot be read to its end.
+
+The programs agents write every day run as before: `awk '{ print $1 }'`, `awk -F: '$3 > 100 { print $1 }'`, `awk '/a|b/ { n++ } END { print n }'`, `awk '{ print $1 | "sort -u" }'`, `awk 'NR == FNR { seen[$1]; next } $1 in seen' a b`.
+
+### Scripts that a script starts
+
+GuardMe inspects a script file before it runs: a shell script (`./x.sh`, `sh x.sh`), a code file (`python3 x.py`, `node x.js`, `npx tsx x.ts`, a file that starts with `#!/usr/bin/env python3`), an awk or sed file (`awk -f x.awk`, `sed -f x.sed`) and a package script (`npm run x`). A script that such a file starts gets the same inspection:
+
+- A shell script that starts code. `sh run.sh` with a line `python3 x.py`, `node x.js`, `awk -f x.awk`, `sed -f x.sed`, `npm run x` or `node -e 'CODE'` is judged like a call that names that code. The place of the line makes no difference: behind `NAME=value`, inside `if`, a function, `{ … }`, `( … )` or a heredoc for a shell, behind `cd FOLDER`, or handed to another program (`PAGER='python3 x.py' git log`).
+- A code file that starts a script. `python3 a.py` is judged like a call that names `b.py` when `a.py` holds `subprocess.run(["python3", "b.py"])`. The same goes for a shell script, an awk or sed file and a package script that the code starts, at any depth.
+- A file that GuardMe cannot inspect is refused as in a direct call: a file over 256 KB and a binary file. So is a script that starts, counted over everything it starts, more than 15 other shell scripts or more than 500 code files.
+- A file that the same call writes is refused when the call then runs it, because what it will run is not there when GuardMe looks: `printf '…' > x.py && python3 x.py`, `echo '…' > run.sh && sh run.sh`, `cat > x.js <<'EOF' … EOF` followed by `node x.js`, `cp a.py x.py && python3 x.py`, `sed -i … run.sh && ./run.sh`, `curl -o x.py URL && python3 x.py`. This holds for a shell script (also with `source`), a code file, an awk or sed file, a program of the project (`cp /usr/bin/env ./tool && ./tool`) and `package.json` before `npm run`. It holds for a write inside a script that then starts the file, for a redirect of a group or a loop, and for a command handed to another program. The reason says what to do: write the file in one call and run it in the next, where GuardMe inspects the new text. No approval and no retry in `agent` mode lifts the refusal. A mode change, a `touch` and a removal are no write: `chmod +x x.py && python3 x.py` and `python3 x.py && rm x.py` run, and the same before a shell script asks for approval as before.
+
+Each file is inspected once per call, so scripts that start each other end, and a person is asked once for one piece of code.
+
+Not followed:
+
+- A file that a package script starts. `npm run build` with `"build": "./build.sh"`, and `npm test` with `"test": "node --test test/*.test.mjs"`, are judged by the line in `package.json`. The files that line starts are not opened.
+- A code file that is not there when the call starts, because the script writes or builds it first (`npm run build` and then `node dist/cli.js` in one script). The direct call `node dist/cli.js` is refused while the file is missing.
+- A file that a program GuardMe does not read changes before the call starts it: `npm run build && node dist/cli.js`, `python3 make.py && python3 made.py`. GuardMe reads the file as it is before the call.
+- A file whose name the script puts together. The rules for the script itself decide then: `python3 "$1"` in a shell script is refused.
+- `python3 -m MODULE`, and `node --run NAME` behind `NAME=value` or inside `if` in a shell script.
+
+### Archives and folders taken whole
+
+A command that unpacks an archive or takes a whole folder reaches files that its words do not name. GuardMe finds these files before the command runs and judges each one.
+
+Folders. `cp -r`, `rsync -a`, `mv`, `rm -r`, `tar -c` and `zip -r` reach every file in the folders they name:
+
+- A copy and an archive read each file. With `denyPaths: src/private/**`, GuardMe refuses `cp -r src out`, `rsync -a src/ out/`, `tar -cf a.tar src` and `zip -r a.zip src`, because the file would land outside the rule.
+- A plain copy (`cp -r`, `rsync -a`) keeps each file under its own name. A rule for a name anywhere (`**/.env`, `**/*.pem`) and the names of secret files still protect the copy, so the copy is not refused for such a file: `cp -r pkg out/pkg` runs when `pkg/.env` exists, and `cat out/pkg/.env` is refused as before. An archive and a move are refused (`tar -cf a.tar pkg`, `zip -r a.zip pkg`, `mv pkg old`), because the name rule does not reach into the archive or the file leaves its place.
+- A plain copy of the project folder itself (`cp -R . /tmp/copy`, `rsync -a ./ out/`) is judged only by the rules for a fixed place: an absolute path or a `~/` path. A rule of the project covers its own folder and files, not the project folder. A link in the project to such a place still refuses the copy when the tool follows it. An archive of the project folder (`tar -czf a.tgz .`, `zip -r a.zip .`) is judged for each file.
+- A copy and a move write each file at the place it lands. `cp -r other/generated src` is refused under `readOnlyPaths: src/generated/**`, and `cp -r stage/.pi .` because it would replace GuardMe's own policy. This holds for a single file too: `cp other/settings.json .` is a write of `settings.json`.
+- A move and a removal are judged for each file: `mv src old` and `rm -r src` are refused under `noDeletePaths: src/keep/**`. A pattern is judged for each folder it matches (`rm -r sr*`).
+- A name that the call leaves out is not judged: `rsync --exclude NAME`, and `tar --exclude=NAME` before the folders it packs. GuardMe follows a plain name and `*` or `?` inside one name. With `--include`, `--filter` or a list file, every file counts, and so it does for `zip -x`.
+- A link inside the folder is followed when the tool follows it: `cp -L`, `cp -r` (which follows links on macOS and BSD), `rsync -L`, `tar -h`, and `zip` without `-y`.
+- GuardMe checks up to 20,000 entries per call. Above that, a copy or an archive needs a person, and a move or a removal is refused when a rule names a place inside the folder.
+
+Archives. For `tar -x`, `unzip`, `jar x`, `python3 -m zipfile -e` and `python3 -m tarfile -e`, GuardMe reads the list of files in a `.tar`, gzip, zstd or `.zip` archive and judges each file as a write at the place it lands. It follows `-C`, `-d`, `--strip-components`, `--one-top-level`, the member names of the call and `unzip -j`:
+
+- `tar -xf a.tar` is refused when a member is `.pi/guardme.yaml`, `.env`, a file under `.git` or a file under a `readOnlyPaths` rule. The refusal names the file.
+- A name that starts with `/` or holds `..` is judged the way tar and unzip read it, and with `tar -P` at the place it names. A member behind a link of the same archive is judged where the link leads, and a hard link as a read and a write of the file it names.
+- `tar -xO` and `unzip -p` print files, so each one is judged as a read.
+- A packed file is judged under the name it unpacks to: `gunzip settings.json.gz`, `gzip -d`, `unxz` and `bunzip2` write `settings.json`. With `-c`, `-t` or `-l` the packed file is only read.
+
+An archive GuardMe cannot read needs a person when it is unpacked into a folder of the project that holds files. This goes for an archive from a pipe (`curl … | tar xz`), another format (`.tar.xz`, `.tar.bz2`, `.7z`), an archive that the same call writes first, more than 20,000 files, renamed members (`--transform`, `-s`), and the tools `7z`, `cpio`, `pax`, `ditto`, `unrar` and `unar`. A folder that the call copies before it exists (`npm run build && cp -r build/. .`) and a copy from another machine (`rsync host:dir/ .`) count the same way. Into a new or empty folder, or outside the project, such a call runs: `curl … | tar xz -C vendor/new`.
+
+A new folder. A copy or an archive may bring files of any name into a folder that does not exist yet or is empty, and into a new subfolder that it makes: `cp -R app /tmp/copy` takes `app/.git` along, and `tar -xzf node.tar.gz` may unpack `node/.npmrc`. A rule that names a place holds there too: a project path (`docs/**`, `.pi/guardme.yaml`), an absolute path or a `~/` path. A rule for a name anywhere (`**/.env`, `**/.git/**`) holds where the folder already has files, and for a new folder that has such a name itself (`.pi`, `.git`).
+
+A file reached this way is judged by the path rules and by the exact names of secret files (`.env`, `.npmrc`, `.ssh`). The words `secret`, `token` and `credential` in a file name do not count here, so `cp -R node_modules/pkg out` is not refused for a file named `credentials.js.map`.
+
+Not followed: a list of names in a file (`tar -T`, `rsync --files-from`) and `gzip -r`. A folder behind a link that the same call makes is judged where the link leads. When GuardMe cannot read that link (`ln -s "$dir" out && tar -xf a.tar -C out`), the call is refused.
+
+### Links that a call makes
+
+A link gives a file or a folder a second name. GuardMe judges a path behind a link at the place the link leads to. For a link that exists, it reads that place from the disk. For a link that the same call makes, it reads that place from the command.
+
+A symbolic link. `ln -s docs d` runs, because making the link changes nothing in `docs`. A later command of the same call that goes through the link is judged at the name as typed and at the place behind the link:
+
+- With `readOnlyPaths: docs/**`, GuardMe refuses `ln -s docs d && echo x > d/a.md`, and the reason names `docs/a.md`. `ln -s docs d && cat d/a.md` runs, because the rule allows reading.
+- `ln -s .pi out && echo x > out/guardme.yaml` is refused, and so is every other command that changes a file through the link: `cp`, `mv`, `tee`, `sed -i`, `touch`, `rm`, and a copy or an archive that lands there (`tar -xf a.tar -C out`).
+- A write outside the project needs an `allowPaths` rule through a link too: `ln -s /etc e && echo x > e/hosts` is refused.
+- This holds behind `cd` (`ln -s docs d && cd d && echo x > a.md`), for a link to a link, for `env ln` and `bash -c 'ln …'`, in a shell script, for a path that inline code or a script file names in full, and in a command handed to another program (`tmux new -d '…'`).
+- A command that removes, moves or replaces the link itself does not reach behind it: `rm d`, `mv d e` and `ln -sfn other d` run. With a slash at the end (`rm -r d/`) the command works on the folder behind the link.
+- A link to a place the call may use changes nothing: `ln -s src s && echo x > s/new.ts` runs, and so does `ln -s src out && tar -xf a.tar -C out`.
+
+GuardMe works out where the link is made from what is there when the command runs. `ln -s ../docs dist` makes `dist` when nothing or a file is there. It makes `dist/docs` when `dist` is a folder, when the name ends with a slash (`dist/`), or when an earlier command of the call makes the folder with `mkdir` or `mktemp -d`. GuardMe reads `rm`, `rmdir`, `mv` and `mkdir` of the same call for this. A program it does not read can remove or make the folder before the link is made: a script, a package script, `make`, `git stash`. Then both places count, and a refusal says so and names the two ways out: end the folder name with `/`, or name the link in full.
+
+A target the call does not give. GuardMe reads a target that the call spells in another way: a name that the call sets once to a plain text (`T=docs; ln -s $T d`), `$(pwd)`, and a pattern or braces that match files (`ln -s doc* d`). It cannot read a target from another variable or from `$(…)`, as in `ln -s "$DIR" out`. Such a link is made, and a read through it runs. A command of the same call that changes a file behind it is refused, because GuardMe cannot tell where the change lands: `ln -s "$DIR" out && echo x > out/file`. The reason says to make the link in a call of its own, or to write its target in full. No person is asked. When the link lands in a folder under a name GuardMe cannot read (`ln -s "$FILE" bin`), this goes for a new entry of that folder.
+
+Code. Inline code and a script file are checked for the same paths behind a link as without one: a full path, GuardMe's own files, and the hooks and settings of git. `ln -s .pi out && python3 -c "open('out/guardme.yaml','w')"` is refused like the same code with `.pi/guardme.yaml`. Code that changes a file behind a link GuardMe cannot read is refused.
+
+Other commands that make a link are read the same way: a copy that keeps links (`cp -R`, `cp -a`, `cp -P`, `mv`, `rsync -a`), `cp -s`, and a link that an archive unpacks. `cp -R link out && echo x > out/file` is judged at the place `link` leads to, and so is a link under a new name: `ln -s docs a && mv a b && echo x > b/a.md`.
+
+A hard link. `ln FILE NAME` and `cp -l FILE NAME` make a second name for the same file, and a write to either name changes the file. No later check can tell that the two names are one file. So a hard link needs the right to write the file it names: `ln docs/a.md copy.md` and `ln .pi/guardme.yaml x.yaml` are refused, and `ln one.txt two.txt` runs. `rsync --link-dest=FOLDER` makes hard links to the files of that folder, so it needs the right to write them.
+
+Not followed: a read behind a link GuardMe cannot read, a link that code makes (`python3 -c`, `node -e`, a package script), a copy of a link whose source only a variable names (`cp -R "$L" out`), a link from an archive GuardMe cannot read, and a link to a file that does not exist yet when another program removes a folder first. A link made in a call of its own is read from the disk by every later call.
+
 ## Precedence
 
 Deny always wins:
 
 1. Built-in hard denials block first: cloud CLIs (`aws`, `az`, `gcloud`) even through common command wrappers, package runners such as `npx`, `npm exec`, `pnpm dlx`, `yarn dlx`, and `bunx`, `env -C`/`-S`/`--split-string`, shell `-c` option variants, ANSI-C quoted or line-continued command names, dynamic shell-expanded command names, shell substitutions, command separators, `find -exec` forms, shell control-flow/grouping forms, `eval`/`exec`, and inline interpreter calls; environment dumps (`env` with no wrapped command, `printenv`, and inline interpreter reads of `process.env`/`os.environ`/`import.meta.env`); disk formatting/raw disk operations; `.git` deletion; and credential-like path access, including common read/copy/archive commands, metadata edits, non-template `.env.*` variants such as `.env.local`, ambiguous glob operands such as `.env*` that could include `.env`, input-redirection forms such as `grep token < ~/.aws/credentials`, inline credential path literals, and `dd if/of` operands. Broad content searches (`grep -r`, `rg`, `find`) are allowed after path protections pass; protected files such as `.env` stay unreadable directly, but their presence in a directory does not block searching it. Searches that hunt for credential-like file names (a `find -name` or grep glob containing `secret`, `token`, `credential`, or `.env` forms) are approval-gated: the first attempt is blocked with coaching and a repeat asks for user approval. A reviewed exact `allowCommands` rule for the whole command counts as sign-off.
-2. `zeroAccessPaths`, `readOnlyPaths`, `noDeletePaths`, and `protectedCredentialPaths` hard-block matching protected actions, including delete/move/rename requests aimed at a directory containing protected descendants discovered by GuardMe's bounded scan.
+2. `zeroAccessPaths`, `readOnlyPaths`, `noDeletePaths`, and `protectedCredentialPaths` hard-block matching protected actions, including delete/move/rename requests aimed at a directory containing protected descendants discovered by GuardMe's bounded scan. `zeroAccessPaths` also hard-block every shell command with a word that leads to a protected file or, except for a listing, to a folder that holds one.
 3. `denyPaths` and `denyCommands` block before allow rules.
 4. Outside-project path access is denied unless an explicit `allowPaths` rule permits the action, or `readOnlyPaths` permits the read/list action. Command allow rules do not override this path requirement.
 5. `allowPaths` and segment-aware `allowCommands` can allow only if no deny/protection/outside-project path requirement matched. Exact command allow rules can persist approval for dangerous-but-not-hard-forbidden inside-project shell commands. Wildcard command families such as `pwd *` and `ls *` can allow `pwd && ls -lh`, but a single unallowed or unsafe segment blocks the full command: `pwd && unknown-tool` is policy-missing, `pwd && ls -lh && rm -rf build` is dangerous, `cat .env` is protected, `cat /etc/passwd` is outside-project, and `find . -delete` requires exact approval. Broad wildcard allow rules such as `npm test*` cannot approve appended guarded segments like `npm test && rm -rf build` or wrapped denied commands.
 6. Proposed `write`/`edit` payloads that look command-bearing are scanned before mutation unless Insecure edits is on. Shell scripts, Makefile recipes, `package.json` scripts, Dockerfile `RUN`, CI `run:` blocks (including YAML block scalar chomping/indent headers such as `|+`), and obvious shell heredocs are evaluated with the same command policy; denied, hard-denied, dangerous, policy-missing, or uninspectable command-bearing content blocks the mutation. When Insecure edits is on, GuardMe skips only this proposed content/script scan for `write`/`edit`; path protections, deny rules, outside-project write requirements, and other guarded tools still run.
 7. Local script execution such as `./script.sh`, `script.sh`, `bash script.sh`, `sh script`, or `zsh script.zsh` is inspected before execution when the script can be read through policy. Unreadable, binary, too-large, outside-policy, or ambiguous local scripts fail closed. A shell script inside the project or the session scratch folder (`$TMPDIR`) is judged as its text typed as one command: the same allow, deny, dangerous and path rules rather than exact approval per line, and the scripts it runs are inspected in turn. A shell script anywhere else, and every other command-bearing file, keeps the line-by-line check in which each command needs an exact rule.
-8. Package-manager script execution such as `npm test`, `npm run test`, `pnpm run build`, `yarn test`, or `bun run test` inspects the relevant `package.json` script plus matching `pre*`/`post*` lifecycle scripts when `package.json` can be read through policy. Package-manager cwd/prefix options such as `npm --prefix packages/app test`, `npm test --prefix packages/app`, `pnpm -C packages/app run build`, `yarn --cwd packages/app test`, and `bun --cwd packages/app run test` point inspection at that package's `package.json` when they appear before the script argument separator `--`. `node --run <name>` inspects only the named script in the nearest `package.json` within the project; Node does not run npm-style lifecycle hooks. Hard-denied, dangerous, protected-path, or outside-project findings block before execution; ordinary script runner commands inherit the allowed package command instead of being default-denied solely because they came from `package.json`.
-9. Dangerous commands, policy-missing commands, script-content findings, and default inside-project delete/move/rename behavior use warned-once coaching, then mode-specific approval when no exact allow matched. In explicit `agent` mode, only an identical later-turn retry in the same process can receive a consumed automatic allow-once.
+8. Package-manager script execution such as `npm test`, `npm run test`, `pnpm run build`, `yarn test`, or `bun run test` inspects the relevant `package.json` script plus matching `pre*`/`post*` lifecycle scripts when `package.json` can be read through policy. A script started without `run` (`yarn build`, `pnpm lint`, `bun dev`) is inspected the same way. `npm install`, `npm ci`, `yarn`, `pnpm install`, `bun install` and the other commands that install inspect `preinstall`, `install`, `postinstall` and `prepare`; `npm pack` and `npm publish` inspect their `pre`/`post` scripts and `prepare`; `npm version` inspects `version`. With `--ignore-scripts` no script runs and none is inspected. Package-manager cwd/prefix options such as `npm --prefix packages/app test`, `npm test --prefix packages/app`, `pnpm -C packages/app run build`, `yarn --cwd packages/app test`, and `bun --cwd packages/app run test` point inspection at that package's `package.json` when they appear before the script argument separator `--`. `node --run <name>` inspects only the named script in the nearest `package.json` within the project; Node does not run npm-style lifecycle hooks. Hard-denied, dangerous, protected-path, or outside-project findings block before execution; ordinary script runner commands inherit the allowed package command instead of being default-denied solely because they came from `package.json`.
+9. Dangerous commands, policy-missing commands, script-content findings, and default inside-project delete/move/rename behavior use warned-once coaching, then mode-specific approval when no exact allow matched. In explicit `agent` mode, only an identical later-turn retry in the same process can receive a consumed automatic allow-once. GuardMe asks only when an approval can release the call: a call that stays refused with every question approved is refused at the first attempt with that reason, for example when a script holds one line to approve and one refused line.
+   `find … -exec` and `xargs` take file names at run time. See [Files that find hands to a command](#files-that-find-hands-to-a-command).
 10. Default project policy allows direct built-in tool read/list/write/edit inside `ctx.cwd`; outside-project access requires explicit allow/read-only rules. It does not implicitly allow generic `bash` commands.
 
 Outside-project writes, edits, deletes, moves, and renames require explicit `allowPaths` and must not match any protection.
@@ -181,7 +516,7 @@ The prompt names the rule on its `Saves:` line and shows the blocked segment apa
 
 ### Session source
 
-Session rules are a fourth policy source, merged after the project policy. Deny still wins over allow. Without `GUARDME_SESSION_POLICY` they live in memory and end with the Pi session. When `GUARDME_SESSION_POLICY` names a file, session rules are read from and appended to that file (same YAML shape as a policy file), so an orchestrator can give every agent of one run the same file. Put the file where agents cannot write. Rules from this source are recorded with `source.kind: "session"`.
+Session rules are a fourth policy source, merged after the project policy. Deny still wins over allow. Without `GUARDME_SESSION_POLICY` they live in memory and end with the Pi session. When `GUARDME_SESSION_POLICY` names a file, session rules are read from and appended to that file (same YAML shape as a policy file), so an orchestrator can give every agent of one run the same file. GuardMe refuses a tool call that writes, moves or deletes this file. Code that an agent runs can still write it, so put the file where agents cannot write. Rules from this source are recorded with `source.kind: "session"`.
 
 ### Shared policy across processes
 
@@ -264,3 +599,9 @@ allowCommands:
 ## Limitations
 
 GuardMe only evaluates tool calls seen by Pi extension hooks. It does not sandbox the OS, stop commands run in another terminal, or provide broad network/git policy. For stronger isolation, use a container, VM, or OS-level sandbox in addition to GuardMe.
+
+GuardMe cannot stop code that an agent runs (`python3 -c`, `node file.js`, `npm test`) from reading a file, not even one under `zeroAccessPaths`.
+
+GuardMe inspects a script that the call names (`./x.sh`, `python3 x.py`, `awk -f x.awk`, `sed -f x.sed`, `npm run x`) and a script that a shell script or a code file starts. It does not open a file that a package script starts (`"build": "./build.sh"`, `"test": "node --test test/*.test.mjs"`), a file that a program it does not read writes before the call starts it, or a module started with `python3 -m`. See [Scripts that a script starts](#scripts-that-a-script-starts).
+
+The same holds for the gates above: code can print a variable, write GuardMe's policy file or start another agent in a way no reading of the call shows. A tool of another extension is checked only when `guardedTools` maps it.

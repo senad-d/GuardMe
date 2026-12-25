@@ -41,7 +41,7 @@ Examples with built-in defaults and no additional policy:
 | `agent` (explicit opt-in) | Never prompt, even in TUI. Block the first in-process attempt and same-turn duplicates. An identical fingerprint in a later agent turn can receive automatic allow-once. |
 | `block` | Never prompt or automatically approve an approval-required call. Already-allowed calls still proceed. |
 
-Hard denials, explicit command/path denies, protected credentials/paths, and missing outside-project permissions are not approval candidates. Approval does not skip any remaining checks on the tool call.
+Hard denials, explicit command/path denies, protected credentials/paths, and missing outside-project permissions are not approval candidates. A call with one of these in any part, such as a script with one refused line, is refused at the first attempt without a question about its other parts. Approval does not skip any remaining checks on the tool call.
 
 **Human decisions:** allow or deny once, for the session, for the project or globally. A saved rule names the kind of command (`pdftotext *`), or the exact command when it is dangerous. Cancellation means deny once. Saved rules reload policy; project rules require trust, and unsafe persistence (such as secret-bearing command rules) is refused. Missing UI does not invent a user decision or save an approval. Warnings and actual decisions are recorded in redacted JSONL state.
 

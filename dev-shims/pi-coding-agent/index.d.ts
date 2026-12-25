@@ -1,5 +1,3 @@
-// Development-only shim for local typechecking.
-// The published extension still declares the real pi coding agent as a peer.
 import {
   Editor,
   type AutocompleteProvider,

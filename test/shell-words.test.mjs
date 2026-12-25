@@ -3,7 +3,6 @@ import test from "node:test";
 
 import { classifyShellCommand, extractExecutableCommandSegments, tokenizeShellCommand } from "../src/policy/commands.ts";
 
-// These are lexical inputs, never commands sent to a tool or interpreter.
 const name = (id, description) => "shell boundaries before code: " + id + " " + description;
 const moduleUrl = new URL("../src/policy/shell-words.ts", import.meta.url);
 
@@ -26,7 +25,6 @@ function redirect(value, start = 0) {
 
 test(name("R66.1", "split removes only the redirect pair and retains empty and quoted data"), async () => {
   const { splitInvocation } = await wordRoles();
-  // label '' '>' > out "$two words"
   const before = [word("label", 0, 5), word("", 6, 8), word(">", 9, 12)];
   const target = word("out", 15, 18);
   const suffix = word("$two words", 19, 31, true);
@@ -93,7 +91,6 @@ test(name("R66.4", "longest redirect tokens agree across operator reader, splitt
     const result = classifyShellCommand(command);
     assert.deepEqual(result.pathAccesses.map(({ action, rawPath }) => action + ":" + rawPath).sort(), accesses, command);
   }
-  // A file output with no descriptor must replace fd 1, not fd 2.
   for (const operator of [">", ">>", ">|", ">&"]) {
     const [segment] = extractExecutableCommandSegments("label 1<<< value " + operator + " out.txt 0<&1");
     assert.equal(segment?.invocation?.stdin, "unknown", operator);

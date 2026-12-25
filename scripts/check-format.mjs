@@ -64,7 +64,6 @@ async function optionalRootFile(file) {
     await access(file);
     return [file];
   } catch {
-    // Optional root files are skipped when absent.
     return [];
   }
 }
@@ -73,7 +72,6 @@ async function optionalRootDirectory(root) {
   try {
     return await collectFiles(root);
   } catch {
-    // Optional roots are skipped when absent.
     return [];
   }
 }
