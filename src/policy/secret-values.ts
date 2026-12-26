@@ -7,6 +7,7 @@ export interface HiddenValue {
   readonly name: string;
   readonly source?: string;
   readonly forms: readonly string[];
+  readonly inParts?: boolean;
 }
 
 export interface HiddenText {
@@ -43,6 +44,10 @@ export function hiddenMarker(name: string, source?: string): string {
   return source === undefined ? `[hidden by GuardMe: $${shownName}]` : `[hidden by GuardMe: ${shownName} in ${source.replace(NO_LABEL_CHARACTER, "?").slice(-MAX_MARKER_SOURCE)}]`;
 }
 
+export function hiddenMarkersIn(text: string): readonly string[] {
+  return text.match(/\[hidden by GuardMe: [^\]\n]+\]/gu) ?? [];
+}
+
 export function declaredSecretNames(environment: Readonly<Record<string, string | undefined>>): ReadonlySet<string> {
   return new Set((environment[SECRET_VARIABLES_ENV] ?? "").split(/[\s,]+/u).filter(Boolean));
 }
@@ -57,7 +62,7 @@ export function hiddenValues(environment: Readonly<Record<string, string | undef
   for (const [name, value] of Object.entries(environment)) {
     if (!value || name === SECRET_VARIABLES_ENV) continue;
     const namedSecret = (declared.has(name) || isSecretEnvName(name)) && holdsSecret(value, declared.has(name));
-    if (namedSecret || (everyValue && !isHarmlessValue(name, value))) values.push({ name, forms: formsOf(value) });
+    if (namedSecret || (everyValue && !isHarmlessValue(name, value))) values.push({ name, forms: formsOf(value), ...(everyValue ? { inParts: true } : {}) });
   }
   return values;
 }
@@ -133,7 +138,7 @@ export function netrcValues(text: string, { source, folder }: Pick<EnvFileOption
   return values;
 }
 
-const PRIVATE_KEY_BLOCK = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----/gu;
+const PRIVATE_KEY_EDGE = /-----(BEGIN|END) (?:[A-Z0-9]+ )*PRIVATE KEY-----/gu;
 // Start each scheme scan at the edge of a run; capture from the first letter.
 const ADDRESS = /(?<![A-Za-z0-9+.-])[0-9+.-]*([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>`]+)/gu;
 const ONE_WORD = /^[^\s=:]{16,}=*$/u;
@@ -155,7 +160,7 @@ export function storeFileValues(text: string, { source, folder, declared = new S
     if (values.length < MAX_STORE_VALUES) values.push({ name, source, forms: formsOf(value) });
   };
   const isSecret = (name: string, value: string): boolean => (declared.has(name) ? holdsSecret(value, true, folder) : isStoreKeyName(name) && isStoreSecret(name, value, folder));
-  for (const [block] of text.matchAll(PRIVATE_KEY_BLOCK)) add("private-key", block);
+  for (const block of privateKeyBlocks(text)) add("private-key", block);
   const json = parsedJson(text);
   if (json === undefined) {
     const inLines = envFileValues(text, { source, folder, declared, isSecretName: isStoreKeyName, isSecretValue: isSecret });
@@ -171,6 +176,20 @@ export function storeFileValues(text: string, { source, folder, declared = new S
     if (address !== undefined && passwordsOf(address).length > 0) add("password", address);
   }
   return values;
+}
+
+function privateKeyBlocks(text: string): readonly string[] {
+  const blocks: string[] = [];
+  let start: number | undefined;
+  for (const edge of text.matchAll(PRIVATE_KEY_EDGE)) {
+    if (edge[1] === "BEGIN") {
+      start ??= edge.index;
+    } else if (start !== undefined) {
+      blocks.push(text.slice(start, edge.index + edge[0].length));
+      start = undefined;
+    }
+  }
+  return blocks;
 }
 
 function isStoreSecret(name: string, value: string, folder: string): boolean {
@@ -257,16 +276,138 @@ function quotedValue(source: string, open: number, quote: string): string | unde
   return undefined;
 }
 
+interface Hit {
+  readonly start: number;
+  readonly end: number;
+  readonly value: HiddenValue;
+}
+
+interface KnownForm {
+  readonly form: string;
+  readonly value: HiddenValue;
+  readonly startsWith?: KnownForm;
+}
+
 export function hideValues(text: string, values: readonly HiddenValue[]): HiddenText {
-  const found: { readonly start: number; readonly end: number; readonly value: HiddenValue }[] = [];
+  return valueHider(values)(text);
+}
+
+export function valueHider(values: readonly HiddenValue[]): (text: string) => HiddenText {
+  const forms = formsByStart(values);
+  const listed = values.filter(({ inParts }) => inParts);
+  const parts = formsByPart(listed);
+  return (text) => {
+    const found = [...wholeForms(text, forms), ...listed.flatMap((value) => cutBehindName(text, value)), ...cutForms(text, parts)];
+    return found.length === 0 ? { text, names: [] } : withMarkers(text, found);
+  };
+}
+
+function formsByStart(values: readonly HiddenValue[]): ReadonlyMap<string, readonly KnownForm[]> {
+  const valueOf = new Map<string, HiddenValue>();
+  for (const value of values) {
+    for (const form of value.forms) if (!valueOf.has(form)) valueOf.set(form, value);
+  }
+  const byStart = new Map<string, KnownForm[]>();
+  let last: KnownForm | undefined;
+  for (const [form, value] of [...valueOf].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    while (last && !form.startsWith(last.form)) last = last.startsWith;
+    const known: KnownForm = { form, value, ...(last ? { startsWith: last } : {}) };
+    const start = form.slice(0, MIN_VALUE_LENGTH);
+    byStart.set(start, byStart.get(start) ?? []);
+    byStart.get(start)?.push(known);
+    last = known;
+  }
+  return byStart;
+}
+
+function wholeForms(text: string, byStart: ReadonlyMap<string, readonly KnownForm[]>): readonly Hit[] {
+  const found: Hit[] = [];
+  if (byStart.size === 0) return found;
+  for (let start = 0; start + MIN_VALUE_LENGTH <= text.length; start += 1) {
+    const known = byStart.get(text.slice(start, start + MIN_VALUE_LENGTH));
+    const longest = known && longestForm(text, start, known);
+    if (longest) found.push({ start, end: start + longest.form.length, value: longest.value });
+  }
+  return found;
+}
+
+function longestForm(text: string, start: number, sorted: readonly KnownForm[]): KnownForm | undefined {
+  const behind = text.slice(start);
+  let low = 0;
+  for (let high = sorted.length; low < high;) {
+    const middle = (low + high) >> 1;
+    if ((sorted[middle]?.form ?? "") <= behind) low = middle + 1;
+    else high = middle;
+  }
+  let known: KnownForm | undefined = sorted[low - 1];
+  const shared = known ? sharedLength(text, start, known.form, 0) : 0;
+  while (known && known.form.length > shared) known = known.startsWith;
+  return known;
+}
+
+const MIN_CUT_LENGTH = 4;
+const MAX_NAME_GAP = 8;
+
+function cutBehindName(text: string, value: HiddenValue): readonly Hit[] {
+  const { name, forms } = value;
+  const found: Hit[] = [];
+  for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + name.length)) {
+    if (/\w/u.test(text[at - 1] ?? "")) continue;
+    const behind = at + name.length;
+    let longest: Hit | undefined;
+    for (let start = behind; start < behind + MAX_NAME_GAP && /\W/u.test(text[start] ?? "a"); start += 1) {
+      const length = Math.max(...forms.map((form) => sharedLength(text, start + 1, form, 0)));
+      if (length >= MIN_CUT_LENGTH && start + 1 + length > (longest?.end ?? 0)) longest = { start: start + 1, end: start + 1 + length, value };
+    }
+    if (longest) found.push(longest);
+  }
+  return found;
+}
+
+function sharedLength(text: string, start: number, form: string, offset: number): number {
+  let length = 0;
+  while (offset + length < form.length && text[start + length] === form[offset + length]) length += 1;
+  return length;
+}
+
+interface FormPart extends KnownForm {
+  readonly offset: number;
+}
+
+function formsByPart(values: readonly HiddenValue[]): ReadonlyMap<string, FormPart> {
+  const byPart = new Map<string, FormPart>();
   for (const value of values) {
     for (const form of value.forms) {
-      for (let start = text.indexOf(form); start >= 0; start = text.indexOf(form, start + form.length)) {
-        found.push({ start, end: start + form.length, value });
+      if (form.length < WORD_LENGTH || /\s|:\/\/|^\//u.test(form) || !looksRandom(form)) continue;
+      for (let offset = 0; offset + MIN_VALUE_LENGTH <= form.length; offset += 1) {
+        const part = form.slice(offset, offset + MIN_VALUE_LENGTH);
+        if (!byPart.has(part)) byPart.set(part, { form, offset, value });
       }
     }
   }
-  if (found.length === 0) return { text, names: [] };
+  return byPart;
+}
+
+function looksRandom(text: string): boolean {
+  return /[A-Za-z]/u.test(text) && (/\d/u.test(text) || (/[a-z]/u.test(text) && /[A-Z]/u.test(text)));
+}
+
+function cutForms(text: string, byPart: ReadonlyMap<string, FormPart>): readonly Hit[] {
+  const found: Hit[] = [];
+  if (byPart.size === 0) return found;
+  for (let start = 0; start + MIN_VALUE_LENGTH <= text.length;) {
+    const part = byPart.get(text.slice(start, start + MIN_VALUE_LENGTH));
+    const length = part ? sharedLength(text, start, part.form, part.offset) : MIN_VALUE_LENGTH;
+    if (part) {
+      const shown = text.slice(start, start + length);
+      if (looksRandom(shown) && !isAlphabetPart(shown)) found.push({ start, end: start + length, value: part.value });
+    }
+    start += length - MIN_VALUE_LENGTH + 1;
+  }
+  return found;
+}
+
+function withMarkers(text: string, found: Hit[]): HiddenText {
   found.sort((a, b) => a.start - b.start || b.end - a.end);
   const names = new Set<string>();
   let shown = "";
@@ -281,7 +422,8 @@ export function hideValues(text: string, values: readonly HiddenValue[]): Hidden
   return { text: shown + text.slice(cursor), names: [...names] };
 }
 
-const VARIABLE_REFERENCE = /^\$(?:\{[A-Za-z_]\w*(?:[:?+=-][^}]*)?\}|[A-Za-z_]\w*)$/u;
+// A shell replaces $NAME, ${NAME} and $(command) when it reads the value.
+const VARIABLE_REFERENCE = /^\$(?:\{[A-Za-z_]\w*(?:[:?+=-][^}]*)?\}|[A-Za-z_]\w*|\([^()]*\))$/u;
 
 function holdsSecret(value: string, declared: boolean, folder?: string): boolean {
   if (value.length < MIN_VALUE_LENGTH || VARIABLE_REFERENCE.test(value)) return false;
@@ -336,13 +478,27 @@ function tokenBehindScheme(value: string): readonly string[] {
 }
 
 function passwordsOf(value: string): readonly string[] {
-  if (!value.includes("://")) return [];
+  if (!value.includes("://") || !value.includes("@")) return [];
+  const password = addressPassword(value);
+  return [password, percentDecoded(password)].filter((part) => holdsSecret(part, false));
+}
+
+function addressPassword(address: string): string {
   try {
-    const { password } = new URL(value);
-    const plain = decodeURIComponent(password);
-    return [password, plain].filter((part) => holdsSecret(part, false));
+    return new URL(address).password;
   } catch {
-    return [];
+    // MongoDB takes an address with several hosts, which URL refuses.
+    const [authority = ""] = address.slice(address.indexOf("://") + 3).split(/[/?#]/u, 1);
+    const login = authority.slice(0, Math.max(0, authority.lastIndexOf("@")));
+    return login.includes(":") ? login.slice(login.indexOf(":") + 1) : "";
+  }
+}
+
+function percentDecoded(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
   }
 }
 

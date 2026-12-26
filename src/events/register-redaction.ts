@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 
 import { policyStoreFiles, projectFileValues } from "../policy/secret-files.ts";
-import { hiddenValues, hideValues, type HiddenValue } from "../policy/secret-values.ts";
+import { hiddenMarkersIn, hiddenValues, valueHider, type HiddenText, type HiddenValue } from "../policy/secret-values.ts";
 import { takeEnvironmentListing } from "./environment-listings.ts";
 import { getGuardMeSessionState } from "./session-store.ts";
 
@@ -16,20 +16,25 @@ export interface ShownToolResult {
 type Environment = Readonly<Record<string, string | undefined>>;
 
 const UNCHECKED_RESULT = "GuardMe could not check this tool result for secret values, so it is hidden.";
-const unchecked = (): ToolResultEventResult => ({ content: [{ type: "text", text: UNCHECKED_RESULT }], isError: true });
+const unchecked = (): ToolResultEventResult => ({ content: [{ type: "text", text: UNCHECKED_RESULT }], details: {}, isError: true });
 
 export function registerRedaction(pi: ExtensionAPI): void {
-  pi.on("tool_result", (event, ctx) => {
-    const state = getGuardMeSessionState();
-    const homeDir = state?.homeDir ?? homedir();
-    const policy = state?.config?.config;
-    return hideShownValues(event, {
-      projectFolder: ctx.cwd,
-      homeDir,
-      storeFiles: policyStoreFiles([...(policy?.zeroAccessPaths ?? []), ...(policy?.protectedCredentialPaths ?? [])], homeDir),
-      everyValue: takeEnvironmentListing(event.toolCallId),
-    });
-  });
+  pi.on("tool_result", (event, ctx) => hideShownValues(event, { ...sessionSources(ctx.cwd), everyValue: takeEnvironmentListing(event.toolCallId) }));
+}
+
+function sessionSources(projectFolder: string): ShownValueSources {
+  const state = getGuardMeSessionState();
+  const homeDir = state?.homeDir ?? homedir();
+  const policy = state?.config?.config;
+  return { projectFolder, homeDir, storeFiles: policyStoreFiles([...(policy?.zeroAccessPaths ?? []), ...(policy?.protectedCredentialPaths ?? [])], homeDir) };
+}
+
+export async function markersShownFor(text: string, projectFolder: string): Promise<readonly string[]> {
+  const written = hiddenMarkersIn(text);
+  const result = await hideShownValues({ content: [{ type: "text", text }] }, sessionSources(projectFolder));
+  const shown = result?.content?.flatMap((part) => (part.type === "text" ? hiddenMarkersIn(part.text) : [])) ?? [];
+  const count = (markers: readonly string[], marker: string): number => markers.filter((other) => other === marker).length;
+  return shown.filter((marker) => count(shown, marker) > count(written, marker));
 }
 
 export interface ShownValueSources {
@@ -64,9 +69,10 @@ export function hideSecretValues(
     const values = [...hiddenValues(environment, { everyValue }), ...fileValues];
     if (values.length === 0) return undefined;
     const names = new Set<string>();
-    const content = hideIn(result.content ?? [], values, names) as NonNullable<ToolResultEventResult["content"]>;
-    const details = hideIn(result.details, values, names);
-    const structuredContent = hideIn(result.structuredContent, values, names) as ToolResultEventResult["structuredContent"];
+    const hide = valueHider(values);
+    const content = hideIn(result.content ?? [], hide, names) as NonNullable<ToolResultEventResult["content"]>;
+    const details = hideIn(result.details, hide, names);
+    const structuredContent = hideIn(result.structuredContent, hide, names) as ToolResultEventResult["structuredContent"];
     if (names.size === 0) return undefined;
     return { content, ...(details === undefined ? {} : { details }), ...(structuredContent === undefined ? {} : { structuredContent }) };
   } catch {
@@ -74,15 +80,15 @@ export function hideSecretValues(
   }
 }
 
-function hideIn(value: unknown, values: readonly HiddenValue[], names: Set<string>): unknown {
+function hideIn(value: unknown, hide: (text: string) => HiddenText, names: Set<string>): unknown {
   if (typeof value === "string") {
-    const hidden = hideValues(value, values);
+    const hidden = hide(value);
     for (const name of hidden.names) names.add(name);
     return hidden.text;
   }
-  if (Array.isArray(value)) return value.map((item) => hideIn(item, values, names));
+  if (Array.isArray(value)) return value.map((item) => hideIn(item, hide, names));
   if (!isPlainObject(value) || value.type === "image") return value;
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [hideIn(key, values, names), hideIn(item, values, names)]));
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [hideIn(key, hide, names), hideIn(item, hide, names)]));
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

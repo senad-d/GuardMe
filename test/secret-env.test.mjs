@@ -8,7 +8,7 @@ import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
 import { consoleExpressionReason, isHarmlessEnvName, isSecretEnvName, printedSecretVariable, scriptTracing, secretPrintReason } from "../src/policy/secret-env.ts";
 import { outsideRoot } from "./support/outside-root.mjs";
 
-const ENVIRONMENT = { API_TOKEN: "synthetic", DATABASE_URL: "synthetic", TOKEN_FILE: "/run/token", HOME: "/home/agent", EMPTY_SECRET: "" };
+const ENVIRONMENT = { API_TOKEN: "synthetic", PGPASSWORD: "synthetic", SSHPASS: "synthetic", DATABASE_URL: "synthetic", TOKEN_FILE: "/run/token", HOME: "/home/agent", EMPTY_SECRET: "" };
 const printed = (command) => printedSecretVariable(command, ENVIRONMENT)?.name;
 
 test("secret values S1: a name says whether a variable usually holds a secret", () => {
@@ -17,12 +17,14 @@ test("secret values S1: a name says whether a variable usually holds a secret", 
     "BASIC_AUTH", "SESSION_COOKIE", "DATABASE_URL", "REDIS_URL", "MONGODB_URI", "DB_CONNECTION_STRING", "SENTRY_DSN", "api_key",
     "PROJECT_KEY_SECRET", "SUPABASE_SERVICE_ROLE_KEY", "RSA_PRIVATE_KEY", "STRIPE_SECRET_KEY", "INVITE_TOKEN", "NEXT_SECRET", "KEY", "SIGNING_KEYS",
     "PROJECT_API_KEY", "SITE_ADMIN_KEY",
+    "PGPASSWORD", "SSHPASS", "DBPASS", "GITHUBTOKEN", "NPMTOKEN", "DBPASSWORD", "CLIENTSECRET", "SECRETKEY", "ACCESSKEY", "PRIVATEKEY", "dbPassword", "clientSecret", "accessToken", "db.password", "db-password", "spring.datasource.password",
   ];
   const plain = [
     "HOME", "PATH", "PWD", "OLDPWD", "USER", "NODE_ENV", "SSH_AUTH_SOCK", "AWS_ACCESS_KEY_ID", "GPG_KEY_ID", "TOKEN_FILE", "API_TOKEN_URL", "KEYCHAIN_PATH",
     "TOKENIZERS_PARALLELISM", "GIT_ASKPASS", "XAUTHORITY", "COOKIE_DOMAIN", "AUTH_MODE", "PUBLIC_URL", "API_URL", "MAX_TOKENS_FIELD", "PASSWORD_FIELD",
     "SONAR_PROJECT_KEY", "PROJECT_KEY", "MY_PROJECT_KEYS", "RSA_PUBLIC_KEY", "STRIPE_PUBLISHABLE_KEY", "RECAPTCHA_SITE_KEY", "SUPABASE_ANON_KEY", "sonar_project_key",
     "NEXT_PUBLIC_API_KEY", "NUXT_PUBLIC_TOKEN", "EXPO_PUBLIC_API_KEY", "VITE_STRIPE_KEY", "VITE_DATABASE_URL", "REACT_APP_TOKEN", "PUBLIC_API_TOKEN", "GATSBY_API_KEY",
+    "PGPASSFILE", "COMPASS", "BYPASS", "SSH_ASKPASS", "MONKEY", "KEYBOARD", "publicKey", "tokenFile", "passwordField", "db.password.file", "authMode", "VSCODE_GIT_ASKPASS_NODE",
   ];
   assert.deepEqual(secrets.filter((name) => !isSecretEnvName(name)), []);
   assert.deepEqual(plain.filter(isSecretEnvName), []);
@@ -33,6 +35,7 @@ test("secret values S2: a command that prints a set secret is found in each spel
     "echo $API_TOKEN", 'echo "token: ${API_TOKEN}"', "printf '%s\\n' \"$API_TOKEN\"", "echo ${API_TOKEN:0:8}", "echo ${API_TOKEN#sk-}", "echo ${API_TOKEN:-none}",
     "echo $API_TOKEN | base64", "echo $API_TOKEN | head -c 8", "echo $API_TOKEN | cut -c1-4", "echo \"$API_TOKEN\" > /dev/stderr", 'echo "$API_TOKEN" >&2',
     'base64 <<< "$API_TOKEN"', 'cat <<< "$API_TOKEN"', "true && echo $DATABASE_URL", 'if true; then echo "x $API_TOKEN"; fi', "ls; echo $HOME $API_TOKEN",
+    "echo $PGPASSWORD", "printenv PGPASSWORD", 'echo "$SSHPASS" | base64',
     "declare -p API_TOKEN", "typeset -p API_TOKEN", "printenv API_TOKEN", "printenv HOME API_TOKEN", "ls && printenv DATABASE_URL",
   ];
   assert.deepEqual(prints.filter((command) => printed(command) === undefined), []);

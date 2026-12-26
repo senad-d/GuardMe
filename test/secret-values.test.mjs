@@ -131,6 +131,7 @@ test("secret output V6: a result that cannot be checked is hidden, and a switche
   const hidden = hideSecretValues(broken, ENVIRONMENT);
   assert.equal(hidden?.isError, true);
   assert.match(hidden?.content?.[0]?.text ?? "", /could not check this tool result/u);
+  assert.deepEqual(hideSecretValues({ ...broken, details: { diff: `+${TOKEN}` } }, ENVIRONMENT)?.details, {});
   t.after(() => clearGuardMeSessionState());
   const session = (enabled) => ({ enabled, config: { config: { guardedTools: {} } } });
   setGuardMeSessionState(session(false));
@@ -521,4 +522,61 @@ test("secret output V16: a value that is a part of a public alphabet text is a p
   const file = `API_KEY=${capitals.slice(0, 24)}\nHEX_SECRET="0123456789abcdef"\nDB_PASSWORD=12345678\nSERVICE_TOKEN=${TOKEN}\nREVERSED_SECRET=9876543210\n`;
   const inFile = envFileValues(file, { source: ".env", folder: "/synthetic/missing", declared: new Set(["HEX_SECRET"]) });
   assert.deepEqual(inFile.map(({ name }) => name), ["HEX_SECRET", "SERVICE_TOKEN", "REVERSED_SECRET"]);
+});
+
+test("secret output V17: a listing that shows only a part of a value hides that part", () => {
+  const keyLine = "MIIEvQsyntheticADANBgkqhkiG9w0BAQEFAASC";
+  const environment = {
+    API_TOKEN: TOKEN, DATABASE_URL: ADDRESS, ACME_LICENSE: "Lic3nse-9f8e7d6c5b4a", SIGNING_PRIVATE_KEY: `-----BEGIN KEY-----\n${keyLine}\n-----END KEY-----`, PLAIN_NOTE: "nothing-secret-here", RELEASE_LABEL: "nightly-production-build-7", HOME: "/home/agent", APP_REGION: "production-west",
+  };
+  const listed = (text) => hideSecretValues({ content: [{ type: "text", text }] }, environment, [], true)?.content?.[0]?.text ?? text;
+  const m = (name) => hiddenMarker(name);
+  const parts = {
+    [`API_TOKEN=${TOKEN.slice(0, 14)}`]: `API_TOKEN=${m("API_TOKEN")}`,
+    [`API_TOKEN=${TOKEN.slice(0, 4)}`]: `API_TOKEN=${m("API_TOKEN")}`,
+    [`DATABASE_URL=${ADDRESS.slice(0, 24)}`]: `DATABASE_URL=${m("DATABASE_URL")}`,
+    [`PLAIN_NOTE=${"nothing-s"}`]: `PLAIN_NOTE=${m("PLAIN_NOTE")}`,
+    [`'API_TOKEN': '${TOKEN.slice(0, 9)}`]: `'API_TOKEN': '${m("API_TOKEN")}`,
+    [`"API_TOKEN"=>"${TOKEN.slice(0, 9)}`]: `"API_TOKEN"=>"${m("API_TOKEN")}`,
+    [`declare -x API_TOKEN="${TOKEN.slice(0, 9)}`]: `declare -x API_TOKEN="${m("API_TOKEN")}`,
+    [TOKEN.slice(0, 20)]: m("API_TOKEN"),
+    [`x ${TOKEN.slice(5, 20)} y`]: `x ${m("API_TOKEN")} y`,
+    [TOKEN.slice(-12)]: m("API_TOKEN"),
+    [`${TOKEN.slice(0, 12)}\n${TOKEN.slice(12)}`]: `${m("API_TOKEN")}\n${m("API_TOKEN")}`,
+    "9f8e7d6c": m("ACME_LICENSE"),
+    [keyLine.slice(0, 24)]: m("SIGNING_PRIVATE_KEY"),
+  };
+  assert.deepEqual(Object.fromEntries(Object.keys(parts).map((text) => [text, listed(text)])), parts);
+  const kept = ["API_TOKEN=", "API_TOKEN=syn", "OTHER_API_TOKEN=synthetic-note", "APP_REGION=production-west", "HOME=/home/agent", "synthetic-notes", "nightly", "API_TOKEN is set", "9f8e7d6"];
+  assert.deepEqual(kept.map(listed), kept);
+  const byName = `API_TOKEN=${TOKEN.slice(0, 20)}`;
+  assert.equal(hideSecretValues({ content: [{ type: "text", text: byName }] }, environment), undefined);
+});
+
+test("secret output V18: the password of an address with several hosts is hidden too", () => {
+  const several = "mongodb://app:syn%40thetic-Mongo-Pw7@one.example.test:27017,two.example.test:27017/app?replicaSet=rs0";
+  const values = hiddenValues({ MONGODB_URI: several });
+  const mark = hiddenMarker("MONGODB_URI");
+  assert.equal(shown(`uri ${several} password syn%40thetic-Mongo-Pw7 or syn@thetic-Mongo-Pw7`, values), `uri ${mark} password ${mark} or ${mark}`);
+  const at = hiddenValues({ MONGODB_URI: "mongodb://app:synthetic@Mongo-Pw8@one.example.test,two.example.test" });
+  assert.equal(shown("synthetic@Mongo-Pw8", at), mark);
+  assert.deepEqual(hiddenValues({ MONGODB_URI: "mongodb://one.example.test:27017,two.example.test:27017/a:b@c" }).flatMap(({ forms }) => forms).filter((form) => form.length < 20), []);
+});
+
+test("secret output V19: with thousands of values each one is still hidden, and the longest value at a place gives the name", () => {
+  const environment = Object.fromEntries(Array.from({ length: 4000 }, (_, index) => [`KEY_${index}_TOKEN`, `synthetic-many-${index}-Value`]));
+  const text = Object.values(environment).join(" ");
+  assert.equal(shown(text, hiddenValues(environment)), Object.keys(environment).map((name) => hiddenMarker(name)).join(" "));
+  const nested = [{ name: "SHORT", forms: ["synthetic-1"] }, { name: "LONG", forms: ["synthetic-1234"] }, { name: "BEHIND", forms: ["1234-behind"] }];
+  assert.equal(shown("a synthetic-1234 b synthetic-1 c synthetic-1234-behind d", nested), "a [hidden by GuardMe: $LONG] b [hidden by GuardMe: $SHORT] c [hidden by GuardMe: $LONG] d");
+});
+
+test("secret output V20: the .envrc of direnv is read like an env file, and a command in it is no value", async () => {
+  const root = outsideRoot("guardme-envrc-");
+  await mkdir(join(root, ".git"));
+  await mkdir(join(root, "app"));
+  await writeFile(join(root, ".envrc"), "dotenv_if_exists\nexport DEPLOY_TOKEN=synthetic-direnv-Value-0102\nexport OTHER_TOKEN=$(pass show deploy/other)\nexport THIRD_TOKEN=\"$(pass show deploy/third)\"\nPATH_add bin\n");
+  const values = await projectFileValues(join(root, "app"), {});
+  assert.deepEqual(values.map(({ name, source }) => `${name} in ${source}`), ["DEPLOY_TOKEN in ../.envrc"]);
+  assert.equal(shown("x synthetic-direnv-Value-0102 $(pass show deploy/other)", values), `x ${hiddenMarker("DEPLOY_TOKEN", "../.envrc")} $(pass show deploy/other)`);
 });

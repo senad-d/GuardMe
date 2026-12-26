@@ -69,6 +69,7 @@ import {
 } from "../policy/recursive-search.ts";
 import { containsCredentialKeyword, isProtectedEnvFileSegment } from "../policy/sensitive-paths.ts";
 import { redactSensitiveText } from "../policy/redact.ts";
+import { hiddenMarkersIn } from "../policy/secret-values.ts";
 import { consoleExpressionReason, printedSecretVariable, scriptTracing, secretPrintReason } from "../policy/secret-env.ts";
 import { SED_RUNS_INPUT_REASON, SED_UNKNOWN_REASON, readSedScript } from "../policy/sed-script.ts";
 import {
@@ -104,6 +105,7 @@ import {
   setGuardMeSessionState,
   type GuardMeSessionState,
 } from "./session-store.ts";
+import { markersShownFor } from "./register-redaction.ts";
 import { markEnvironmentListing, noteEnvironmentListing, withCallFacts } from "./environment-listings.ts";
 
 export interface GuardedToolCallEvent {
@@ -222,10 +224,29 @@ export async function evaluateGuardedToolCall(
   const { input } = event;
   const { result, listsEnvironment } = await withCallFacts(async () => {
     const first = await judgeToolCall(dryRunState, ctx, { ...event, input: isRecord(input) ? { ...input } : input }, contract);
-    return first || !dryRun.asks ? first : judgeToolCall(state, ctx, event, contract);
+    const refusal = first ?? await refuseHiddenMarkers(event, ctx.cwd, state.homeDir, contract);
+    return refusal || !dryRun.asks ? refusal : judgeToolCall(state, ctx, event, contract);
   });
   if (!result && listsEnvironment && event.toolCallId !== undefined) markEnvironmentListing(event.toolCallId);
   return result;
+}
+
+async function refuseHiddenMarkers(event: GuardedToolCallEvent, cwd: string, homeDir: string | undefined, contract: GuardedToolContract): Promise<ToolCallBlockResult | undefined> {
+  const input = isRecord(event.input) ? event.input : {};
+  const parts = [input, ...(Array.isArray(input.edits) ? input.edits.filter(isRecord) : [])];
+  const markers = parts.flatMap((part) => ["content", "newText", "command"].flatMap((key) => hiddenMarkersIn(readStringProperty(part, key) ?? "")));
+  if (markers.length === 0) return undefined;
+  const mapped = await mapToolCallToPolicyRequest(event, cwd, homeDir, contract);
+  if ("error" in mapped) return undefined;
+  const { action, targets } = mapped.request;
+  for (const target of targets) {
+    if (target.kind !== "path" || !["write", "edit"].includes(target.action ?? action)) continue;
+    const text = await readSmallTextFile(target.canonicalPath ?? target.absolutePath ?? target.raw);
+    const shown = text === undefined ? [] : await markersShownFor(text, cwd);
+    const marker = markers.find((written) => shown.includes(written));
+    if (marker) return block(`'${marker}' stands for a value that GuardMe hides in '${target.raw}', and this call would write the marker in its place. Use 'edit' on the other lines and leave the line with the marker as it is.`);
+  }
+  return undefined;
 }
 
 async function judgeToolCall(
@@ -1676,6 +1697,17 @@ async function proposedContentSnippets(
   return snippets;
 }
 
+async function readSmallTextFile(path: string): Promise<string | undefined> {
+  try {
+    const stats = await stat(path);
+    if (!stats.isFile() || stats.size > MAX_INSPECTABLE_SCRIPT_BYTES) return undefined;
+    const content = await readFile(path, "utf8");
+    return content.includes("\0") ? undefined : content;
+  } catch {
+    return undefined;
+  }
+}
+
 async function reconstructedEditContent(input: Record<string, unknown>, request: PolicyRequest): Promise<string | undefined> {
   const pathTarget = request.targets.find((target): target is PathTarget => target.kind === "path");
   const path = pathTarget?.canonicalPath ?? pathTarget?.absolutePath;
@@ -1684,23 +1716,8 @@ async function reconstructedEditContent(input: Record<string, unknown>, request:
     return undefined;
   }
 
-  let stats: Awaited<ReturnType<typeof stat>>;
-  try {
-    stats = await stat(path);
-  } catch {
-    return undefined;
-  }
-  if (!stats.isFile() || stats.size > MAX_INSPECTABLE_SCRIPT_BYTES) {
-    return undefined;
-  }
-
-  let content: string;
-  try {
-    content = await readFile(path, "utf8");
-  } catch {
-    return undefined;
-  }
-  if (content.includes("\0")) {
+  let content = await readSmallTextFile(path);
+  if (content === undefined) {
     return undefined;
   }
 

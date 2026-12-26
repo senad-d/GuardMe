@@ -7,7 +7,7 @@ import test from "node:test";
 import { hideShownValues, registerRedaction } from "../src/events/register-redaction.ts";
 import { clearGuardMeSessionState, setGuardMeSessionState } from "../src/events/session-store.ts";
 import { isStoreKeyName } from "../src/policy/secret-env.ts";
-import { MAX_ENV_FILE_BYTES, MAX_STORE_FOLDER_FILES, policyStoreFiles, projectFileValues } from "../src/policy/secret-files.ts";
+import { MAX_ENV_FILE_BYTES, MAX_STORE_FILE_BYTES, MAX_STORE_FOLDER_FILES, policyStoreFiles, projectFileValues } from "../src/policy/secret-files.ts";
 import { hiddenMarker, hideValues, storeFileValues } from "../src/policy/secret-values.ts";
 import { outsideRoot } from "./support/outside-root.mjs";
 
@@ -164,7 +164,7 @@ const HOME_FILES = {
   ".docker/config.json": JSON.stringify({ auths: { "registry.example.test": { auth: base64("agent:synthetic-docker-Pw-0008") } } }),
   ".git-credentials": "https://agent:synthetic-git-Pw-0019@git.example.test\n",
   ".vault-token": "hvs.synthetic0020TokenValueAAAA\n",
-  ".kube/config": `users:\n- name: big\n  user:\n    token: synthetic-big-token-Value-0048\n${"# filler\n".repeat(MAX_ENV_FILE_BYTES / 8)}`,
+  ".kube/config": `users:\n- name: big\n  user:\n    token: synthetic-big-token-Value-0048\n${"# filler\n".repeat(MAX_STORE_FILE_BYTES / 8)}`,
   ".zsh_history": "export HISTORY_TOKEN=synthetic-history-Value-0049\n",
   "project/.pi/mcp.json": JSON.stringify({ mcpServers: { example: { headers: { Authorization: "Bearer synthetic-mcp-Value-0023" } } } }),
 };
@@ -319,4 +319,21 @@ test("secret stores K8: a placeholder in alphabet order under a secret-like key 
   assert.deepEqual(read("https://agent:12345678@git.example.test\n"), []);
   const declared = storeFileValues(`service_password = ${letters}\n`, { source: "~/store", folder: "/synthetic/missing", declared: new Set(["service_password"]) });
   assert.equal(shown(`chars: ${letters}YZ`, declared), `chars: ${mark("service_password")}YZ`);
+});
+
+test("secret stores K9: a login file of the home folder counts up to 4 MB, a file of the project up to 256 KB", async () => {
+  const filler = "x ".repeat(MAX_ENV_FILE_BYTES / 2);
+  const store = (key) => JSON.stringify({ mcpServers: { example: { headers: { "X-Api-Key": key } } }, history: filler });
+  const { home, project } = await stores({ ".claude.json": store("synthetic-large-home-Value-0103"), "project/.pi/mcp.json": store("synthetic-large-project-Value-0104"), "project/.env": `API_TOKEN=synthetic-large-env-Value-0105\n# ${filler}\n` });
+  assert.deepEqual(labels(await projectFileValues(project, {}, { homeDir: home })), ["X-Api-Key in ~/.claude.json"]);
+});
+
+test("secret stores K10: private keys are found one by one, and first lines without a last line cost no time", () => {
+  const two = `${keyOf("first")}\ntext\n${keyOf("second")}\n`;
+  assert.deepEqual(names(two), ["private-key", "private-key"]);
+  assert.equal(shown(two, read(two)), `${mark("private-key")}\ntext\n${mark("private-key")}\n`);
+  const open = "-----BEGIN PRIVATE KEY-----\n".repeat(40_000);
+  const started = performance.now();
+  assert.deepEqual(read(open), []);
+  assert.ok(performance.now() - started < 2000, "forty thousand open keys take less than two seconds");
 });

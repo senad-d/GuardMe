@@ -10,6 +10,7 @@ import { hasGlobWildcard, isEnvTemplateFileSegment, isProtectedEnvFileSegment } 
 export const MAX_ENV_FILE_FOLDERS = 2000;
 export const MAX_ENV_FILES = 64;
 export const MAX_ENV_FILE_BYTES = 256 * 1024;
+export const MAX_STORE_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_PROJECTS = 8;
 
 const PASSED_FOLDERS: ReadonlySet<string> = new Set([
@@ -17,7 +18,7 @@ const PASSED_FOLDERS: ReadonlySet<string> = new Set([
 ]);
 
 type ValueReader = (text: string, options: EnvFileOptions) => readonly HiddenValue[];
-const TOKEN_FILES: ReadonlyMap<string, ValueReader> = new Map<string, ValueReader>([[".npmrc", npmrcValues], [".netrc", netrcValues], [".pypirc", envFileValues]]);
+const TOKEN_FILES: ReadonlyMap<string, ValueReader> = new Map<string, ValueReader>([[".npmrc", npmrcValues], [".netrc", netrcValues], [".pypirc", envFileValues], [".envrc", envFileValues]]);
 
 export const MAX_STORE_FOLDER_FILES = 32;
 // The files in which Pi, git, the cloud and registry tools and other coding agents keep a login as text, each below the home folder.
@@ -174,9 +175,10 @@ export async function projectFileValues(
   }
 
   const stores = (await storeFilesOf(projectFolder, homeDir, storeFiles, environment[PI_AGENT_FOLDER_ENV])).filter((file) => !read.has(file));
+  const inProject = new Set(PROJECT_STORES.map((name) => join(projectFolder, name)));
   const storeEntries = await Promise.all(stores.map(async (file) => {
     const options = { source: shownPath(file, projectFolder, homeDir), folder: dirname(file), declared };
-    const entry = await readEnvFile(file, declaredText, known?.get(file), (text) => ({ texts: [], values: storeFileValues(text, options) }));
+    const entry = await readEnvFile(file, declaredText, known?.get(file), (text) => ({ texts: [], values: storeFileValues(text, options) }), inProject.has(file) ? MAX_ENV_FILE_BYTES : MAX_STORE_FILE_BYTES);
     return { file, entry };
   }));
   for (const { file, entry } of storeEntries) {
@@ -195,10 +197,11 @@ async function readEnvFile(
   dependsOn: string,
   known: ReadEnvFile | undefined,
   parse: (text: string) => Pick<ReadEnvFile, "texts" | "values">,
+  maxBytes = MAX_ENV_FILE_BYTES,
 ): Promise<ReadEnvFile | undefined> {
   try {
     const info = await stat(file);
-    if (!info.isFile() || info.size > MAX_ENV_FILE_BYTES) return undefined;
+    if (!info.isFile() || info.size > maxBytes) return undefined;
     const stamp = `${info.mtimeMs}:${info.size}:${dependsOn}`;
     return known?.stamp === stamp ? known : { stamp, ...parse(await readFile(file, "utf8")) };
   } catch {

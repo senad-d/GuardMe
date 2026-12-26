@@ -45,6 +45,14 @@
 - A marker shows a name and a file path in letters, digits and `._~/@:+-` only. Before, a file path or an npm key of a project could put its own text into a result.
 - Find a hidden value also in the form a shell prints it in: between double quotes with `\$` and `\"` (`export -p`, `declare -p`), between single quotes (`set`, a trace), and as `$'…'`.
 - Leave a placeholder in alphabet order visible: a value that is a part of an alphabet text, such as `12345678`, `0123456789abcdef` or the letters `A` to `X`, is no secret in a variable, an env file or a store. Code that encodes holds the same text, and hiding it would replace that text in each result. Of 54,276 recorded tool results, 255 show the digits `12345678` and 33 the hex digits `0123456789abcdef`. A name listed in `GUARDME_SECRET_VARIABLES` is hidden all the same.
+- Apply `dangerousCommands` and `denyCommands` when an option stands before the subcommand: `terraform -chdir=x apply`, `git -C sub push --force`, `gh -R a/b release delete`, `npm --prefix x publish`, `cargo +nightly publish`, `helm -n x uninstall`, `docker compose -f x push`, `terragrunt run --all apply`. Before, each of them ran without a question.
+- Require approval for a push that overwrites or deletes in another spelling: `git push origin +main`, `git push -d`, `git push -uf`, `git push --prune`.
+- Take a joined or differently spelled name for a secret: `PGPASSWORD`, `SSHPASS`, `GITHUBTOKEN`, `dbPassword`, `db.password`.
+- Hide the part of a value that a cut listing of the environment shows, as in `env | cut -c1-24`.
+- Hide the values of a `.envrc`, the password of an address with several hosts, and the tokens of a store in the home folder of up to 4 MB, such as a large `~/.claude.json`. Before, the limit was 256 KB.
+- Refuse a call that would write a marker such as `[hidden by GuardMe: DB_PASSWORD in .env]` over the real value in a file. Before, an agent that rewrote a file it had read could replace the value with the marker.
+- Remove the details of a tool result that GuardMe could not check. Before, only its text was replaced.
+- Check a result against thousands of values in one pass. Before, an env file of 256 KB made each tool call up to half a second slower.
 
 ## 0.7.4 - Unreleased
 

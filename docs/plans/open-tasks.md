@@ -77,7 +77,7 @@ What hiding does not cover:
 - **H2** The output that Pi shows while a command still runs. A program that drives Pi over RPC gets it as `tool_execution_update` with the value in it. An extension cannot change that event. See M14 in `docs/plans/pi-mission-follow-up.md`.
 - **H3** The output of a command that a person types with `!`.
 - **H4** A secret in a file that hiding does not read: a key file outside `~/.ssh` or in a folder inside it, a store that is no text (a keychain, a browser profile, `~/.gnupg`), a store in another format (`~/.pgpass`, `~/.m2/settings.xml`), a shell history, an env file above the top of the repository, or a file that a rule protects by a pattern. Also a secret under a key that is not named like one, such as a webhook address in `SLACK_WEBHOOK_URL`. The stores that hold text are read since Q8 was built.
-- **H5** A part that a program takes out of a value, such as one field of a JSON value. The password of an address is found.
+- **H5** A part that a program takes out of a value, such as one field of a JSON value. The password of an address is found. In the result of a listing of the environment a part is found too: from 4 characters on behind the name of the variable, elsewhere from 8 characters on when the value is one word of 16 or more characters.
 - **H6** A listing of the environment whose output does not come back in the result of its own call: written to a file (`env > vars.txt`), sent to a terminal session (`tmux new -d env`), or cut off by Pi with the rest in a temp file. The strict rule of Q3 holds for the result of the listing call. A later call that shows the text is hidden by name. A program that lists the environment in a way GuardMe does not see is hidden by name too, such as a copy of `env` under another name (F84). None of the 79 recorded listings writes to a file. Keeping the strict rule on for the rest of a session was measured against: it would also hide plain values of the agent's environment, such as a tool name of Mission, in every later result. A way that needs no reading of the output, not built: GuardMe can change a call before it runs, so a call that only lists could run with the hidden variables unset. It would cover H1 for listings too (`env | rev`). It breaks a call that lists and also uses a variable, such as inline code that sends a token.
 
 ## 1. Release
@@ -196,3 +196,15 @@ The scripts of the checks lie next to it in `guardme-tools/`: the random program
 Closed on 2026-12-25: F1, F10, F11, F13, F74, F82, F85, group G1 and T3. The groups G2 to G8 were dropped on the same day for the direction under "Order of work". Closed in part, with what is left above: F12, F62, F63, F64, F65, F66, F77, F78, F79 and F81. F5 no longer shows: the suite passes with the plain `$TMPDIR` of macOS.
 
 Closed on 2026-12-26: F88. A placeholder in alphabet order counted as a secret under a secret-like name, such as `ABCDEFGHIJKLMNOPQRSTUVWX`, `0123456789abcdef` or `12345678`. Each tool result that showed an alphabet text got a marker in its place, and the marker named a key that did not leak. With the owner's stores this happened in 2 recorded results, both the base64 alphabet in the output of `strings` on a binary. Now a value that is a part of an alphabet text is no secret, in a variable, an env file and a store (`isAlphabetPart` in `src/policy/secret-values.ts`). A name listed in `GUARDME_SECRET_VARIABLES` is hidden all the same. Measured with eight sample placeholders: 256 of 54,276 recorded tool results show one of them, 255 the digits `12345678` and 33 the hex digits `0123456789abcdef`, and the code changes none of these results. 21 single changes to the rule are each caught by a test. Cost: such a value stays visible, and code that encodes holds the same text.
+
+Closed on 2026-12-26 after a review of `dd64ce5` and `952cd5d`, not committed:
+
+- F89. An option before the subcommand skipped the rules for dangerous commands (`terraform -chdir=x apply`), in 0.7.4 too. Place: `src/policy/global-options.ts`.
+- F90. `PGPASSWORD`, `SSHPASS`, `GITHUBTOKEN` and names such as `dbPassword` did not count as secret names.
+- F91. A listing of the environment that is cut short showed the start of a value (`env | cut -c1-24`).
+- F92. An agent could write a marker back over the real value. Left: a program that puts the marker into the file itself is not checked.
+- F93. `.envrc` was not read for hiding, in 0.7.4 too.
+- F94. A store of more than 256 KB, such as `~/.claude.json`, was passed over.
+- F95. The password of an address with several hosts was not found on its own.
+- F96. A result that could not be checked kept its details.
+- F97. An env file of 256 KB made each tool call up to half a second slower.

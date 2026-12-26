@@ -6,6 +6,7 @@ import { readAwkPrograms } from "./awk-program.ts";
 import { type CarriedCall, carriedCalls, spellArgument, unreadProgramSettings } from "./exec-carriers.ts";
 import type { PolicyAction, RiskLevel } from "./action.ts";
 import { curlFileAccess } from "./curl.ts";
+import { commandArguments, overwritingPush, ruleSpellings } from "./global-options.ts";
 import { credentialScanArgs, isGrepRecursiveFlag, splitGrepArgs } from "./grep-args.ts";
 import { prepareShellHeredocs, type HeredocInput, type PreparedHeredocs } from "./heredocs.ts";
 import { SED_RUNS_INPUT_REASON, SED_UNKNOWN_REASON, readSedCall, type SedCall } from "./sed-script.ts";
@@ -2484,6 +2485,19 @@ function classifyGuardedSegment(context: ExecutableSegmentClassificationContext)
       requiresUserDecision: true,
     });
   }
+  const pushDanger = context.commandName === "git" ? overwritingPush(context.args) : undefined;
+  if (pushDanger) {
+    return segmentClassification(context, {
+      kind: "dangerous",
+      primaryAction: "shell",
+      risk: "dangerous",
+      reason: pushDanger,
+      matchedPatterns: ["git push"],
+      hardDenied: false,
+      dangerous: true,
+      requiresUserDecision: true,
+    });
+  }
   const awkOutputs = context.commandName === "awk" ? awkOutputFiles(context.args) : [];
   if (awkOutputs.length > 0) {
     return segmentClassification(context, {
@@ -2574,8 +2588,8 @@ const PUBLISHERS: ReadonlySet<string> = new Set(["npm", "pnpm", "yarn", "bun", "
 
 function publishesPackage(commandName: string, args: readonly string[]): boolean {
   if (!PUBLISHERS.has(commandName) || args.some((arg) => arg === "--dry-run" || arg === "-n" || arg === "--help" || arg === "-h")) return false;
-  const words = args.filter((arg) => !arg.startsWith("-"));
-  return words[0] === "publish" || (commandName === "yarn" && words[0] === "npm" && words[1] === "publish");
+  const words = commandArguments(commandName, args);
+  return words[0] === "publish" || (commandName === "yarn" && words[0] === "npm" && commandArguments("yarn", words.slice(1))[0] === "publish");
 }
 
 function utilityClassification(context: ExecutableSegmentClassificationContext, effects: readonly UtilityAccess[]): UnownedClassification {
@@ -3044,6 +3058,7 @@ function addEffectiveDenySpellings(candidates: (string | undefined)[], values: r
   const bare = basename(executable);
   candidates.push(joinTokensAsRuleCommand(values));
   if (bare !== executable) candidates.push(joinTokensAsRuleCommand([bare, ...values.slice(1)]));
+  for (const args of ruleSpellings(bare, values.slice(1))) candidates.push(joinTokensAsRuleCommand([bare, ...args]));
   const firstWord = words[0];
   if (command === undefined || !firstWord) return;
   const spelling = sourceSpelling(command, words);
@@ -4844,8 +4859,9 @@ const DESTRUCTIVE_INLINE_CODE_MARKERS = [
 ] as const;
 
 function looksDestructiveButAmbiguous(commandName: string, args: readonly string[]): boolean {
-  if (commandName === "git" && args[0] === "clean" && args.some((arg) => arg.includes("f"))) {
-    return true;
+  if (commandName === "git") {
+    const words = commandArguments("git", args);
+    return words[0] === "clean" && words.some((word) => word.includes("f"));
   }
   if (!INLINE_CODE_INTERPRETERS.has(commandName)) {
     return false;

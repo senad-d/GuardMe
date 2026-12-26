@@ -176,8 +176,8 @@ function piVerdict(values: readonly string[]): CapabilityVerdict | undefined {
   return review("This starts another Pi session, and GuardMe cannot confirm that the new session is guarded. A session with '--no-tools' and '-p' needs no consent.");
 }
 
-const DOCKER_VALUE_OPTIONS: ReadonlySet<string> = new Set(["--config", "-c", "--context", "-H", "--host", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"]);
-const COMPOSE_VALUE_OPTIONS: ReadonlySet<string> = new Set(["-f", "--file", "-p", "--project-name", "--project-directory", "--profile", "--env-file", "--parallel", "--ansi", "--progress"]);
+export const DOCKER_VALUE_OPTIONS: ReadonlySet<string> = new Set(["--config", "-c", "--context", "-H", "--host", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"]);
+export const COMPOSE_VALUE_OPTIONS: ReadonlySet<string> = new Set(["-f", "--file", "-p", "--project-name", "--project-directory", "--profile", "--env-file", "--parallel", "--ansi", "--progress"]);
 const COMPOSE_NAMES_ONLY = /^(?:-q|--quiet|--services|--volumes|--profiles|--images|--networks|--variables|--hash(?:=.*)?|--help|-h)$/u;
 
 function composeVerdict(values: readonly string[], viaDocker: boolean): CapabilityVerdict | undefined {

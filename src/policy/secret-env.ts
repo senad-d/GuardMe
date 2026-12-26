@@ -13,6 +13,7 @@ export interface SecretPrint {
 
 const SECRET_PARTS: ReadonlySet<string> = new Set([
   "KEY", "KEYS", "APIKEY", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "PASSPHRASE", "PASS", "PWD", "PAT",
+  "SSHPASS", "DBPASS", "SECRETKEY", "ACCESSKEY", "PRIVATEKEY",
   "CREDENTIAL", "CREDENTIALS", "CREDS", "AUTH", "COOKIE", "COOKIES", "JWT", "BEARER", "PRIVATE", "DSN",
 ]);
 const PLAIN_ENDINGS: ReadonlySet<string> = new Set([
@@ -48,15 +49,17 @@ export function isHarmlessEnvName(name: string): boolean {
 const WHOLE_STORE_KEYS: ReadonlySet<string> = new Set(["ACCESS", "REFRESH"]);
 const LONG_SECRET_WORDS: readonly string[] = [...SECRET_PARTS].filter((word) => word.length >= 5);
 
-export function isStoreKeyName(key: string): boolean {
-  const name = key.replace(/([a-z0-9])([A-Z])/gu, "$1_$2")
+function nameParts(name: string): readonly string[] {
+  return name.replace(/([a-z0-9])([A-Z])/gu, "$1_$2")
     .replace(/(?<=[A-Z])(?=[A-Z][a-z])/gu, "_")
-    .replace(/[^A-Za-z0-9]+/gu, "_");
-  if (isSecretEnvName(name)) return true;
-  const parts = name.toUpperCase().split("_").filter(Boolean);
+    .toUpperCase().split(/[^A-Z0-9]+/u).filter(Boolean);
+}
+
+export function isStoreKeyName(key: string): boolean {
+  if (isSecretEnvName(key)) return true;
+  const parts = nameParts(key);
   if (PLAIN_ENDINGS.has(parts.at(-1) ?? "")) return false;
-  if (parts.length === 1 && WHOLE_STORE_KEYS.has(parts[0] ?? "")) return true;
-  return parts.some((part) => part === "AUTHORIZATION" || LONG_SECRET_WORDS.some((word) => part.length > word.length && part.endsWith(word)));
+  return (parts.length === 1 && WHOLE_STORE_KEYS.has(parts[0] ?? "")) || parts.includes("AUTHORIZATION");
 }
 
 const GENERIC_STORE_KEYS: ReadonlySet<string> = new Set(["KEY", "KEYS", "AUTH", "PASS", "ACCESS", "REFRESH"]);
@@ -69,11 +72,12 @@ export function isSecretEnvName(name: string): boolean {
   if (name === "PWD" || name === "OLDPWD") return false;
   const upper = name.toUpperCase();
   if (PUBLIC_PREFIXES.some((prefix) => upper.startsWith(prefix))) return false;
-  const parts = upper.split("_").filter(Boolean);
+  const parts = nameParts(name);
   const last = parts.at(-1) ?? "";
   if (ADDRESS_ENDINGS.has(last) && parts.some((part) => SERVICE_PARTS.has(part))) return true;
   const isPublicKey = (part: string, index: number): boolean => KEY_PARTS.has(part) && PUBLIC_KEY_KINDS.has(parts[index - 1] ?? "");
-  return !PLAIN_ENDINGS.has(last) && parts.some((part, index) => SECRET_PARTS.has(part) && !isPublicKey(part, index));
+  const endsInSecretWord = (part: string): boolean => LONG_SECRET_WORDS.some((word) => part.endsWith(word));
+  return !PLAIN_ENDINGS.has(last) && parts.some((part, index) => (SECRET_PARTS.has(part) || endsInSecretWord(part)) && !isPublicKey(part, index));
 }
 
 const PRINTERS: ReadonlySet<string> = new Set(["echo", "printf", "print"]);

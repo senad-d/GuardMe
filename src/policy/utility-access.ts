@@ -333,7 +333,7 @@ function uniqEffects(args: readonly string[]): readonly UtilityAccess[] {
   return output && output !== "-" ? [write(output)] : [];
 }
 
-const GIT_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"]);
+export const GIT_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env", "--attr-source"]);
 const GIT_CHECKOUT_VALUE_OPTIONS: ReadonlySet<string> = new Set(["-b", "-B", "--orphan", "--conflict", "--pathspec-from-file", "-U", "--unified", "--inter-hunk-context"]);
 const GIT_RESTORE_VALUE_OPTIONS: ReadonlySet<string> = new Set(["-s", "--source", "--conflict", "--pathspec-from-file", "-U", "--unified", "--inter-hunk-context"]);
 const GIT_CLONE_VALUE_OPTIONS: ReadonlySet<string> = new Set([
