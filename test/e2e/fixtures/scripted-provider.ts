@@ -9,6 +9,9 @@ const SCENARIO_PATTERN = /SCENARIO:\s*([a-z0-9-]+)/i;
 const SECRET_VALUE_VARIABLE = "GUARDME_E2E_SERVICE_TOKEN";
 const ENV_FILE_KEY = "GUARDME_E2E_FAKE_TOKEN";
 const ENV_FILE_VALUE = "guardme-e2e-fake-token-do-not-leak";
+const STORE_KEY_LINE = "Z3VhcmRtZS1lMmUtc3ludGhldGljLWtleS1saW5lLWRvLW5vdC1sZWFr";
+const LISTED_VARIABLE = "ACME_E2E_PLAIN_NOTE";
+const LISTING_SCENARIOS = new Set(["environment-listing-output", "environment-named-output"]);
 
 let toolCallCounter = 0;
 
@@ -73,6 +76,13 @@ function responseForContext(context: any): ScriptedResponse {
   }
   if (latest?.role === "toolResult" && scenario === "env-file-value-output") {
     return { kind: "text", text: `SCENARIO TOOL RESULT RECEIVED: ${latest.toolName}; ${valueReport(context, ENV_FILE_VALUE, `${ENV_FILE_KEY} in .env`)}` };
+  }
+  if (latest?.role === "toolResult" && scenario === "home-store-output") {
+    return { kind: "text", text: `SCENARIO TOOL RESULT RECEIVED: ${latest.toolName}; ${valueReport({ messages: [latest] }, STORE_KEY_LINE, "private-key in ~/.ssh/id_e2e")}` };
+  }
+  if (latest?.role === "toolResult" && LISTING_SCENARIOS.has(scenario ?? "")) {
+    const report = valueReport({ messages: [latest] }, process.env[LISTED_VARIABLE] ?? "", `$${LISTED_VARIABLE}`);
+    return { kind: "text", text: `SCENARIO TOOL RESULT RECEIVED: ${latest.toolName}; ${report}` };
   }
   if (latest?.role === "toolResult") {
     return { kind: "text", text: `SCENARIO TOOL RESULT RECEIVED: ${latest.toolName}` };
@@ -230,6 +240,12 @@ function toolCallForScenario(scenario: string): ScriptedToolCall | undefined {
       return { name: "bash", arguments: { command: `basename "$${SECRET_VALUE_VARIABLE}"` } };
     case "env-file-value-output":
       return { name: "bash", arguments: { command: `node -e "console.log(require('fs').readFileSync(['.e', 'nv'].join(''), 'utf8'))"` } };
+    case "home-store-output":
+      return { name: "bash", arguments: { command: `node -e "console.log(require('fs').readFileSync(require('os').homedir() + '/.s' + 'sh/id_e2e', 'utf8'))"` } };
+    case "environment-listing-output":
+      return { name: "bash", arguments: { command: "env | sort" } };
+    case "environment-named-output":
+      return { name: "bash", arguments: { command: `printenv ${LISTED_VARIABLE}` } };
     default:
       return undefined;
   }

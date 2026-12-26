@@ -53,6 +53,12 @@ test("sed script S3: a letter inside a pattern, a text or a label is no command"
   for (const script of plain) assert.deepEqual(effects(script), {}, JSON.stringify(script));
 });
 
+test("sed text commands continue only after an odd number of trailing backslashes", () => {
+  assert.deepEqual(effects("a\\\ntext\\\nw literal.txt\nw actual.txt"), { writes: ["actual.txt"] });
+  assert.deepEqual(effects("a\\\ntext\\\\\nw actual.txt"), { writes: ["actual.txt"] });
+  assert.deepEqual(effects(`a\\\n${"text ".repeat(10_000)}\nw actual.txt`), { writes: ["actual.txt"] });
+});
+
 test("sed script S4: a value of the shell stands where it is, and a script that is only a value is unknown", () => {
   const call = (value, raw) => {
     const { reads, writes, commands, runsInput, unknown } = readSedCall([{ value, dynamic: true, ...(raw ? { raw } : {}) }, { value: "file.txt", dynamic: false }]);
@@ -86,6 +92,7 @@ test("sed script S5: the scripts and script files of a call are found among its 
   assert.deepEqual(found("-e", "p", "--expression=d", "-es/a/b/", "file.txt"), { scripts: ["p", "d", "s/a/b/"], files: [] });
   assert.deepEqual(found("-f", "a.sed", "--file=b.sed", "file.txt"), { scripts: [], files: ["a.sed", "b.sed"] });
   assert.deepEqual(found("-ne", "p", "file.txt"), { scripts: ["p"], files: [] });
+  assert.deepEqual(found("-nep\nd", "file.txt"), { scripts: ["p\nd"], files: [] });
   assert.deepEqual(found("-nf", "a.sed", "file.txt"), { scripts: [], files: ["a.sed"] });
   assert.deepEqual(found("-i", "", "s/a/b/", "file.txt"), { scripts: ["s/a/b/"], files: [] });
   assert.deepEqual(found("-i", ".bak", "s/a/b/", "file.txt"), { scripts: ["s/a/b/"], files: [] });
@@ -143,7 +150,8 @@ test("sed script S7: a command that a script runs meets the deny rules, and one 
   assert.equal(await ruling("sed '1e sudo ls' README.md"), "denyCommands");
   assert.equal(await ruling("sed -e p -e '$e sudo ls' README.md"), "denyCommands");
   assert.equal(await ruling("sed '1e aws s3 ls' README.md"), "hardDeny");
-  assert.equal(await ruling("git log | sed '1e export -p'"), "hardDeny");
+  assert.equal(await ruling("git log | sed '1e ps e'"), "hardDeny");
+  assert.equal(await ruling("git log | sed '1e export -p'"), "allow");
   assert.equal(await ruling("sed '1e date' README.md"), "allow");
   for (const command of ["echo 'sudo ls' | sed e", "sed 's/x/y/e' README.md", "sed -n '1e' README.md", "sed '1e pi -p hi' README.md", 'sed -n "$script" README.md', "sed 'k' README.md"]) {
     const first = await decide(command);

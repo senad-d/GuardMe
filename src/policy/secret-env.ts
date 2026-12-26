@@ -17,19 +17,63 @@ const SECRET_PARTS: ReadonlySet<string> = new Set([
 ]);
 const PLAIN_ENDINGS: ReadonlySet<string> = new Set([
   "PATH", "FILE", "DIR", "ID", "NAME", "HOST", "PORT", "REGION", "VERSION", "ENABLED", "TYPE", "TTL", "EXPIRY", "EXPIRES", "COUNT", "LENGTH",
-  "SOCK", "SOCKET", "ENDPOINT", "ALGORITHM", "ALG", "FORMAT", "MODE", "STORE", "LOCATION", "HELPER", "PROVIDER", "DOMAIN", "HEADER", "PREFIX", "URL", "URI",
+  "SOCK", "SOCKET", "ENDPOINT", "ALGORITHM", "ALG", "FORMAT", "MODE", "STORE", "LOCATION", "HELPER", "PROVIDER", "DOMAIN", "HEADER", "PREFIX", "URL", "URI", "FIELD",
 ]);
 const SERVICE_PARTS: ReadonlySet<string> = new Set([
   "DATABASE", "DB", "POSTGRES", "POSTGRESQL", "PG", "MYSQL", "MARIADB", "MONGO", "MONGODB", "REDIS", "AMQP", "RABBITMQ", "BROKER", "CONNECTION",
 ]);
 const ADDRESS_ENDINGS: ReadonlySet<string> = new Set(["URL", "URI", "DSN", "STRING"]);
+const KEY_PARTS: ReadonlySet<string> = new Set(["KEY", "KEYS"]);
+const PUBLIC_KEY_KINDS: ReadonlySet<string> = new Set(["PROJECT", "PUBLIC", "PUBLISHABLE", "SITE", "ANON"]);
+// Next.js, Nuxt, Expo, Vite, Create React App, SvelteKit and Gatsby put a variable with one of these prefixes into the code that a browser gets.
+const PUBLIC_PREFIXES: readonly string[] = ["NEXT_PUBLIC_", "NUXT_PUBLIC_", "EXPO_PUBLIC_", "VITE_", "REACT_APP_", "PUBLIC_", "GATSBY_"];
+
+const HARMLESS_NAMES: ReadonlySet<string> = new Set([
+  "PATH", "HOME", "USER", "USERNAME", "LOGNAME", "SHELL", "PWD", "OLDPWD", "TMPDIR", "TMP", "TEMP", "LANG", "LANGUAGE", "TERM", "COLORTERM", "TERM_PROGRAM", "EDITOR", "VISUAL",
+  "PAGER", "TZ", "HOSTNAME", "SHLVL", "_", "CI", "NODE_ENV", "DISPLAY", "COLUMNS", "LINES",
+]);
+const HARMLESS_PREFIXES: readonly string[] = ["LC_", "XDG_", "PI_", "GUARDME_"];
+const ADDRESS_OR_HEADER_ENDINGS: ReadonlySet<string> = new Set(["URL", "URI", "ENDPOINT", "HEADER"]);
+
+export function isHarmlessEnvName(name: string): boolean {
+  if (isSecretEnvName(name)) return false;
+  const upper = name.toUpperCase();
+  if (HARMLESS_NAMES.has(upper)) return true;
+  const parts = upper.split("_").filter(Boolean);
+  if (parts.some((part) => SECRET_PARTS.has(part))) return false;
+  const last = parts.at(-1) ?? "";
+  return HARMLESS_PREFIXES.some((prefix) => upper.startsWith(prefix)) || (PLAIN_ENDINGS.has(last) && !ADDRESS_OR_HEADER_ENDINGS.has(last));
+}
+
+const WHOLE_STORE_KEYS: ReadonlySet<string> = new Set(["ACCESS", "REFRESH"]);
+const LONG_SECRET_WORDS: readonly string[] = [...SECRET_PARTS].filter((word) => word.length >= 5);
+
+export function isStoreKeyName(key: string): boolean {
+  const name = key.replace(/([a-z0-9])([A-Z])/gu, "$1_$2")
+    .replace(/(?<=[A-Z])(?=[A-Z][a-z])/gu, "_")
+    .replace(/[^A-Za-z0-9]+/gu, "_");
+  if (isSecretEnvName(name)) return true;
+  const parts = name.toUpperCase().split("_").filter(Boolean);
+  if (PLAIN_ENDINGS.has(parts.at(-1) ?? "")) return false;
+  if (parts.length === 1 && WHOLE_STORE_KEYS.has(parts[0] ?? "")) return true;
+  return parts.some((part) => part === "AUTHORIZATION" || LONG_SECRET_WORDS.some((word) => part.length > word.length && part.endsWith(word)));
+}
+
+const GENERIC_STORE_KEYS: ReadonlySet<string> = new Set(["KEY", "KEYS", "AUTH", "PASS", "ACCESS", "REFRESH"]);
+
+export function isGenericStoreKey(key: string): boolean {
+  return GENERIC_STORE_KEYS.has(key.toUpperCase());
+}
 
 export function isSecretEnvName(name: string): boolean {
   if (name === "PWD" || name === "OLDPWD") return false;
-  const parts = name.toUpperCase().split("_").filter(Boolean);
+  const upper = name.toUpperCase();
+  if (PUBLIC_PREFIXES.some((prefix) => upper.startsWith(prefix))) return false;
+  const parts = upper.split("_").filter(Boolean);
   const last = parts.at(-1) ?? "";
   if (ADDRESS_ENDINGS.has(last) && parts.some((part) => SERVICE_PARTS.has(part))) return true;
-  return !PLAIN_ENDINGS.has(last) && parts.some((part) => SECRET_PARTS.has(part));
+  const isPublicKey = (part: string, index: number): boolean => KEY_PARTS.has(part) && PUBLIC_KEY_KINDS.has(parts[index - 1] ?? "");
+  return !PLAIN_ENDINGS.has(last) && parts.some((part, index) => SECRET_PARTS.has(part) && !isPublicKey(part, index));
 }
 
 const PRINTERS: ReadonlySet<string> = new Set(["echo", "printf", "print"]);
@@ -78,8 +122,8 @@ export function printedSecretVariable(command: string, environment: Readonly<Rec
     const shown = receiver === undefined ? !writesToFile(segment) : FILTERS.has(receiver);
     const printed = PRINTERS.has(printer) && shown && !segment.argv[1]?.startsWith("-v") ? segment.effectiveWords.slice(1) : [];
     const fed = FILTERS.has(printer) ? segment.invocation.redirects.filter(({ operator }) => operator.endsWith("<<<")).map(({ target }) => target) : [];
-    const named = /^(?:declare|typeset)$/u.test(printer) && segment.argv.some((arg) => /^-\w*p/u.test(arg))
-      ? segment.argv.slice(1).find((arg) => carried.has(arg)) : undefined;
+    const printsNames = printer === "printenv" || (/^(?:declare|typeset)$/u.test(printer) && segment.argv.some((arg) => /^-\w*p/u.test(arg)));
+    const named = printsNames ? segment.argv.slice(1).find((arg) => carried.has(arg)) : undefined;
     const name = named ?? carriedIn([...printed, ...fed]);
     if (name) return found(name, printer);
     const sent = REQUEST_PRINTERS.get(printer)?.(segment.argv.slice(1)) ? carriedIn(wordsOf(segment)) : undefined;

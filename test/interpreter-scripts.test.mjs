@@ -4,6 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { outsideRoot } from "./support/outside-root.mjs";
 
+import { takeEnvironmentListing } from "../src/events/environment-listings.ts";
 import { evaluateGuardedToolCall } from "../src/events/register-guard.ts";
 import { startGuardMeSession, stopGuardMeSession } from "../src/events/register-lifecycle.ts";
 import { extractExecutableCommandSegments, tokenizeShellCommand } from "../src/policy/commands.ts";
@@ -217,6 +218,7 @@ test("interpreter scripts are inspected by the guard before they run", async () 
     "ok.mjs": "console.log(process.env.PORT ?? 3000);\n",
     "lib/index.js": "console.log(JSON.stringify(process.env));\n",
     "tool": "#!/usr/bin/env python3\nimport os\nfor k in os.environ: print(k)\n",
+    "environ.py": "print(open('/proc/self/environ').read())\n",
   };
   for (const [name, content] of Object.entries(files)) {
     await writeFile(join(cwd, name), content, "utf8");
@@ -225,11 +227,14 @@ test("interpreter scripts are inspected by the guard before they run", async () 
   const ctx = { cwd, hasUI: false, mode: "print", isProjectTrusted: () => true, ui: { setStatus() {}, notify() {} } };
   await startGuardMeSession(ctx, { homeDir: join(root, "home"), environment: {} });
   try {
-    for (const command of ["python3 ok.py", "node ok.mjs", "node --test nomatch/*.mjs"]) {
-      assert.equal(await evaluateGuardedToolCall({ toolName: "bash", input: { command } }, ctx), undefined, command);
+    const runs = { "python3 ok.py": false, "node ok.mjs": false, "node --test nomatch/*.mjs": false, "python3 dump.py": true, "node lib": true, "./tool": true };
+    for (const [command, listsEnvironment] of Object.entries(runs)) {
+      assert.equal(await evaluateGuardedToolCall({ toolName: "bash", toolCallId: command, input: { command } }, ctx), undefined, command);
+      assert.equal(takeEnvironmentListing(command), listsEnvironment, command);
     }
-    for (const command of ["python3 dump.py", "python3 aws.py", "python3 dyn.py", "node wipe.mjs", "node lib", "./tool", "python3 missing.py", "node --test *.mjs", "npx tsx wipe.mjs"]) {
-      assert.equal((await evaluateGuardedToolCall({ toolName: "bash", input: { command } }, ctx))?.block, true, command);
+    for (const command of ["python3 environ.py", "python3 aws.py", "python3 dyn.py", "node wipe.mjs", "python3 missing.py", "node --test *.mjs", "npx tsx wipe.mjs"]) {
+      assert.equal((await evaluateGuardedToolCall({ toolName: "bash", toolCallId: command, input: { command } }, ctx))?.block, true, command);
+      assert.equal(takeEnvironmentListing(command), false, command);
     }
   } finally {
     stopGuardMeSession(ctx);
@@ -266,12 +271,12 @@ test("inline code I2: a write to GuardMe's own files or the internals of git is 
   assert.deepEqual(writes("fs.readFileSync('.pi/guardme.yaml', 'utf8')"), []);
 });
 
-test("inline code I5: the file of a process environment counts as the environment, in a script and in inline code", async () => {
+test("inline code I5: the file of a process environment is refused, in a script and in inline code", async () => {
   for (const [code, language] of [
     ["console.log(require('fs').readFileSync('/proc/self/environ', 'utf8'))", "javascript"], ["data = open('/proc/1/environ', 'rb').read()", "python"],
     ["puts File.read('/proc/self/task/7/environ')", "ruby"], ["echo file_get_contents('/proc/thread-self/environ');", "php"],
   ]) {
-    assert.deepEqual(summary(code, language).findings, ["hard:env-dump"], code);
+    assert.deepEqual(summary(code, language).findings, ["hard:environment-file"], code);
   }
   for (const code of ["fs.readFileSync('/proc/self/status', 'utf8')", "fs.readFileSync('/proc/cpuinfo')", "const note = 'see /proc/self/environment.md'", "// never read /proc/self/environ"]) {
     assert.deepEqual(summary(code, "javascript").findings, [], code);
@@ -300,9 +305,10 @@ test("inline code I4: the guard checks inline code like a script file before it 
   await writeFile(join(cwd, "package.json"), '{ "name": "sample" }\n', "utf8");
   const ctx = { cwd, hasUI: false, mode: "print", isProjectTrusted: () => true, ui: { setStatus() {}, notify() {} } };
   await startGuardMeSession(ctx, { homeDir: join(root, "home"), environment: {} });
-  const call = async (command) => evaluateGuardedToolCall({ toolName: "bash", input: { command } }, ctx);
+  const call = async (command) => evaluateGuardedToolCall({ toolName: "bash", toolCallId: command, input: { command } }, ctx);
   try {
     const refused = {
+      "node -e \"console.log(require('fs').readFileSync('/proc/self/environ', 'utf8'))\"": /reads process environment variables/u,
       "node -e \"require('child_process').execSync('sudo ls')\"": /Privilege escalation/u,
       "python3 -c \"import os; os.system('sudo ls')\"": /Privilege escalation/u,
       "uv run python -c \"import subprocess; subprocess.run(['sudo', 'ls'])\"": /Privilege escalation/u,
@@ -311,18 +317,21 @@ test("inline code I4: the guard checks inline code like a script file before it 
       "node -e \"require('fs').writeFileSync('.git/hooks/pre-commit', 'x')\"": /would write '\.git\/hooks\/pre-commit'/u,
       "node -e \"require('fs').writeFileSync('/etc/guardme-test', 'x')\"": /would write '\/etc\/guardme-test'/u,
       "node -e \"require('child_process').execSync(process.argv[1])\" ls": /cannot read/u,
-      "python3 -c 'import os; print(os.getenv(\"HOME\"))'": /reads process environment variables/u,
-      "ruby -e 'puts ENV.to_h'": /reads process environment variables/u,
-      "php -r 'print_r(getenv());'": /reads process environment variables/u,
     };
     for (const [command, reason] of Object.entries(refused)) {
       assert.match((await call(command))?.reason ?? "", reason, command);
+      assert.equal(takeEnvironmentListing(command), false, command);
     }
     for (const command of [
       "node -e \"require('child_process').execSync('git status')\"", "python3 -c \"import subprocess; subprocess.run(['git', 'status'])\"", "python3 -c 'print(1 + 1)'",
       "node -e \"require('fs').writeFileSync('out.txt', 'x')\"", "node -p \"require('./package.json').name\"", "python3 -c 'env = {}; print(env)'", "ruby -e 'puts 1'",
     ]) {
       assert.equal(await call(command), undefined, command);
+      assert.equal(takeEnvironmentListing(command), false, command);
+    }
+    for (const command of ["python3 -c 'import os; print(os.getenv(\"HOME\"))'", "ruby -e 'puts ENV.to_h'", "php -r 'print_r(getenv());'", "node -e 'console.log(process.env)'"]) {
+      assert.equal(await call(command), undefined, command);
+      assert.equal(takeEnvironmentListing(command), true, command);
     }
   } finally {
     stopGuardMeSession(ctx);

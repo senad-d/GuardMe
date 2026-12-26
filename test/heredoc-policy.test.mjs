@@ -51,7 +51,7 @@ test("quoted heredoc data is not expanded by the shell", () => {
 
 test("interpreter stdin retains credential environment and destructive-code checks", () => {
   for (const body of [
-    "console.log(process.env);",
+    "require('fs').readFileSync('/proc/self/environ');",
     "require('fs').readFileSync('.env');",
     "require('child_process').execSync('aws s3 ls');",
   ]) {
@@ -59,7 +59,10 @@ test("interpreter stdin retains credential environment and destructive-code chec
   }
   assert.equal(evaluate("node <<'JS'\nrequire('fs').rmSync('build', {recursive: true});\nJS").outcome, "coach");
   assert.equal(evaluate("python3 <<'PY'\nprint(1 + 1)\nPY").outcome, "allow");
-  assert.equal(evaluate("python3 <<'PY'\nimport os\nprint(os.environ)\nPY").outcome, "deny");
+  assert.equal(classifyShellCommand("python3 <<'PY'\nprint(1 + 1)\nPY").listsEnvironment, undefined);
+  for (const command of ["node <<'JS'\nconsole.log(process.env);\nJS", "python3 <<'PY'\nimport os\nprint(os.environ)\nPY"]) {
+    assert.deepEqual([evaluate(command).outcome, classifyShellCommand(command).listsEnvironment], ["allow", true], command);
+  }
 });
 
 test("shell heredocs and trailing commands remain executable policy segments", () => {
@@ -128,7 +131,8 @@ test("prefix assignments before a heredoc consumer keep the body inspectable", (
   const decision = evaluate(searchPath);
   assert.equal(decision.outcome, "allow", decision.reason);
   assert.equal(extractExecutableCommandSegments(searchPath)[0].programInspected, true);
-  assert.equal(evaluate("FOO=1 node <<'JS'\nconsole.log(process.env.HOME)\nJS").outcome, "deny");
+  assert.equal(evaluate("FOO=1 node <<'JS'\nrequire('fs').readFileSync('.env')\nJS").outcome, "deny");
+  assert.equal(classifyShellCommand("FOO=1 node <<'JS'\nconsole.log(process.env.HOME)\nJS").listsEnvironment, true);
   assert.equal(evaluate("FOO=1 bash <<'SH'\naws s3 ls\nSH").outcome, "deny");
   assert.match(prepareShellHeredocs("FOO=1 evil <<'X'\ndata\nX").error ?? "", /consumer/);
   assert.match(prepareShellHeredocs("env node <<'X'\ndata\nX").error ?? "", /consumer/);

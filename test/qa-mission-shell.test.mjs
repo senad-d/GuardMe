@@ -65,6 +65,7 @@ async function withGuard(cwd, run) {
 test("F2: built-ins and in-project script runs pass inside inspected scripts", async () => {
   const cwd = await project("guardme-qa-f2-safe-");
   for (const command of [
+    "set",
     "set -eu",
     "set -e",
     "set -o pipefail",
@@ -100,7 +101,6 @@ test("F2: the same constructs with a redirect, an outside path or an unknown tar
   const outside = outsideRoot("guardme-qa-f2-outside-");
   await writeScript(join(outside, "x.sh"), "#!/bin/sh\necho hi\n");
   for (const command of [
-    "set",
     `echo x > ${outside}/out.txt`,
     `test -f ${outside}/x.sh`,
     "test -f $UNKNOWN/x",

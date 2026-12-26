@@ -1,6 +1,6 @@
 # Review guide for 0.7.5
 
-Written on 2026-12-25 for the review of everything that is uncommitted on `main` since the release of 0.7.4 (`8ad8bd1`). Nothing is committed and nothing is staged.
+Written on 2026-12-25 for the review of everything that was uncommitted on `main` since the release of 0.7.4 (`8ad8bd1`). The owner committed that state as `dd64ce5` on the same day. The work after that commit is listed in `open-tasks.md` under "Order of work", and this guide is not kept up for it.
 
 The tree holds three kinds of change that it does not keep apart: the shell-reader work of 2026-12-24, the gap review of 2026-12-25, and comment removals with the version bump to 0.7.5. Section 4 names the files of each area.
 

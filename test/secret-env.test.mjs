@@ -5,7 +5,7 @@ import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-poli
 import { createBuiltInDefaultPolicy } from "../src/config/schema.ts";
 import { mapToolCallToPolicyRequest } from "../src/events/register-guard.ts";
 import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
-import { consoleExpressionReason, isSecretEnvName, printedSecretVariable, scriptTracing, secretPrintReason } from "../src/policy/secret-env.ts";
+import { consoleExpressionReason, isHarmlessEnvName, isSecretEnvName, printedSecretVariable, scriptTracing, secretPrintReason } from "../src/policy/secret-env.ts";
 import { outsideRoot } from "./support/outside-root.mjs";
 
 const ENVIRONMENT = { API_TOKEN: "synthetic", DATABASE_URL: "synthetic", TOKEN_FILE: "/run/token", HOME: "/home/agent", EMPTY_SECRET: "" };
@@ -15,10 +15,14 @@ test("secret values S1: a name says whether a variable usually holds a secret", 
   const secrets = [
     "NPM_TOKEN", "GITHUB_TOKEN", "GH_PAT", "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "DOCKER_PASSWORD", "MYSQL_PWD", "SSH_PRIVATE_KEY",
     "BASIC_AUTH", "SESSION_COOKIE", "DATABASE_URL", "REDIS_URL", "MONGODB_URI", "DB_CONNECTION_STRING", "SENTRY_DSN", "api_key",
+    "PROJECT_KEY_SECRET", "SUPABASE_SERVICE_ROLE_KEY", "RSA_PRIVATE_KEY", "STRIPE_SECRET_KEY", "INVITE_TOKEN", "NEXT_SECRET", "KEY", "SIGNING_KEYS",
+    "PROJECT_API_KEY", "SITE_ADMIN_KEY",
   ];
   const plain = [
     "HOME", "PATH", "PWD", "OLDPWD", "USER", "NODE_ENV", "SSH_AUTH_SOCK", "AWS_ACCESS_KEY_ID", "GPG_KEY_ID", "TOKEN_FILE", "API_TOKEN_URL", "KEYCHAIN_PATH",
-    "TOKENIZERS_PARALLELISM", "GIT_ASKPASS", "XAUTHORITY", "COOKIE_DOMAIN", "AUTH_MODE", "PUBLIC_URL", "API_URL",
+    "TOKENIZERS_PARALLELISM", "GIT_ASKPASS", "XAUTHORITY", "COOKIE_DOMAIN", "AUTH_MODE", "PUBLIC_URL", "API_URL", "MAX_TOKENS_FIELD", "PASSWORD_FIELD",
+    "SONAR_PROJECT_KEY", "PROJECT_KEY", "MY_PROJECT_KEYS", "RSA_PUBLIC_KEY", "STRIPE_PUBLISHABLE_KEY", "RECAPTCHA_SITE_KEY", "SUPABASE_ANON_KEY", "sonar_project_key",
+    "NEXT_PUBLIC_API_KEY", "NUXT_PUBLIC_TOKEN", "EXPO_PUBLIC_API_KEY", "VITE_STRIPE_KEY", "VITE_DATABASE_URL", "REACT_APP_TOKEN", "PUBLIC_API_TOKEN", "GATSBY_API_KEY",
   ];
   assert.deepEqual(secrets.filter((name) => !isSecretEnvName(name)), []);
   assert.deepEqual(plain.filter(isSecretEnvName), []);
@@ -29,7 +33,7 @@ test("secret values S2: a command that prints a set secret is found in each spel
     "echo $API_TOKEN", 'echo "token: ${API_TOKEN}"', "printf '%s\\n' \"$API_TOKEN\"", "echo ${API_TOKEN:0:8}", "echo ${API_TOKEN#sk-}", "echo ${API_TOKEN:-none}",
     "echo $API_TOKEN | base64", "echo $API_TOKEN | head -c 8", "echo $API_TOKEN | cut -c1-4", "echo \"$API_TOKEN\" > /dev/stderr", 'echo "$API_TOKEN" >&2',
     'base64 <<< "$API_TOKEN"', 'cat <<< "$API_TOKEN"', "true && echo $DATABASE_URL", 'if true; then echo "x $API_TOKEN"; fi', "ls; echo $HOME $API_TOKEN",
-    "declare -p API_TOKEN", "typeset -p API_TOKEN",
+    "declare -p API_TOKEN", "typeset -p API_TOKEN", "printenv API_TOKEN", "printenv HOME API_TOKEN", "ls && printenv DATABASE_URL",
   ];
   assert.deepEqual(prints.filter((command) => printed(command) === undefined), []);
   assert.equal(printed("true && echo $DATABASE_URL"), "DATABASE_URL");
@@ -41,6 +45,7 @@ test("secret values S3: a test, a length, another use and an unset or plain vari
     'curl -H "Authorization: Bearer $API_TOKEN" https://example.com', 'echo "$API_TOKEN" | wc -c', 'echo "$API_TOKEN" | docker login -u x --password-stdin',
     'echo "$API_TOKEN" > token.txt', 'echo "$API_TOKEN" >> "$TMPDIR/t"', "printf -v copy '%s' \"$API_TOKEN\"", 'gh auth login --with-token <<< "$API_TOKEN"',
     "echo $HOME", "echo $TOKEN_FILE", "echo $UNSET_TOKEN", "echo $EMPTY_SECRET", "echo API_TOKEN", "export API_TOKEN", "declare -p HOME", "npm test",
+    "printenv HOME", "printenv TOKEN_FILE", "printenv UNSET_TOKEN", "printenv", "env",
   ];
   assert.deepEqual(silent.filter((command) => printed(command) !== undefined), []);
   const own = ["API_TOKEN=abc; echo $API_TOKEN", 'for API_TOKEN in a b; do echo "$API_TOKEN"; done', 'while read -r API_TOKEN; do echo "$API_TOKEN"; done < names.txt'];
@@ -192,4 +197,18 @@ test("secret values S10: the guard refuses a copy, a traced use and a printed re
     "echo 'local.name' | terraform console",
   ];
   for (const command of allowed) assert.equal((await decide(command)).outcome, "allow", command);
+});
+
+test("secret values S11: a name says whether a listing of the environment may show the value", () => {
+  const harmless = [
+    "PATH", "HOME", "PWD", "OLDPWD", "USER", "SHELL", "LANG", "TERM", "EDITOR", "TZ", "NODE_ENV", "_", "Path", "LC_ALL", "XDG_CONFIG_HOME", "PI_OFFLINE", "pi_package_dir", "GUARDME_APPROVAL_MODE",
+    "NVM_DIR", "npm_package_name", "npm_package_version", "TERM_SESSION_ID", "DOCKER_HOST", "AWS_REGION", "COMMAND_MODE", "HOMEBREW_PREFIX", "AUTH0_DOMAIN", "CONFIG_FILE", "NODE_PATH",
+  ];
+  const hidden = [
+    "FOO", "HTTP_PROXY", "AWS_PROFILE", "NODE_OPTIONS", "PYTHONPATH", "NOT_XDG_VALUE", "MY_PI_SETTING", "API_URL", "PUBLIC_URL", "SLACK_WEBHOOK_URL", "REDIRECT_URI", "OTLP_ENDPOINT", "EXTRA_HEADER",
+    "API_TOKEN", "pwd", "DATABASE_URL", "PI_DATABASE_URL", "PI_API_KEY", "GUARDME_PROBE_API_TOKEN", "XDG_SESSION_COOKIE", "LC_SECRET",
+    "AWS_ACCESS_KEY_ID", "SSH_AUTH_SOCK", "TOKEN_FILE", "AUTH_MODE", "COOKIE_DOMAIN", "NEXT_PUBLIC_API_KEY", "SONAR_PROJECT_KEY", "VITE_STRIPE_KEY",
+  ];
+  assert.deepEqual(harmless.filter((name) => !isHarmlessEnvName(name)), []);
+  assert.deepEqual(hidden.filter(isHarmlessEnvName), []);
 });

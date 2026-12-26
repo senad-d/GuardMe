@@ -188,7 +188,7 @@ test("Node print mode does not hide any literal eval operand", () => {
     ["node -p 'process.env'", ["process.env"]],
   ]) {
     const { result, events } = observe(command);
-    assert.equal(result.hardDenied, true, command);
+    assert.deepEqual([result.hardDenied, result.listsEnvironment], [false, true], command);
     assert.deepEqual(events, code.map((text) => ["inline", text]), command);
   }
   assert.deepEqual(observe("node -p -e '1' -- -e 'not code'").events, [["inline", "1"]]);

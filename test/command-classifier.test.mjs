@@ -312,19 +312,18 @@ test("credential detection handles long exact path boundaries", () => {
   assert.equal(classifyShellCommand(`python -c "print('${longPrefix} .env*')"`).credentialAccess, true);
 });
 
-test("environment dumps are hard denied while env wrapper forms stay classifiable", () => {
-  for (const command of ["env", "env -0", "env | grep -i aws", "printenv", "printenv AWS_SECRET_ACCESS_KEY"]) {
+test("a listing of the environment is marked and not refused, while env wrapper forms and named prints are ordinary", () => {
+  for (const command of ["env", "env -0", "env | grep -i aws", "printenv", "printenv -0", "env -S ''", "env --split-string= LABEL=checked"]) {
     const classified = classifyShellCommand(command);
-    assert.equal(classified.hardDenied, true, command);
-    assert.equal(classified.risk, "hard-denied", command);
-    assert.equal(classified.credentialAccess, true, command);
+    assert.deepEqual([classified.hardDenied, classified.listsEnvironment], [false, true], command);
   }
-
-  assert.equal(classifyShellCommand("env FOO=1 npm test").hardDenied, false);
-  assert.equal(classifyShellCommand("env -S 'npm test'").hardDenied, false);
+  for (const command of ["env FOO=1 npm test", "env -S 'npm test'", "printenv HOME", "printenv AWS_SECRET_ACCESS_KEY"]) {
+    const classified = classifyShellCommand(command);
+    assert.deepEqual([classified.hardDenied, classified.listsEnvironment], [false, undefined], command);
+  }
 });
 
-test("inline code that reads the process environment is hard denied", () => {
+test("inline code that reads the process environment is marked as a listing, and the file of a process environment stays refused", () => {
   for (const command of [
     "node -e 'console.log(process.env)'",
     "node -p process.env",
@@ -332,11 +331,15 @@ test("inline code that reads the process environment is hard denied", () => {
     "python3 -c \"import os; print(os.environ)\"",
   ]) {
     const classified = classifyShellCommand(command);
-    assert.equal(classified.hardDenied, true, command);
-    assert.equal(classified.credentialAccess, true, command);
+    assert.deepEqual([classified.hardDenied, classified.listsEnvironment], [false, true], command);
+  }
+  for (const command of ["node -e \"console.log(require('fs').readFileSync('/proc/self/environ', 'utf8'))\"", "python3 -c \"print(open('/proc/1/environ').read())\""]) {
+    const classified = classifyShellCommand(command);
+    assert.deepEqual([classified.hardDenied, classified.credentialAccess], [true, true], command);
+    assert.match(classified.reason, /reads process environment variables/u);
   }
 
-  assert.equal(classifyShellCommand("node -e 'console.log(1+1)'").hardDenied, false);
+  assert.deepEqual([classifyShellCommand("node -e 'console.log(1+1)'").hardDenied, classifyShellCommand("node -e 'console.log(1+1)'").listsEnvironment], [false, undefined]);
 });
 
 test("non-template .env variants are credential protected while templates stay usable", () => {

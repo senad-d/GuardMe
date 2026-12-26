@@ -102,7 +102,7 @@ test("carried commands E2: a deny rule and a hard refusal hold for a command tha
     "git rebase --exec \"git -c alias.y='!sudo ls' y\" HEAD~1", "timeout 60 git rebase --exec 'sudo ls' HEAD~1", "true && tmux new -d 'sudo ls'",
   ];
   const refused = [
-    "git config credential.helper '!aws codecommit credential-helper $@'", "awk 'BEGIN { system(\"aws s3 ls\") }'", "GIT_EXTERNAL_DIFF='env' git diff", "tmux new -d 'export -p > /tmp/e'",
+    "git config credential.helper '!aws codecommit credential-helper $@'", "awk 'BEGIN { system(\"aws s3 ls\") }'", "GIT_EXTERNAL_DIFF='ps e' git diff", "tmux new -d 'ps e > /tmp/e'",
     "GIT_SSH_COMMAND='cat ~/.aws/credentials' git fetch", "git rebase --exec 'pi auth print-api-key' HEAD~1",
   ];
   const allowed = [
@@ -113,6 +113,10 @@ test("carried commands E2: a deny rule and a hard refusal hold for a command tha
     "make SHELL=/bin/bash test", "tmux new-session -d -s dev 'npm run dev'", "tmux send-keys -t dev 'npm test' C-m", "tmux ls", "git commit -m 'EDITOR=sudo ls is bad'",
   ];
   assert.deepEqual(rulings([...denied, ...refused, ...allowed]), { ...every(denied, "denyCommands"), ...every(refused, "hardDeny"), ...every(allowed, "allow") });
+  const listed = ["GIT_EXTERNAL_DIFF='env' git diff", "tmux new -d 'export -p > /tmp/e'", "git rebase --exec 'env' HEAD~1", "awk 'BEGIN { system(\"env\") }'", "PAGER=printenv git log"];
+  assert.deepEqual(rulings(listed), every(listed, "allow"));
+  for (const command of listed) assert.equal(classifyShellCommand(command).listsEnvironment, true, command);
+  for (const command of allowed) assert.equal(classifyShellCommand(command).listsEnvironment, undefined, command);
 });
 
 test("carried commands E3: a form that needs a person needs one inside a carrier too, and a user rule reaches a carried command", () => {
@@ -171,10 +175,17 @@ test("carried commands E5: a handed command that GuardMe cannot read, and a prog
   ];
   for (const command of asked) assert.deepEqual([decide(command).outcome, decide(command).reasonCode], ["coach", "inspection-review"], command);
   const refused = [
-    "tmux new-session -d -s x -- node -e 'console.log(process.env)'", "tmux new-session -d -s x -- node -e 'console.log(process.env)' \"$d/env.json\"",
-    "tmux new -d sh -c 'printenv'", "tmux new -d -s x /bin/sh -c 'cat ~/.aws/credentials'", "tmux send-keys -t x -l 'printenv'", "tmux if-shell true 'run-shell printenv'",
-    "LESSOPEN='|printenv %s' git log", "rg --pre printenv x docs", "npm --script-shell='env' run test",
+    "tmux new-session -d -s x -- node -e 'fs.readFileSync(\"/proc/self/environ\")'", "tmux new-session -d -s x -- node -e 'console.log(process.env)' \"$d/env.json\"",
+    "tmux new -d sh -c 'ps e'", "tmux new -d -s x /bin/sh -c 'cat ~/.aws/credentials'", "tmux send-keys -t x -l 'ps e'", "tmux if-shell true 'run-shell aws'",
+    "LESSOPEN='|aws %s' git log", "rg --pre aws x docs", "npm --script-shell='aws' run test",
   ];
+  const listed = [
+    "tmux new-session -d -s x -- node -e 'console.log(process.env)'", "tmux new -d sh -c 'printenv'", "tmux send-keys -t x -l 'printenv'", "tmux if-shell true 'run-shell printenv'",
+    "LESSOPEN='|printenv' git log", "rg --pre printenv x docs", "npm --script-shell='env' run test",
+  ];
+  assert.deepEqual(rulings(listed), every(listed, "allow"));
+  for (const command of listed) assert.equal(classifyShellCommand(command).listsEnvironment, true, command);
+  assert.equal(classifyShellCommand("LESSOPEN='|printenv %s' git log").listsEnvironment, undefined);
   const denied = ["tmux new -ds x 'sudo ls'", "tmux split-window -h -c docs 'sudo ls'", "sort --compress-program='sudo gzip' a.txt", "GIT_ASKPASS='sudo ask' git fetch"];
   const allowed = [
     "tmux new -d bash", "tmux new -d python3", "tmux send-keys -t x python3 Enter", "make SHELL=/opt/homebrew/bin/bash test", "tmux new-session -d -s dev", "tmux new-session -d -s \"$name\" /bin/sh -c 'sleep 0'", "tmux -S /tmp/guardme-sock new-session -d -s x -- /usr/bin/true",

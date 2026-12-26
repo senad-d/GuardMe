@@ -250,12 +250,13 @@ const ENUMERATION_SINK_WINDOW = 2;
 
 function envDumpFindings(lines: readonly SourceLine[], index: number, language: ScriptLanguage): readonly ScriptFinding[] {
   const line = lines[index]!;
-  const direct = ENV_DUMP_SINKS[language].some((pattern) => pattern.test(line.text.trimEnd())) || stringLiterals(line.text).some((literal) => PROCESS_ENVIRONMENT_FILE.test(literal));
+  if (stringLiterals(line.text).some((literal) => PROCESS_ENVIRONMENT_FILE.test(literal))) {
+    return [finding("hard", "Script reads the file of a process environment, which may contain secrets", line.number, line.text, "environment-file")];
+  }
+  const direct = ENV_DUMP_SINKS[language].some((pattern) => pattern.test(line.text.trimEnd()));
   const enumerated = ENV_ENUMERATIONS[language].some((pattern) => pattern.test(line.text))
     && lines.slice(index, index + ENUMERATION_SINK_WINDOW + 1).some((candidate) => OUTPUT_SINKS.test(candidate.text));
-  return direct || enumerated
-    ? [finding("hard", "Script dumps the process environment, which may contain secrets", line.number, line.text, "env-dump")]
-    : [];
+  return direct || enumerated ? [finding("hard", "Script lists the process environment", line.number, line.text, "env-dump")] : [];
 }
 
 const FILE_READ_MARKERS = [

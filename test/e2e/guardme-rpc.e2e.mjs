@@ -203,6 +203,68 @@ test("GuardMe RPC hides the value of an env file that code reads under a built n
   }
 });
 
+test("GuardMe RPC hides every value that could be a secret in a listing of the environment, and only there", { timeout: 120_000 }, async () => {
+  const fixture = await createProjectFixture("rpc-environment-listing");
+  const value = "guardme-e2e-plain-note-under-a-plain-name";
+  const start = () => startRpcPi({
+    projectDir: fixture.projectDir,
+    homeDir: fixture.homeDir,
+    timeoutMs: 30_000,
+    respondToUnhandledUi: false,
+    environment: { ACME_E2E_PLAIN_NOTE: value },
+  });
+  let client;
+  try {
+    client = await start();
+    const listed = await runScenario(client, "environment-listing-output", { timeoutMs: 30_000 });
+    const listing = resultText(expectToolEnd(listed.events, "bash", { error: false }));
+    assert.ok(listing.split("\n").includes("ACME_E2E_PLAIN_NOTE=[hidden by GuardMe: $ACME_E2E_PLAIN_NOTE]"), "the listing hides the value under its name");
+    assert.ok(listing.split("\n").some((line) => line.startsWith("PATH=/")), "the listing still shows a value that cannot be a secret");
+    assert.ok(!listing.includes(value));
+    assert.match(eventsText(listed.events), /value in context: no; marker in context: yes/u);
+
+    const named = await runScenario(client, "environment-named-output", { timeoutMs: 30_000 });
+    assert.equal(resultText(expectToolEnd(named.events, "bash", { error: false })).trim(), value);
+    assert.match(eventsText(named.events), /value in context: yes; marker in context: no/u);
+
+    await client.stop();
+    await writeGuardMeRuntimeSettings({ cwd: fixture.projectDir, enabled: false });
+    client = await start();
+    const unguarded = await runScenario(client, "environment-listing-output", { timeoutMs: 30_000 });
+    assert.ok(resultText(expectToolEnd(unguarded.events, "bash", { error: false })).split("\n").includes(`ACME_E2E_PLAIN_NOTE=${value}`));
+  } finally {
+    await client?.stop();
+    await fixture.cleanup();
+  }
+});
+
+test("GuardMe RPC hides a private key of the home folder that code reads under a built name", { timeout: 120_000 }, async () => {
+  const fixture = await createProjectFixture("rpc-home-store");
+  const line = "Z3VhcmRtZS1lMmUtc3ludGhldGljLWtleS1saW5lLWRvLW5vdC1sZWFr";
+  await mkdir(join(fixture.homeDir, ".ssh"), { recursive: true });
+  await writeFile(join(fixture.homeDir, ".ssh", "id_e2e"), `-----BEGIN OPENSSH PRIVATE KEY-----\n${line}\n-----END OPENSSH PRIVATE KEY-----\n`);
+  const start = () => startRpcPi({ projectDir: fixture.projectDir, homeDir: fixture.homeDir, timeoutMs: 30_000, respondToUnhandledUi: false });
+  let client;
+  try {
+    client = await start();
+    const run = await runScenario(client, "home-store-output", { timeoutMs: 30_000 });
+    const shown = resultText(expectToolEnd(run.events, "bash", { error: false }));
+    assert.equal(shown.trim(), "[hidden by GuardMe: private-key in ~/.ssh/id_e2e]");
+    assert.match(eventsText(run.events), /value in context: no; marker in context: yes/u);
+    const kept = run.events.filter((event) => event.type !== "tool_execution_update");
+    assert.ok(!eventsText(kept).includes(line));
+
+    await client.stop();
+    await writeGuardMeRuntimeSettings({ cwd: fixture.projectDir, enabled: false });
+    client = await start();
+    const unguarded = await runScenario(client, "home-store-output", { timeoutMs: 30_000 });
+    assert.ok(resultText(expectToolEnd(unguarded.events, "bash", { error: false })).includes(line));
+  } finally {
+    await client?.stop();
+    await fixture.cleanup();
+  }
+});
+
 test("GuardMe RPC e2e setup, policy enforcement, approvals, and persistence", { timeout: 300_000 }, async () => {
   const fixture = await createProjectFixture("rpc");
   const artifactClients = [];

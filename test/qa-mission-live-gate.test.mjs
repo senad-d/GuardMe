@@ -554,19 +554,20 @@ test("potluck: a scratch script with unresolved jq input is refused without a di
   });
 });
 
-test("an exact grant cannot allow an environment split without an executable", async () => {
+test("an environment split without an executable is a listing of the environment, with or without a grant", async () => {
   const cwd = await project("guardme-env-split-");
+  const builtin = sourcePolicyConfig("builtin", createBuiltInDefaultPolicy());
   for (const command of ["env --split-string= LABEL=checked", "env -S ''", "env -S 'LABEL=checked'"]) {
     const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
     assert.ok("request" in mapped);
-    const granted = mergePolicyConfigs([
-      sourcePolicyConfig("builtin", createBuiltInDefaultPolicy()),
-      sourcePolicyConfig("session", { ...createEmptyPolicyConfig(), allowCommands: [{ pattern: command }] }),
-    ]).config;
-    const decision = evaluatePolicyRequest({ policy: granted, ...mapped });
-    assert.deepEqual([decision.outcome, decision.hard], ["deny", true], command);
-    assert.match(decision.reason, /prints process environment variables/u);
+    assert.equal(mapped.commandClassification.listsEnvironment, true, command);
+    const granted = mergePolicyConfigs([builtin, sourcePolicyConfig("session", { ...createEmptyPolicyConfig(), allowCommands: [{ pattern: command }] })]).config;
+    assert.equal(evaluatePolicyRequest({ policy: granted, ...mapped }).outcome, "allow", command);
+    const plain = evaluatePolicyRequest({ policy: mergePolicyConfigs([builtin]).config, ...mapped });
+    assert.deepEqual([plain.outcome, plain.reasonCode], ["coach", "policy-missing-command"], command);
   }
+  const split = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command: "env -S 'ls -l'" } }, cwd);
+  assert.equal(split.commandClassification.listsEnvironment, undefined);
 });
 
 test("an own script is judged like the typed command: a dangerous line still asks, once, and an outside delete is refused", async () => {

@@ -55,9 +55,10 @@ test("built-in default policy includes approved hard-protection sections", () =>
   assert.ok(defaults.denyCommands.some((rule) => rule.pattern === "az *"));
   assert.ok(defaults.denyCommands.some((rule) => rule.pattern === "gcloud *"));
   assert.ok(defaults.denyCommands.some((rule) => rule.pattern === "sudoedit *"));
-  assert.ok(defaults.denyCommands.some((rule) => rule.pattern === "env"));
-  assert.ok(defaults.denyCommands.some((rule) => rule.pattern === "printenv"));
-  assert.ok(defaults.denyCommands.some((rule) => rule.pattern === "printenv *"));
+  for (const pattern of ["env", "printenv", "printenv *"]) {
+    assert.equal(defaults.denyCommands.some((rule) => rule.pattern === pattern), false, pattern);
+    assert.equal(defaults.allowCommands.some((rule) => rule.pattern === pattern), true, pattern);
+  }
   assert.ok(defaults.denyCommands.some((rule) => rule.pattern === "gh auth token*"));
   assert.ok(defaults.denyCommands.some((rule) => rule.pattern === "git credential*"));
   assert.ok(defaults.denyCommands.some((rule) => rule.pattern === "npm config get *_authToken*"));

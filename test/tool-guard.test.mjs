@@ -1092,7 +1092,7 @@ test("null output does not skip script inspection or allow input redirections", 
   t.after(() => stopGuardMeSession(ctx));
   const call = (command) => evaluateGuardedToolCall({ toolName: "bash", input: { command } }, ctx);
   await writeFile(join(cwd, "check.sh"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
-  await writeFile(join(cwd, "env-check.sh"), "#!/bin/sh\nprintenv\n", { mode: 0o755 });
+  await writeFile(join(cwd, "env-check.sh"), "#!/bin/sh\ncat /proc/self/environ\n", { mode: 0o755 });
   assert.equal(await call("./check.sh > /dev/null"), undefined);
   assert.equal(await call("./check.sh 2>>/dev/null"), undefined);
   assert.equal((await call("./check.sh < /dev/null"))?.block, true);
@@ -1434,7 +1434,7 @@ test("agent mode in TUI blocks without prompting and allows the later-turn retry
 test("quoted interpreter heredocs are inspected consistently in bash, local scripts and proposed content", async () => {
   const safe = "node --input-type=module <<'JS'\nconst commands = [`curl --head https://example.com`];\nconsole.log(commands.map((command) => ({command})));\nJS\n";
   const { cwd, ctx } = await createGuardContext({ insecureEdits: false, globalPolicy: `version: 1\nallowCommands:\n  - pattern: ${JSON.stringify(safe)}\n` });
-  const unsafe = "node <<'JS'\nconsole.log(process.env);\nJS\n";
+  const unsafe = "node <<'JS'\nconsole.log(require('fs').readFileSync('/proc/self/environ', 'utf8'));\nJS\n";
   try {
     assert.equal(await evaluateGuardedToolCall({ toolName: "bash", input: { command: safe } }, ctx), undefined);
     assert.equal(await evaluateGuardedToolCall({ toolName: "write", input: { path: "verify.sh", content: safe } }, ctx), undefined);
@@ -1826,7 +1826,7 @@ test("Node inspects the literal script after a quoted title value", async (t) =>
   await writeFile(file, "console.log(1);\n");
   assert.equal(await call(command), undefined);
 
-  await writeFile(file, "console.log(JSON.stringify(process.env));\n");
+  await writeFile(file, "console.log(require('fs').readFileSync('/proc/self/environ', 'utf8'));\n");
   assert.match((await call(command))?.reason ?? "", /blocked script sample\.js.*process environment/i);
   assert.match((await call('node --title $GUARDME_FIXTURE_LABEL sample.js'))?.reason ?? "", /program operand could not be selected safely/i);
   assert.match((await call('node --title label "$GUARDME_FIXTURE_SCRIPT"'))?.reason ?? "", /program operand could not be selected safely/i);
@@ -2229,8 +2229,8 @@ test("a question is skipped when another part of the call is refused even after 
   const { root, ctx, cwd } = await boundaryGuard(t, { insecureEdits: false, environment: { GUARDME_APPROVAL_MODE: "list" } });
   await Promise.all([
     ["asks.sh", "first-unknown-tool\n"],
-    ["refused.sh", "printenv\n"],
-    ["mixed.py", "import subprocess, sys\nsubprocess.run(sys.argv[1], shell=True)\nsubprocess.run('printenv', shell=True)\n"],
+    ["refused.sh", "aws s3 ls\n"],
+    ["mixed.py", "import subprocess, sys\nsubprocess.run(sys.argv[1], shell=True)\nsubprocess.run('aws s3 ls', shell=True)\n"],
   ].map(([path, content]) => writeFile(join(cwd, path), content)));
   ctx.hasUI = true;
   let prompts = 0;
@@ -2238,11 +2238,11 @@ test("a question is skipped when another part of the call is refused even after 
   const bash = (command) => ["bash", { command }];
   const script = (path, ...lines) => ["write", { path, content: ["#!/bin/sh", ...lines, ""].join("\n") }];
   const refused = [
-    [bash("sh asks.sh && sh refused.sh"), /refused\.sh.*printenv/su],
-    [bash("python3 mixed.py x"), /mixed\.py at line 3.*printenv/su],
+    [bash("sh asks.sh && sh refused.sh"), /refused\.sh.*aws/su],
+    [bash("python3 mixed.py x"), /mixed\.py at line 3.*aws/su],
     [bash(`${root}/missing.sh`), /missing\.sh' could not be inspected: ENOENT/u],
     [bash("sh asks.sh && sh missing.sh"), /missing\.sh' could not be inspected: ENOENT/u],
-    [script("mixed.sh", "first-unknown-tool", "printenv"), /mixed\.sh at line 3.*printenv/su],
+    [script("mixed.sh", "first-unknown-tool", "aws s3 ls"), /mixed\.sh at line 3.*aws/su],
   ];
   for (const [[toolName, input], reason] of refused) {
     for (let attempt = 0; attempt < 2; attempt += 1) assert.match((await evaluateGuardedToolCall({ toolName, input }, ctx))?.reason ?? "", reason, JSON.stringify(input));
@@ -2570,7 +2570,7 @@ test("R18 find/xargs: a grant and approval cannot select an unbound interpreter 
 });
 
 test("R18 find/xargs: an independently hard-denied child never prompts even with an exact grant", async (t) => {
-  const commands = ["ls src | xargs printenv", "find src -name -exec -exec printenv {} +"];
+  const commands = ["ls src | xargs aws s3 ls", "find src -name -exec -exec aws s3 ls {} +"];
   for (const command of commands) {
     const result = classifyShellCommand(command);
     assert.deepEqual([result.hardDenied, result.review], [true, undefined], command);
@@ -2586,7 +2586,7 @@ test("R18 find/xargs: an independently hard-denied child never prompts even with
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const block = await call(command);
       assert.equal(block?.block, true, command);
-      assert.match(block.reason, /prints (?:process )?environment variables/u, command);
+      assert.match(block.reason, /Cloud CLI 'aws' is always denied/u, command);
     }
   }
   assert.equal(prompts, 0);
@@ -2708,7 +2708,7 @@ test("folder change C11: a script started behind 'cd' is inspected where it is, 
   const { cwd, titles, reasons } = await patternProject(t);
   await mkdir(join(cwd, "src", "deep"));
   await Promise.all([
-    ["decoy.sh", "#!/bin/sh\necho ok\n"], ["src/decoy.sh", "#!/bin/sh\ncat ../closed/one.txt\n"], ["decoy.py", "print('ok')\n"], ["src/decoy.py", "import os\nprint(os.environ)\n"],
+    ["decoy.sh", "#!/bin/sh\necho ok\n"], ["src/decoy.sh", "#!/bin/sh\ncat ../closed/one.txt\n"], ["decoy.py", "print('ok')\n"], ["src/decoy.py", "print(open('/proc/self/environ').read())\n"],
     ["package.json", JSON.stringify({ scripts: { peek: "echo ok", count: "wc -l src/a.ts" } })], ["src/package.json", JSON.stringify({ scripts: { peek: "cat ../closed/one.txt", count: "wc -l a.ts" } })],
     ["src/only.sh", "#!/bin/sh\nwc -l a.ts\n"], ["count.sh", "#!/bin/sh\nwc -l a.ts\n"], ["read.sh", "#!/bin/sh\ncat one.txt\n"],
     ["strict.sh", "#!/bin/sh\ncat closed/one.txt\n"], ["src/strict.sh", "#!/bin/sh\nwc -l a.ts\n"],

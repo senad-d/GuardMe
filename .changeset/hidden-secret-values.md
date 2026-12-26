@@ -11,8 +11,8 @@ Now GuardMe checks the result of every tool before it is stored and sent to the 
 - It holds for every tool: `bash`, `read`, `grep` and the tools of other extensions, in the text, the structured content and the details of a result.
 - The variables are the ones that are set for the agent and named like a secret, or listed in `GUARDME_SECRET_VARIABLES`.
 - A value is found as it is, in JSON, in an address and as base64, also inside a longer encoded text (`env | base64`, an `Authorization: Basic` header). The password of an address and each line of a value with several lines are found on their own.
-- A value shorter than 8 characters, a word of letters shorter than 16 characters (`postgres`) and the path of a file that exists (`GOOGLE_APPLICATION_CREDENTIALS`) are left as they are.
-- No command is refused and no person is asked. The refusals of before stay as they are.
+- A value shorter than 8 characters, a word of letters shorter than 16 characters (`postgres`), a part of an alphabet text (`12345678`, `0123456789abcdef`) and the path of a file that exists (`GOOGLE_APPLICATION_CREDENTIALS`) are left as they are.
+- No command is refused and no person is asked.
 
 Not covered: a value that a command changes in another way (reversed, hex, encrypted), the output that Pi shows while a command still runs (an RPC client gets it as `tool_execution_update`), the output of a `!` command that a person types, and a secret that is not in the environment.
 

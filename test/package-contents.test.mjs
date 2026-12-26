@@ -20,6 +20,8 @@ function packWorkspace(t, files = manifest.files) {
   delete packManifest.scripts;
   writeFileSync(join(cwd, "package.json"), JSON.stringify(packManifest));
   cpSync(new URL("../docs", import.meta.url), join(cwd, "docs"), { recursive: true });
+  mkdirSync(join(cwd, dirname(taskPlan)), { recursive: true });
+  writeFileSync(join(cwd, taskPlan), "# Synthetic working plan\n");
   mkdirSync(join(cwd, "src"));
   copyFileSync(new URL("../src/extension.ts", import.meta.url), join(cwd, "src/extension.ts"));
 

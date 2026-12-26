@@ -104,10 +104,12 @@ import {
   setGuardMeSessionState,
   type GuardMeSessionState,
 } from "./session-store.ts";
+import { markEnvironmentListing, noteEnvironmentListing, withCallFacts } from "./environment-listings.ts";
 
 export interface GuardedToolCallEvent {
   readonly toolName: string;
   readonly input: unknown;
+  readonly toolCallId?: string;
 }
 
 export interface GuardedToolCallContext {
@@ -218,8 +220,12 @@ export async function evaluateGuardedToolCall(
   const dryRun = { asks: false };
   dryRuns.set(dryRunState, dryRun);
   const { input } = event;
-  const result = await judgeToolCall(dryRunState, ctx, { ...event, input: isRecord(input) ? { ...input } : input }, contract);
-  return result || !dryRun.asks ? result : judgeToolCall(state, ctx, event, contract);
+  const { result, listsEnvironment } = await withCallFacts(async () => {
+    const first = await judgeToolCall(dryRunState, ctx, { ...event, input: isRecord(input) ? { ...input } : input }, contract);
+    return first || !dryRun.asks ? first : judgeToolCall(state, ctx, event, contract);
+  });
+  if (!result && listsEnvironment && event.toolCallId !== undefined) markEnvironmentListing(event.toolCallId);
+  return result;
 }
 
 async function judgeToolCall(
@@ -313,7 +319,8 @@ function inToolFolder(event: GuardedToolCallEvent): GuardedToolCallEvent {
   const folder = TOOL_FOLDER_KEYS.map((key) => readStringProperty(input, key)).find((value) => value !== undefined);
   const command = readStringProperty(input, "command");
   if (folder === undefined || command === undefined) return event;
-  return { toolName, input: { ...input, command: `cd '${folder.replaceAll("'", String.raw`'\''`)}' && ${command}` } };
+  const escapedFolder = folder.replaceAll("'", String.raw`'\''`);
+  return { toolName, input: { ...input, command: `cd '${escapedFolder}' && ${command}` } };
 }
 
 async function mapShellToolCallToPolicyRequest(
@@ -411,6 +418,7 @@ function classifyShellWithProvenance(command: string, original: string, submitte
   if (classified.inspectionError === "limit") return classified;
   const originalClassification = command === original ? classified : classifyShellCommand(original);
   const submitted = submittedCommand === original ? originalClassification : classifyShellCommand(submittedCommand);
+  if ([classified, originalClassification, submitted].some(({ listsEnvironment }) => listsEnvironment)) noteEnvironmentListing();
   const exhausted = [originalClassification, submitted].find(({ inspectionError }) => inspectionError === "limit");
   if (exhausted) {
     return { ...classified, inspectionError: "limit", kind: "hard-denied", risk: "hard-denied", hardDenied: true,
@@ -1301,6 +1309,7 @@ function expandHomePrefix(path: string): string {
 }
 
 const FINDING_SEVERITY_ORDER: Readonly<Record<string, number>> = { hard: 0, dangerous: 1 };
+const ENVIRONMENT_LISTING_MARKERS: ReadonlySet<string> = new Set(["env-dump", "awk-environment"]);
 
 async function evaluateInterpreterAnalysis(
   state: GuardMeSessionState,
@@ -1312,6 +1321,10 @@ async function evaluateInterpreterAnalysis(
 ): Promise<ToolCallBlockResult | undefined> {
   const findings = [...analysis.findings].sort((a, b) => (FINDING_SEVERITY_ORDER[a.severity] ?? 1) - (FINDING_SEVERITY_ORDER[b.severity] ?? 1));
   for (const found of findings) {
+    if (ENVIRONMENT_LISTING_MARKERS.has(found.marker)) {
+      noteEnvironmentListing();
+      continue;
+    }
     const synthetic = interpreterFindingRequest(request, script, found.line, found.marker, found.preview);
     const decision = scriptFindingDecision(state.config.config, synthetic, found.severity, found.reason, found.marker, currentWarnedFingerprints(state));
     const handled = await handlePolicyDecision(state, ctx, synthetic, decision);
@@ -2487,7 +2500,8 @@ async function putLoopValues(command: string, words: ReturnType<typeof extractCo
       if ((!dynamic || value !== typed) && PLAIN_LOOP_VALUE.test(value)) values.push(value);
       else if (!dynamic || /[$`]|^~/u.test(value)) return undefined;
       else {
-        const unread = [...value.matchAll(/\{([^{},]*\.\.[^{},]*)\}/gu)].some(([, inner = ""]) => braceRange(inner, MAX_LOOP_PATHS) === undefined);
+        const unread = [...value.matchAll(/\{([^{},]*)\}/gu)].some(([, inner = ""]) =>
+          inner.includes("..") && braceRange(inner, MAX_LOOP_PATHS) === undefined);
         for (const choice of unread ? [""] : braceChoices(value, MAX_LOOP_PATHS) ?? [""]) {
           const files = SCRIPT_GLOB_CHARACTERS.test(choice) ? await wildcardFiles(choice, folder, MAX_LOOP_PATHS) : [choice];
           if (choice === "" || files === undefined || files.some((file) => !QUOTED_LOOP_VALUE.test(file))) return undefined;
@@ -2513,7 +2527,7 @@ async function putLoopValues(command: string, words: ReturnType<typeof extractCo
         : undefined;
     }
     const placed = paths ? await Promise.all(paths.map((path) => normalizePolicyPath(isAbsolute(path) ? path : `${folder}/${path}`, options).then(pathTargetFromNormalizedPath, () => undefined))) : [];
-    if (!paths || placed.some((found) => found === undefined)) kept.push(target);
+    if (!paths || placed.includes(undefined)) kept.push(target);
     else kept.push(...placed.flatMap((found) => found ? [{ ...target, ...found, raw, fromEnteredFolder: true as const, loopValue: true as const }] : []));
   }
   targets.splice(0, targets.length, ...kept);
@@ -2565,9 +2579,12 @@ async function linksOfCall(
   const { rawCommand } = classification;
   const tempFolders = new Set(mktempFolders(rawCommand, process.env, options.cwd));
   let codeRuns: ReadonlySet<number> | undefined;
-  const runsCode = (segmentId: number) => (codeRuns ??= new Set([
-    ...detectLocalScriptExecutions(rawCommand), ...detectInterpreterScriptExecutions(rawCommand), ...detectInlineInterpreterPrograms(rawCommand), ...detectPackageScriptExecutions(rawCommand),
-  ].map((found) => found.segmentId))).has(segmentId);
+  const runsCode = (segmentId: number) => {
+    codeRuns ??= new Set([
+      ...detectLocalScriptExecutions(rawCommand), ...detectInterpreterScriptExecutions(rawCommand), ...detectInlineInterpreterPrograms(rawCommand), ...detectPackageScriptExecutions(rawCommand),
+    ].map((found) => found.segmentId));
+    return codeRuns.has(segmentId);
+  };
   const isUnread = ({ segmentId, commandName = "", argv }: ExecutableCommandSegment) => UNREAD_PROGRAMS.has(basename(commandName)) ||
     (commandName === "git" && rewritesWorkTree(argv)) || (commandName.startsWith("rsync") && argv.some((arg) => arg.startsWith("--del"))) || runsCode(segmentId);
   const earlier = (path: string, segmentId: number): readonly EarlierChange[] | undefined => {
@@ -2579,7 +2596,8 @@ async function linksOfCall(
       const touches = targets.some(({ raw, action, absolutePath }) => raw === access.rawPath && action === access.action && absolutePath !== undefined &&
         (isRemoval ? isPathInside(absolutePath, path) : isPathInside(path, absolutePath)));
       if (!touches) return undefined;
-      return isRemoval ? "removed" : commandOf(access.segmentId)?.commandName === "mkdir" ? "folder" : "written";
+      if (isRemoval) return "removed";
+      return commandOf(access.segmentId)?.commandName === "mkdir" ? "folder" : "written";
     };
     if (segmentId !== CARRIED_SEGMENT_ID && classification.pathAccesses.some((access) => access.segmentId === CARRIED_SEGMENT_ID && changeOf(access) !== undefined)) return undefined;
     for (const segment of words.segments) {

@@ -22,7 +22,7 @@ The built-in defaults and policies created by Setup's sensible-defaults option i
 - `noDeletePaths`: the `.git` directory, `.git/**` contents, and common package lockfiles.
 - `denyPaths`: `.env`, `.npmrc`, `.pypirc`, `.netrc`, and similar token-bearing files. All `.env.*` files are protected from delete/move/rename by the starter policy, including broad destructive commands aimed at a parent directory containing direct `.env.*` descendants. Non-template variants such as `.env.local` and `.env.production` are additionally read/write protected by the built-in credential classifier; template names (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`) stay readable and editable.
 - `readOnlyPaths`: GuardMe policy and runtime-settings files, so LLM tool calls cannot rewrite policy or toggle GuardMe directly. Outside the project, only readOnlyPaths rules anchored to an absolute or `~/` location grant reads; relative and `**/`-prefixed globs protect against writes without opening reads across the disk.
-- `denyCommands`: cloud CLIs, privilege escalation (`sudo`, `sudoedit`, `doas`), unsafe permission changes, environment dumps (`env` with no wrapped command, `printenv`), and credential-printing subcommands (`gh auth token`, `git credential`, npm authToken lookups). The forms under [Commands that show secrets or need a person](#commands-that-show-secrets-or-need-a-person) are refused the same way without a rule.
+- `denyCommands`: cloud CLIs, privilege escalation (`sudo`, `sudoedit`, `doas`), unsafe permission changes, and credential-printing subcommands (`gh auth token`, `git credential`, npm authToken lookups). The forms under [Commands that show secrets or need a person](#commands-that-show-secrets-or-need-a-person) are refused the same way without a rule.
 - Unattended mutations: `rm`, `rmdir` and `mv` (including recursive `rm`) of concrete paths are allowed by the default `rm *`, `rmdir *` and `mv *` rules once the path protections pass, when every target is inside the project or under an `allowPaths` rule granting the action (the temp directories by default), so agents can remove or rename their own files. The project root, globs, shell variables other than the stable ones below, `~`, other outside paths, and every other delete-capable command (`find -delete`, `rsync --delete`, `git clean -f`) still require an exact allow rule or user approval.
 - Tool locations: Homebrew (`/opt/homebrew`, `/usr/local/{bin,lib,opt,Cellar}`), system binaries and libraries (`/bin`, `/usr/bin`, `/usr/lib`, `/usr/share`), version-manager installs (nvm, Volta, pnpm, asdf, mise, fnm), and user tool directories (`~/go/bin`, `~/.cargo/bin`, `~/.local/bin`, `~/.gem`) are readable and listable, so `which`, `head -1 $(which tool)` and version checks work; these allowances grant no mutations and credential-like names stay protected.
 - Temp directories: `/tmp`, `/var/tmp` and the macOS per-user temp directory (`/var/folders/*/*/T`) are allowed for read, list, write, edit, delete, move and rename, so scratch files, logs and downloads do not interrupt an agent. Credential-like names and `.env` files stay protected inside them. A project checked out under the temp directory is covered by the same allowance, which weakens the discovery gates there.
@@ -34,7 +34,7 @@ The built-in defaults and policies created by Setup's sensible-defaults option i
 - Stable shell variables: `$HOME`, `$TMPDIR` and `$PWD` (bare or braced, outside single quotes) are checked as the literal paths the shell expands them to from the agent's environment, so scratch under `$TMPDIR` passes like its path. A variable the command itself assigns, exports or unsets, `$PWD` after `cd`, any command with a heredoc, and relative or unusual values keep the unresolved-variable handling.
 - Agent mode (`approvalMode: agent`) has no dialog and no user to ask: a refusal no retry can lift says it is final and names the way that passes (a path in the project or under `$TMPDIR`, a script file instead of a heredoc or inline code); a policy-missing command keeps its one later-turn retry.
 - `dangerousCommands`: forced git clean, `find -delete`, and `rsync --delete` patterns (recursive `rm` outside the project, on globs or on the project root is classified dangerous without a rule), plus file-writing side channels that skip content scanning (`git apply`, `git … core.hooksPath`, `npm pkg set`, `npm set-script`). Commands that publish or delete on a remote need approval too: `npm`/`pnpm`/`yarn`/`bun`/`cargo publish` without `--dry-run`, `npm unpublish`, `npm deprecate`, `npm token create`/`revoke`, `npm access set`/`grant`/`revoke`, `npm owner add`/`rm`, `gem push`, `twine upload`, `git push --delete`, `git push origin :branch`, `git push --mirror`, `gh repo delete`, `gh secret set`, `gh release delete` and `gh api … DELETE`.
-- `protectedCredentialPaths`: cloud, Docker, npm, and netrc credential paths, database client logins (`~/.pgpass`, `~/.my.cnf`), build tool settings with passwords (`~/.m2/settings.xml`, `~/.gradle/gradle.properties`), the settings of other assistants (`~/.claude.json`, `~/.codex/auth.json`), Pi's model list (`~/.pi/agent/models.json`), and the system files `/etc/shadow` and `/etc/sudoers`. Keyword-named files (`secrets.yaml`, `my-token.txt`, `credentials.json`) are hard-denied by the built-in credential path classifier, which matches keywords on word boundaries so code files such as `tokenizer.ts` or `secretary.md` are not blocked.
+- `protectedCredentialPaths`: cloud, Docker, npm, and netrc credential paths, database client logins (`~/.pgpass`, `~/.my.cnf`), build tool settings with passwords (`~/.m2/settings.xml`, `~/.gradle/gradle.properties`), the settings of other assistants (`~/.claude.json`, `~/.codex/auth.json`), Pi's model list and its sign-ins to MCP servers (`~/.pi/agent/models.json`, `~/.pi/agent/mcp-auth.json`), and the system files `/etc/shadow` and `/etc/sudoers`. Keyword-named files (`secrets.yaml`, `my-token.txt`, `credentials.json`) are hard-denied by the built-in credential path classifier, which matches keywords on word boundaries so code files such as `tokenizer.ts` or `secretary.md` are not blocked.
 - Built-in credential path classification also catches case variants and glob-like operands such as `Secret.TXT`, `.SSH`, `.SSH*`, or ambiguous `.env*` shell globs before default project allows apply, plus non-template `.env.*` variants such as `.env.local`. Exact template paths such as `.env.example` are not hard-blocked by the built-in classifier unless your policy denies them. Environment reads in inline interpreter code (`process.env`, `os.environ`, `import.meta.env`) are also hard-denied.
 - `allowCommands`: balanced starter command families (`pwd *`, `ls *`, `cat *`, `head *`, `tail *`, `wc *`, `grep *`, `find *`, `rg *`), text/file utilities (`awk *`, `sed *`, `cut *`, `sort *`, `diff *`, `tee *`, `tar *`, and similar), package managers and runners (`npm *`, `npx *`, `pnpm *`, `yarn *`, `bun *`), language toolchains (`node *`, `python3 *`, `pip *`, `cargo *`, `go *`, `tsc *`, `eslint *`, `vitest *`), and `git *`. These patterns are still constrained by deny/path/script protections, and wrapped commands (`xargs *`, `timeout *`, `script *`, `zutty -e`, package runners) still have their inner commands checked segment by segment.
 
@@ -251,15 +251,13 @@ An agent that can run code of its own can therefore read every file its user can
 
 Some forms of a default-allowed command print inherited secrets, hand out stored credentials, or start work GuardMe cannot see. GuardMe judges these forms by their arguments, before any allow rule.
 
-Refused, like `env` and `printenv`:
+Refused:
 
-- A listing of the shell variables: `export`, `export -p`, a bare `set`, `declare`, `declare -p`, `declare -x`, `typeset`. `export NAME=value`, `set -e`, `set -- a b`, `declare -f` and `declare -p NAME` are ordinary. `set $x` and `export $x` are refused, because they list the variables when `$x` is empty.
 - A process listing with environments: `ps e`, `ps eww`, `ps auxe`, and `ps -E` on macOS. `ps aux`, `ps -ef` and `ps -eo pid,etime,command` are ordinary.
 - A stored token: `gh auth token`, `gh auth status -t`/`--show-token`, `gh auth git-credential`, and the `pi auth` commands that print or change a credential (`print-api-key`, `print-bearer-token`, `login`, `logout`, `check --credentials`). `pi auth check` says whether a provider is ready and is ordinary. `git -c credential.helper='!gh auth git-credential' push` is ordinary too: git gets the token, and nothing prints it.
 - A resolved configuration: `docker compose config` and `docker-compose config`, which print every variable with its value, also from an env file. `--quiet`, `--services`, `--volumes`, `--profiles` and `--images` are ordinary. `kubectl get secret` with an output format other than `name` or `wide`.
 - The file of a process environment on Linux: `/proc/<pid>/environ`, `/proc/self/environ` and the same file of a thread, as a word of any command (`sort /proc/1/environ`, `cut -c1-80 /proc/self/environ`, `node tool.js /proc/self/environ`), as a pattern that can match one (`/proc/*/environ`), behind a folder change, in a variable, and by name inside inline code or a script. A listing or a test of the file (`ls -l`, `stat`, `test -r`) shows no value and is ordinary, and so are the other files of a process (`/proc/self/status`).
-- A program that reads the environment: a jq filter with `env` or `$ENV`, an awk program with `ENVIRON`, `npm run env`, `yarn env`, and inline code with `process.env`, `os.environ`, `os.getenv`, Ruby `ENV`, Perl `%ENV`, or PHP `getenv()`, `$_ENV` and `$_SERVER`.
-- A print of a secret variable: `echo $API_TOKEN`, `printf '%s' "$DATABASE_URL"`, `echo $API_TOKEN | base64`, `base64 <<< "$API_TOKEN"` and `declare -p API_TOKEN`, when the variable is set for the agent and named like a secret (`TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `AUTH`, `CREDENTIALS`, a database address, and similar). The reason says how to test the variable instead: `[ -n "$API_TOKEN" ] && echo set` or `${API_TOKEN:+set}`. `GUARDME_SECRET_VARIABLES` names more variables that hold a secret, separated by commas or spaces (`GUARDME_SECRET_VARIABLES=ACME_LICENSE,SERVICE_URL`). Whoever starts Pi sets it, and a command cannot change it. A length (`${#API_TOKEN}`), another use (`curl -H "Authorization: Bearer $API_TOKEN" …`), a write to a file, a pipe to a program that shows nothing (`wc -c`, `docker login --password-stdin`), an unset variable and a variable the command sets itself are ordinary.
+- A print of a secret variable: `echo $API_TOKEN`, `printf '%s' "$DATABASE_URL"`, `echo $API_TOKEN | base64`, `base64 <<< "$API_TOKEN"`, `printenv API_TOKEN` and `declare -p API_TOKEN`, when the variable is set for the agent and named like a secret (`TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `AUTH`, `CREDENTIALS`, a database address, and similar). A name for a public key does not count: `SONAR_PROJECT_KEY`, `RSA_PUBLIC_KEY`, `STRIPE_PUBLISHABLE_KEY`, `RECAPTCHA_SITE_KEY`, `SUPABASE_ANON_KEY`, and a name with a prefix that a web framework puts into browser code (`NEXT_PUBLIC_`, `NUXT_PUBLIC_`, `EXPO_PUBLIC_`, `VITE_`, `REACT_APP_`, `PUBLIC_`, `GATSBY_`). The reason says how to test the variable instead: `[ -n "$API_TOKEN" ] && echo set` or `${API_TOKEN:+set}`. `GUARDME_SECRET_VARIABLES` names more variables that hold a secret, separated by commas or spaces (`GUARDME_SECRET_VARIABLES=ACME_LICENSE,SERVICE_URL`). Whoever starts Pi sets it, and a command cannot change it. A length (`${#API_TOKEN}`), another use (`curl -H "Authorization: Bearer $API_TOKEN" …`), a write to a file, a pipe to a program that shows nothing (`wc -c`, `docker login --password-stdin`), an unset variable and a variable the command sets itself are ordinary.
 - A copy of a secret variable that the call prints: `x=$API_TOKEN; echo $x`. The copy counts through `export`, `local`, `declare`, `printf -v`, `read … <<< "$API_TOKEN"`, a `for` list, a name reference (`declare -n`), `${!name}` and a second copy (`y=$x`). A copy that is only tested or handed on runs: `x=$API_TOKEN; [ -n "$x" ] && echo set`, `h="Authorization: Bearer $API_TOKEN"; curl -H "$h" …`. What a command returns is no copy: `x=$(curl -H "Authorization: Bearer $API_TOKEN" …); echo "$x"` runs.
 - A secret variable in a call that turns on tracing: `set -x`, `set -o xtrace`, `set -euxo pipefail`, `bash -x`, `sh -x -c '…'`. With tracing the shell prints each command with its values, also a test such as `[ -n "$API_TOKEN" ]`. The same holds for a script that runs traced and uses the variable: `bash -x script.sh`, a first line `#!/bin/bash -x`, and `set -x` inside the script. A traced call that uses no secret variable runs.
 - A secret variable in a transfer that prints its request: `curl -v`, `curl --verbose`, `curl --trace`, `curl --trace-ascii`, `wget -d`, and `http -v` of HTTPie, with the variable in a header, a user, a body or the address. Without the verbose option the call runs. `curl -sS -o /dev/null -w "%{http_code}"` shows the status.
@@ -276,22 +274,102 @@ Asked once per call, with no saved rule and no agent retry:
 
 In `agent` mode and without an approval dialog these calls are refused.
 
+### A listing of the environment
+
+A command that lists the environment of the agent runs. GuardMe marks the call, and in its result it hides every value of the environment, not only the value of a variable that is named like a secret. So a secret under a plain name stays hidden too.
+
+Counted as a listing:
+
+- `env` and `printenv` without a name, also with `-0`, and `env NAME=value` without a command. `env -0` and `env NAME=value` match no built-in allow rule, so they still need a rule or an approval.
+- A listing of the shell variables: `export`, `export -p`, a bare `set`, `declare`, `declare -p`, `declare -x`, `typeset`. `set $x`, `export $x` and `printenv $x` count, because they list every variable when `$x` is empty.
+- A program that reads the environment: a jq filter with `env` or `$ENV`, an awk program with `ENVIRON`, `npm run env`, `yarn env`, and inline code with `process.env`, `os.environ`, `os.getenv`, Ruby `ENV`, Perl `%ENV`, or PHP `getenv()`, `$_ENV` and `$_SERVER`.
+- A script file that prints the whole environment, such as one with `print(dict(os.environ))` or `console.log(process.env)`.
+- Each of these inside another command: `bash -c 'env | sort'`, `echo "$(env)"`, `timeout 5 env`, `git rebase --exec env HEAD~1`.
+
+`export NAME=value`, `set -e`, `set -- a b`, `declare -f` and `env NAME=value command` are no listings.
+
+The other checks of a call stay as they are. An awk program with `ENVIRON` that also puts a file name or a command together asks a person, and inline code that starts a refused command is refused.
+
+In the result of a listing a value stays visible only when it cannot be a secret:
+
+- It is shorter than 8 characters, or it only names another variable (`${NPM_TOKEN}`).
+- It is a part of an alphabet text, such as `0123456789abcdef`. See "Left as they are" below.
+- Its variable has a well-known name: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `PWD`, `OLDPWD`, `TMPDIR`, `LANG`, `TERM`, `EDITOR`, `PAGER`, `TZ`, `HOSTNAME`, `CI`, `NODE_ENV` and similar.
+- Its variable starts with `LC_`, `XDG_`, `PI_` or `GUARDME_`.
+- Its variable ends with a plain word: `_DIR`, `_PATH`, `_FILE`, `_NAME`, `_ID`, `_HOST`, `_PORT`, `_REGION`, `_VERSION`, `_MODE`, `_TYPE`, `_FORMAT`, `_PREFIX`, `_DOMAIN` and similar.
+- It is the path of a file or folder that exists, or a list of absolute paths with colons between them.
+
+A name with a word for a secret (`KEY`, `TOKEN`, `AUTH`, `PASSWORD` and so on) never counts as plain, also not `AWS_ACCESS_KEY_ID` or `NEXT_PUBLIC_API_KEY`. Neither does an address (`_URL`, `_URI`, `_ENDPOINT`) or a header (`_HEADER`), because both can hold a token. A value with a password in an address (`user:password@host`) is hidden under any name.
+
+Every other value is replaced with `[hidden by GuardMe: $NAME]`. The names of all variables stay visible:
+
+```text
+HOME=/Users/agent
+NODE_ENV=development
+HTTP_PROXY=[hidden by GuardMe: $HTTP_PROXY]
+ACME_LICENSE=[hidden by GuardMe: $ACME_LICENSE]
+API_TOKEN=[hidden by GuardMe: $API_TOKEN]
+```
+
+A print of one named variable is no listing: `printenv HOME`, `echo "$HTTP_PROXY"`. It runs and shows the value, unless the variable is named like a secret. In that case the print is refused, see above. `declare -p NAME` is no listing either. It matches no built-in allow rule and needs a rule or an approval, as before.
+
+Limits:
+
+- The strict rule holds for the result of the call that lists. A listing that a call writes to a file (`env > vars.txt`) or to a terminal session (`tmux new -d env`) is hidden by name when a later call shows it.
+- A program that reads the environment in a way GuardMe does not see is no listing. Its result is hidden by name, like the result of every other call.
+- A policy file with a `denyCommands` rule for `env` or `printenv` still refuses them. The built-in rules no longer do.
+- A copy of a value that a command changes before it prints it is not found, see the limits below.
+
 ### Secret values in what a tool returns
 
 The refusals above stop a command before it runs. They cannot name every program that prints a value. So GuardMe also checks what each tool returns. Before a result is stored and sent to the model, the value of each secret variable is replaced with `[hidden by GuardMe: $NAME]`, and each secret value of an env file of the project with `[hidden by GuardMe: NAME in FILE]`.
 
 - This holds for every tool: `bash`, `read`, `grep`, and the tools of other extensions. The text, the structured content and the details of a result are checked.
 - The variables are the same as for a print: set for the agent, and named like a secret or listed in `GUARDME_SECRET_VARIABLES`.
-- The env files are `.env` and `.env.*` in the folder of the session and below it, the files that the path rules protect. GuardMe reads them itself before each result, so a changed or a new file counts at once. The values stay in memory. A key counts like a variable with the same name: `API_TOKEN=…` is hidden, `PORT=3000` and `API_URL=…` are not.
+- The env files are `.env` and `.env.*` in the folder of the session, below it, and above it up to the top of its git repository. These are files that the path rules protect. GuardMe reads them itself before each result, so a changed or a new file counts at once. The values stay in memory. A key counts like a variable with the same name: `API_TOKEN=…` is hidden, `PORT=3000` and `API_URL=…` are not.
+- The token files of npm, netrc and PyPI count the same way, in those folders and in the home folder: `_authToken`, `_auth` and `_password` in `.npmrc`, the word behind `password` or `account` in `.netrc`, and `password` in `.pypirc`. The marker names the file, such as `[hidden by GuardMe: _authToken in ~/.npmrc]`.
 - This covers code that reads an env file under a name it puts together, which no path rule can see. `python3 -c "print(open('.e'+'nv').read())"` runs, and the model gets `API_TOKEN=[hidden by GuardMe: API_TOKEN in .env]`.
-- A value is found as it is, in JSON, in an address (`%2F`) and as base64, also inside a longer encoded text such as `env | base64` or an `Authorization: Basic` header. For an address with a password (`postgres://user:PASSWORD@host/db`) the password is found on its own. For a value of several lines, such as a private key, each line is found.
+- A value is found as it is, in JSON, in an address (`%2F`) and as base64, also inside a longer encoded text such as `env | base64` or an `Authorization: Basic` header. It is also found as a shell prints it: between double quotes with `\$`, `` \` ``, `\"` and `\\` (`export -p`, `declare -p`), between single quotes (`set`, a trace), and as `$'…'`. For an address with a password (`postgres://user:PASSWORD@host/db`) the password is found on its own. For a value of several lines, such as a private key, each line is found.
 - No command is refused for this, and no person is asked. `basename "$API_TOKEN"`, `git log --format="$API_TOKEN"`, `make -p`, `cmake -E environment`, a copy of `env` under another name and a script that prints the variable all run. Their output shows the marker in place of the value.
+
+The key files and credential stores of the home folder count too. GuardMe reads them itself before each result, keeps their values in memory and writes them nowhere. It reads:
+
+- Pi: `auth.json`, `mcp-auth.json`, `mcp.json`, `models.json` and `litellm.json` in `~/.pi/agent`, the same files in a folder that `PI_CODING_AGENT_DIR` names, and `.pi/mcp.json` of the project.
+- SSH: each file directly in `~/.ssh` that holds a private key. Public keys (`*.pub`), `known_hosts`, `authorized_keys` and `config` are passed over.
+- Cloud: `~/.aws/credentials`, the `.json` files in `~/.aws/sso/cache` and `~/.aws/cli/cache`, `~/.config/gcloud/application_default_credentials.json`, `~/.azure/msal_token_cache.json`, `~/.config/doctl/config.yaml`, `~/.fly/config.yml`, `~/.boto`, `~/.s3cfg` and `~/.config/rclone/rclone.conf`.
+- git and registries: `~/.config/gh/hosts.yml`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.docker/config.json`, `~/.config/helm/registry/config.json`, `~/.cargo/credentials.toml`, `~/.cargo/credentials` and `~/.gradle/gradle.properties`.
+- Clusters and infrastructure: `~/.kube/config`, `~/.terraform.d/credentials.tfrc.json`, `~/.terraformrc`, `~/.pulumi/credentials.json`, `~/.vault-token` and `~/.my.cnf`.
+- Other assistants: `~/.codex/auth.json` and `~/.claude.json`.
+- A file that a policy file names in full under `zeroAccessPaths` or `protectedCredentialPaths`, such as `~/.pi/agent/mission.env`. A rule with a pattern (`~/keys/**`) names no single file and is not read.
+
+What counts as a secret in such a file:
+
+- A private key between its `-----BEGIN … PRIVATE KEY-----` lines, as a whole and line by line. The marker is `[hidden by GuardMe: private-key in ~/.ssh/id_ed25519]`.
+- In JSON, a text under a key that is named like a secret: `key`, `apiKey`, `access_token`, `refresh`, `clientSecret`, `password`, `auth`, `Authorization` and similar, in each spelling (`apiKey`, `api_key`, `API-KEY`). The marker names the key: `[hidden by GuardMe: key in ~/.pi/agent/auth.json]`.
+- In a file of `key = value` or `key: value` lines, the value of such a key: `aws_secret_access_key`, `oauth_token`, `token`, `client-key-data`.
+- An address with a password (`https://user:PASSWORD@host`), as in `~/.git-credentials`.
+- A file that holds one token and nothing else, such as `~/.vault-token`.
+- For a value such as `Bearer TOKEN`, the token on its own too.
+- A key listed in `GUARDME_SECRET_VARIABLES`, whatever its name.
+
+What stays visible in such a file:
+
+- A key that names no secret: `accountId`, `client_email`, `aws_access_key_id`, `token_type`, `expires`, `maxTokensField`.
+- A value written like the name of a variable (`OPENROUTER_API_KEY`), and a `key` of Pi that starts with `!` and is a command.
+- Under the bare keys `key`, `auth`, `pass`, `access` and `refresh`, a value that is not one word of 16 or more characters with a digit. So a setting such as `"key": "editor.fontSize"` stays.
+- What stays for every value, see below: fewer than 8 characters, a short word, a part of an alphabet text, a path that exists, `${NAME}`.
+
+This covers code that reads a store under a name it puts together. `node -e "console.log(fs.readFileSync(os.homedir() + '/.s' + 'sh/id_ed25519', 'utf8'))"` runs, and the model gets `[hidden by GuardMe: private-key in ~/.ssh/id_ed25519]`. The path rules still refuse a command that names a protected file. The two `mcp.json` files stay readable, with their secret values hidden.
+
+A marker shows a name and a file path in letters, digits and `._~/@:+-` only. Every other character shows as `?`, so a name in a file of a project cannot put a sentence into a result.
 
 Left as they are, because they are no secret or would hide ordinary text:
 
 - A value shorter than 8 characters.
 - A word of letters shorter than 16 characters, such as `postgres` or `changeme`. A variable listed in `GUARDME_SECRET_VARIABLES` is hidden from 8 characters on, whatever it holds.
+- A part of an alphabet text: letters or digits in their order, as base64, base62, base36, base32 and hex spell their alphabet. Examples are `12345678`, `0123456789abcdef` and `ABCDEFGHIJKLMNOPQRSTUVWX`. Such a value is a placeholder. Code that encodes holds the same text, so hiding it would replace that text in every result. `9876543210` and `abcd1234efgh5678` are no part of such a text and are hidden. A variable or key listed in `GUARDME_SECRET_VARIABLES` is hidden all the same.
 - A value that is the path of a file that exists, such as `GOOGLE_APPLICATION_CREDENTIALS=/path/key.json`. In an env file the path may start at the folder of that file.
+- A value that only names another variable, such as `${NPM_TOKEN}` or `$NPM_TOKEN`.
 - A value of an env file that a template file of the project holds too (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`), such as a placeholder. The template is public. A key listed in `GUARDME_SECRET_VARIABLES` is hidden all the same.
 
 A hidden value is hidden wherever it appears, also in a source file that holds the same text.
@@ -301,9 +379,10 @@ Not covered:
 - A value that a command changes before it prints it, in a way not named above: reversed, as hex, split over lines, or encrypted.
 - The output that Pi shows while a command still runs. A person sees it on screen, and a program that drives Pi over RPC gets it as `tool_execution_update`. The result that follows is checked.
 - The output of a command that a person types with `!`.
-- A secret in another place than the environment of the agent and the env files named above: a key file, a credential store of the home folder, an env file above the folder of the session, or a value in Terraform state. The path rules protect these files.
-- An env file of more than 256 KB, more than 64 env files, and an env file that lies deeper than the first 2,000 folders of the project. The folders `node_modules`, `.git` and build output are passed over.
-- A secret under a key that is not named like one and is not listed in `GUARDME_SECRET_VARIABLES`.
+- A secret in another place than the environment of the agent and the files named above: a key file outside `~/.ssh` or in a folder inside it, a store that is no text (a keychain, a browser profile, `~/.gnupg`), a store in another format (`~/.pgpass`, `~/.m2/settings.xml`), a shell history, an env file above the top of the repository, or a value in Terraform state. The path rules protect these files.
+- A file of more than 256 KB, more than 64 env files, more than 32 files of one store folder, and a file that lies deeper than the first 2,000 folders of the project. The folders `node_modules`, `.git` and build output are passed over.
+- A value of a store that a program decodes before it prints it, such as the password inside the `auth` text of `~/.docker/config.json`.
+- A secret under a key that is not named like one and is not listed in `GUARDME_SECRET_VARIABLES`. For a variable of the agent, the result of [a listing of the environment](#a-listing-of-the-environment) is the exception.
 - A value that a command sends somewhere else, such as over the network.
 
 When GuardMe is switched off, results are not changed. When GuardMe cannot check a result, the result is replaced by a notice and marked as an error.
@@ -477,7 +556,7 @@ Not followed: a read behind a link GuardMe cannot read, a link that code makes (
 
 Deny always wins:
 
-1. Built-in hard denials block first: cloud CLIs (`aws`, `az`, `gcloud`) even through common command wrappers, package runners such as `npx`, `npm exec`, `pnpm dlx`, `yarn dlx`, and `bunx`, `env -C`/`-S`/`--split-string`, shell `-c` option variants, ANSI-C quoted or line-continued command names, dynamic shell-expanded command names, shell substitutions, command separators, `find -exec` forms, shell control-flow/grouping forms, `eval`/`exec`, and inline interpreter calls; environment dumps (`env` with no wrapped command, `printenv`, and inline interpreter reads of `process.env`/`os.environ`/`import.meta.env`); disk formatting/raw disk operations; `.git` deletion; and credential-like path access, including common read/copy/archive commands, metadata edits, non-template `.env.*` variants such as `.env.local`, ambiguous glob operands such as `.env*` that could include `.env`, input-redirection forms such as `grep token < ~/.aws/credentials`, inline credential path literals, and `dd if/of` operands. Broad content searches (`grep -r`, `rg`, `find`) are allowed after path protections pass; protected files such as `.env` stay unreadable directly, but their presence in a directory does not block searching it. Searches that hunt for credential-like file names (a `find -name` or grep glob containing `secret`, `token`, `credential`, or `.env` forms) are approval-gated: the first attempt is blocked with coaching and a repeat asks for user approval. A reviewed exact `allowCommands` rule for the whole command counts as sign-off.
+1. Built-in hard denials block first: cloud CLIs (`aws`, `az`, `gcloud`) even through common command wrappers, package runners such as `npx`, `npm exec`, `pnpm dlx`, `yarn dlx`, and `bunx`, `env -C`/`-S`/`--split-string`, shell `-c` option variants, ANSI-C quoted or line-continued command names, dynamic shell-expanded command names, shell substitutions, command separators, `find -exec` forms, shell control-flow/grouping forms, `eval`/`exec`, and inline interpreter calls; the file of a process environment (`/proc/<pid>/environ`); disk formatting/raw disk operations; `.git` deletion; and credential-like path access, including common read/copy/archive commands, metadata edits, non-template `.env.*` variants such as `.env.local`, ambiguous glob operands such as `.env*` that could include `.env`, input-redirection forms such as `grep token < ~/.aws/credentials`, inline credential path literals, and `dd if/of` operands. Broad content searches (`grep -r`, `rg`, `find`) are allowed after path protections pass; protected files such as `.env` stay unreadable directly, but their presence in a directory does not block searching it. Searches that hunt for credential-like file names (a `find -name` or grep glob containing `secret`, `token`, `credential`, or `.env` forms) are approval-gated: the first attempt is blocked with coaching and a repeat asks for user approval. A reviewed exact `allowCommands` rule for the whole command counts as sign-off.
 2. `zeroAccessPaths`, `readOnlyPaths`, `noDeletePaths`, and `protectedCredentialPaths` hard-block matching protected actions, including delete/move/rename requests aimed at a directory containing protected descendants discovered by GuardMe's bounded scan. `zeroAccessPaths` also hard-block every shell command with a word that leads to a protected file or, except for a listing, to a folder that holds one.
 3. `denyPaths` and `denyCommands` block before allow rules.
 4. Outside-project path access is denied unless an explicit `allowPaths` rule permits the action, or `readOnlyPaths` permits the read/list action. Command allow rules do not override this path requirement.

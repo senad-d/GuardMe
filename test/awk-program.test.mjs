@@ -5,6 +5,7 @@ import test from "node:test";
 
 import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-policy.ts";
 import { createBuiltInDefaultPolicy } from "../src/config/schema.ts";
+import { takeEnvironmentListing } from "../src/events/environment-listings.ts";
 import { evaluateGuardedToolCall, mapToolCallToPolicyRequest } from "../src/events/register-guard.ts";
 import { startGuardMeSession, stopGuardMeSession } from "../src/events/register-lifecycle.ts";
 import { AWK_COMPUTED_COMMAND, AWK_COMPUTED_FILE, AWK_OWN_INPUT, AWK_UNREADABLE, AWK_UNREAD_CODE, readAwkCall, readAwkProgram, readAwkPrograms } from "../src/policy/awk-program.ts";
@@ -69,7 +70,7 @@ async function fixture() {
     "docs/a.md": "a 1\n", "closed/one.txt": "a\n", "one.txt": "a\n", ".env": "A=1\n",
     "runs.awk": 'BEGIN { system("cat closed/one.txt") }\n', "reads.awk": 'BEGIN { while ((getline l < "closed/one.txt") > 0) print l }\n',
     "builds.awk": 'BEGIN { f = "closed/" "one.txt"; while ((getline l < f) > 0) print l }\n', "writes.awk": '{ print > "docs/a.md" }\n',
-    "env.awk": 'BEGIN { print ENVIRON["HOME"] }\n', "includes.awk": '@include "runs.awk"\n{ print }\n', "plain.awk": '# counts\n$2 > 0 { n++ }\nEND { print n | "sort -n" }\n',
+    "env.awk": 'BEGIN { print ENVIRON["HOME"] }\n', "envbuilds.awk": 'BEGIN { f = ENVIRON["HOME"] "/one.txt"; while ((getline l < f) > 0) print l }\n', "includes.awk": '@include "runs.awk"\n{ print }\n', "plain.awk": '# counts\n$2 > 0 { n++ }\nEND { print n | "sort -n" }\n',
     "saves.awk": '{ print > "out.txt" }\n',
   };
   await Promise.all(Object.entries(files).map(([name, text]) => writeFile(join(cwd, name), text)));
@@ -87,7 +88,7 @@ async function fixture() {
 }
 
 test("awk A4: an awk call is judged by what its program runs, reads and writes", { skip: process.platform === "win32" }, async () => {
-  const { decide } = await fixture();
+  const { decide, cwd, home } = await fixture();
   const outcome = async (command) => {
     const decision = await decide(command);
     return decision.reasonCode === "inspection-review" ? "review" : decision.outcome;
@@ -96,6 +97,7 @@ test("awk A4: an awk call is judged by what its program runs, reads and writes",
     "awk '{ print $1 }' docs/a.md", "awk -F: '$1 > 5 { print $2 }' docs/a.md", "awk '/a|b/ { n++ } END { print n }' docs/a.md", "awk '{ print $1 | \"sort -u\" }' docs/a.md",
     "awk 'BEGIN { \"date\" | getline d; print d }'", "awk 'BEGIN { while ((getline l < \"one.txt\") > 0) n++; print n }'", "awk '{ print > \"out.txt\" }' docs/a.md",
     "awk 'NR<=30 {print} /^---$/ && NR>1 {exit}' docs/a.md", "awk -v p=\"$pat\" '$0 ~ p { print }' docs/a.md", "awk 'END { print NR > \"/dev/stderr\" }' docs/a.md",
+    "awk 'BEGIN { print ENVIRON[\"HOME\"] }'",
   ];
   for (const command of allowed) assert.equal(await outcome(command), "allow", command);
   const asked = [
@@ -104,6 +106,14 @@ test("awk A4: an awk call is judged by what its program runs, reads and writes",
     "awk \"$prog\" docs/a.md", "awk -e \"$prog\" docs/a.md", "awk '@load \"filefuncs\"; BEGIN { }'",
   ];
   for (const command of asked) assert.equal(await outcome(command), "review", command);
+  const askedAndListed = [
+    "awk 'BEGIN { f = ENVIRON[\"HOME\"] \"/one.txt\"; while ((getline l < f) > 0) print l }'", "awk 'BEGIN { c = ENVIRON[\"TOOL\"]; system(c) }'",
+    "awk '{ print ENVIRON[\"HOME\"] | cmd }' docs/a.md", "awk \"/$pat/ { print ENVIRON[1] }\" docs/a.md",
+  ];
+  for (const command of askedAndListed) {
+    const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd, home, "bash");
+    assert.deepEqual([await outcome(command), mapped.commandClassification?.listsEnvironment], ["review", true], command);
+  }
   const refused = [
     ["awk 'BEGIN { while ((getline l < \"closed/one.txt\") > 0) print l }'", /Synthetic closed folder/u],
     ["awk 'BEGIN { while ((getline l < (\"closed/\" \"one.txt\")) > 0) print l }'", /Synthetic closed folder/u],
@@ -113,7 +123,6 @@ test("awk A4: an awk call is judged by what its program runs, reads and writes",
     ["awk 'BEGIN { (\"cat .e\" \"nv\") | getline l; print l }'", /\.env|Credential/u],
     ["awk '{ print > \"docs/a.md\" }' one.txt", /Synthetic fixed docs/u],
     ["awk '{ print > (\"docs/\" \"a.md\") }' one.txt", /Synthetic fixed docs/u],
-    ["awk 'BEGIN { print ENVIRON[\"HOME\"] }'", /ENVIRON/u],
     ["awk 'BEGIN { print \"printenv\" | \"sh\" }'", /Executable stdin|inspectable/u],
   ];
   for (const [command, reason] of refused) {
@@ -131,14 +140,19 @@ test("awk A5: a program file is inspected before awk runs it", { skip: process.p
   try {
     const refused = [
       ["awk -f runs.awk docs/a.md", /closed/u], ["awk -fruns.awk docs/a.md", /closed/u], ["awk --file=runs.awk docs/a.md", /closed/u], ["awk -f plain.awk -f runs.awk docs/a.md", /closed/u],
-      ["awk -f reads.awk", /closed/u], ["awk -f builds.awk", /puts together/u], ["awk -f writes.awk one.txt", /docs/u], ["awk -f env.awk", /ENVIRON/u], ["awk -f includes.awk docs/a.md", /closed/u],
+      ["awk -f reads.awk", /closed/u], ["awk -f builds.awk", /puts together/u], ["awk -f envbuilds.awk", /puts together/u], ["awk -f writes.awk one.txt", /docs/u], ["awk -f includes.awk docs/a.md", /closed/u],
       ["awk '@include \"runs.awk\"' docs/a.md", /closed/u], ["awk -f missing.awk docs/a.md", /could not be inspected/u], ["cd docs && awk -f ../runs.awk a.md", /closed/u],
       ["git rebase --exec 'awk -f runs.awk docs/a.md' HEAD~1", /closed/u], ["PAGER='awk -f runs.awk' git log", /closed/u],
     ];
     for (const [command, reason] of refused) assert.match((await call(command))?.reason ?? "", reason, command);
-    for (const command of ["awk -f plain.awk docs/a.md", "awk -f saves.awk docs/a.md", "awk '@include \"plain.awk\"' docs/a.md", "awk -F: -f plain.awk docs/a.md"]) {
+    for (const command of ["awk -f plain.awk docs/a.md", "awk -f saves.awk docs/a.md", "awk '@include \"plain.awk\"' docs/a.md", "awk -F: -f plain.awk docs/a.md", "awk -f env.awk"]) {
       assert.equal((await call(command))?.reason, undefined, command);
     }
+    const listed = async (command) => {
+      assert.equal(await evaluateGuardedToolCall({ toolName: "bash", input: { command }, toolCallId: command }, ctx), undefined, command);
+      return takeEnvironmentListing(command);
+    };
+    assert.deepEqual([await listed("awk -f env.awk"), await listed("awk 'BEGIN { print ENVIRON[\"HOME\"] }'"), await listed("awk -f plain.awk docs/a.md")], [true, true, false]);
   } finally {
     stopGuardMeSession(ctx);
   }

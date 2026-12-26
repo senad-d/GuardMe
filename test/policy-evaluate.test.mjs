@@ -225,7 +225,7 @@ test("credential keyword protection uses word boundaries instead of substrings",
   assert.equal(secretRead.hard, true);
 });
 
-test("default allow list covers common dev commands and denies environment dumps", async () => {
+test("default allow list covers common dev commands and lets a listing of the environment run with a mark", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "guardme-eval-dev-allow-"));
   const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
 
@@ -246,8 +246,7 @@ test("default allow list covers common dev commands and denies environment dumps
   for (const command of ["env", "printenv", "env | grep -i aws", "node -p process.env"]) {
     const { request, classified } = shellRequest(cwd, command);
     const decision = evaluatePolicyRequest({ policy, request, commandClassification: classified });
-    assert.equal(decision.outcome, "deny", command);
-    assert.equal(decision.risk, "hard-denied", command);
+    assert.deepEqual([decision.outcome, classified.listsEnvironment], ["allow", true], command);
   }
 });
 

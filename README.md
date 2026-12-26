@@ -143,10 +143,12 @@ Examples:
 - `pwd && unknown-tool` is blocked as policy-missing.
 - `cat .env`, `cat /etc/passwd`, and `find . -delete` are blocked unless policy and approval rules permit the action.
 - Cloud CLIs such as `aws`, `az`, and `gcloud` are hard-denied, including common wrapper and package-runner forms.
-- `export -p`, `ps e`, `gh auth status --show-token`, `pi auth print-api-key` and `echo $API_TOKEN` are refused, because they print inherited secrets or stored tokens.
+- `ps e`, `gh auth status --show-token`, `pi auth print-api-key` and `echo $API_TOKEN` are refused, because they print inherited secrets or stored tokens.
+- `env`, `printenv` and `export -p` run. In the result of such a listing GuardMe hides every value that could be a secret, also under a plain name: `ACME_LICENSE=[hidden by GuardMe: $ACME_LICENSE]`. The names and values such as `PATH` stay visible.
 - `terraform output -json` and `terraform state pull` are refused, because they print sensitive values. `terraform output` alone hides them and runs.
 - The value of a secret variable is hidden in what any tool returns. `basename "$API_TOKEN"` runs, and the model gets `[hidden by GuardMe: $API_TOKEN]`.
 - A secret value of a `.env` file of the project is hidden the same way, also when code reads the file under a name that no rule can see. The model gets `[hidden by GuardMe: API_TOKEN in .env]`.
+- The private keys in `~/.ssh` and the tokens of the credential stores of the home folder are hidden too, such as Pi's `auth.json`, `~/.aws/credentials` and the token of `gh`. GuardMe reads these files itself to know the values. The model gets `[hidden by GuardMe: private-key in ~/.ssh/id_ed25519]`.
 - `printf '…' > x.py && python3 x.py` and `echo '…' > run.sh && sh run.sh` are refused, because GuardMe cannot inspect a file that the same call writes. Write the file in one call and run it in the next.
 - `sort closed/one.txt` is refused like `cat closed/one.txt` when `denyPaths` covers `closed/**`: these rules hold for every command.
 - `git rebase --exec 'sudo ls'` and `node -e "require('child_process').execSync('sudo ls')"` are refused like `sudo ls`.
@@ -244,7 +246,7 @@ readOnlyPaths:
     reason: "Documentation is read-only"
 ```
 
-Common built-in protections include cloud CLIs, privilege escalation, disk formatting/raw disk operations, `.git` deletion, credential-like files, `.env` and non-template `.env.*` variants such as `.env.local`, environment dumps (`env`, `printenv`, inline `process.env`/`os.environ` reads), credential-printing subcommands (`gh auth token`, `git credential`), Pi's own `~/.pi/agent/auth.json`, SSH keys, unsafe generated script content, and destructive commands aimed at protected descendants. Broad content searches such as `rg` and `grep -r` are allowed even in repos containing `.env`; direct reads of protected files stay blocked, and searches that hunt for credential-like file names (for example `find -name '*secret*'`) are approval-gated. **Insecure edits** is on by default and deliberately skips proposed content/script scanning only for `write` and `edit`; protected paths such as `.env` remain blocked. Turn it off if you want generated content scanned before mutation. Local scripts and package.json scripts are still inspected before `bash` execution, including allowed package-manager commands such as `npm test`.
+Common built-in protections include cloud CLIs, privilege escalation, disk formatting/raw disk operations, `.git` deletion, credential-like files, `.env` and non-template `.env.*` variants such as `.env.local`, the file of a process environment (`/proc/<pid>/environ`), credential-printing subcommands (`gh auth token`, `git credential`), Pi's own `~/.pi/agent/auth.json`, SSH keys, unsafe generated script content, and destructive commands aimed at protected descendants. Broad content searches such as `rg` and `grep -r` are allowed even in repos containing `.env`; direct reads of protected files stay blocked, and searches that hunt for credential-like file names (for example `find -name '*secret*'`) are approval-gated. **Insecure edits** is on by default and deliberately skips proposed content/script scanning only for `write` and `edit`; protected paths such as `.env` remain blocked. Turn it off if you want generated content scanned before mutation. Local scripts and package.json scripts are still inspected before `bash` execution, including allowed package-manager commands such as `npm test`.
 
 ---
 

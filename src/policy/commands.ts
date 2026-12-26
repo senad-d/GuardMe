@@ -66,6 +66,7 @@ export interface CommandClassification {
   readonly review?: { readonly mode: "once"; readonly reason: string; readonly checksVisibleCode?: true };
   readonly inspectionError?: InspectionError;
   readonly uncheckedRuntimeOperands?: true;
+  readonly listsEnvironment?: true;
   readonly unresolvedChildren?: readonly { readonly segmentId: number; readonly kind: ChildInputKind }[];
 }
 
@@ -243,6 +244,7 @@ interface SegmentClassificationContext {
   readonly credentialLiteralAccess: boolean;
   readonly cloudCliLiteralAccess: boolean;
   readonly envDumpLiteralAccess: boolean;
+  readonly environmentFileLiteralAccess: boolean;
   readonly capability?: CapabilityVerdict | undefined;
   readonly sed?: SedCall;
 }
@@ -259,7 +261,6 @@ export const UNRESOLVED_REDIRECT_REASON = "GuardMe could not safely resolve a sh
 const DYNAMIC_EXECUTABLE_REASON = "Shell-expanded command names are denied because GuardMe cannot safely classify the executable.";
 
 const CLOUD_CLI_COMMANDS = new Set(["aws", "az", "gcloud"]);
-const ENVIRONMENT_DUMP_COMMANDS = new Set(["env", "printenv"]);
 const ENV_DUMP_INLINE_CODE_MARKERS = ["process.env", "os.environ", "import.meta.env"] as const;
 const READ_COMMANDS = new Set(["cat", "less", "more", "head", "tail"]);
 const GREP_COMMANDS = new Set(["grep", "ggrep", "rg"]);
@@ -398,6 +399,7 @@ function withCarriedCommands(classified: CommandClassification, segments: readon
         matchedPatterns: ["carried-command"],
       };
     }
+    if (child.listsEnvironment && !result.listsEnvironment) result = { ...result, listsEnvironment: true };
     const asked = childSegments.map(segmentCapability).find((verdict) => verdict?.kind === "review");
     if (asked && !result.review) result = { ...result, review: { mode: "once", reason: asked.reason } };
     const unread = namedByValue ? UNKNOWN_CARRIED_PROGRAM
@@ -2220,7 +2222,12 @@ function classifyInvocationCarrier(context: ExecutableSegmentClassificationConte
   const guarded = splitEnvironment ? undefined : classifyPreWrapperSegment(context);
   if (guarded) return guarded;
   const wrapper = unshareBoundaryClassification(context.rawCommand, context.commandName, context.args);
-  return wrapper ?? classifyPostWrapperSegment(context) ?? genericShellClassification(context);
+  const classified = wrapper ?? classifyPostWrapperSegment(context) ?? genericShellClassification(context);
+  return !splitEnvironment && listsEnvironment(context) ? { ...classified, listsEnvironment: true } : classified;
+}
+
+function listsEnvironment({ commandName, capability, envDumpLiteralAccess }: ExecutableSegmentClassificationContext): boolean {
+  return capability?.kind === "environment" || capability?.listsEnvironment === true || envDumpLiteralAccess || commandName === "env";
 }
 
 function sedCallOf(words: readonly ShellWord[], sourceText?: string): SedCall {
@@ -2254,6 +2261,7 @@ function createSegmentClassificationContext(rawCommand: string, words: readonly 
     credentialLiteralAccess: !credentialAccess && (literals.some(containsCredentialLikeLiteral) || inspectedCode.some(containsCredentialLikeLiteral)),
     cloudCliLiteralAccess: inspectedCode.some(runsCloudCliLiteral),
     envDumpLiteralAccess: inspectedCode.some((code) => containsEnvDumpLiteral(code, commandName)),
+    environmentFileLiteralAccess: inspectedCode.some((code) => PROCESS_ENVIRONMENT_FILE.test(code)),
     ...(sed ? { sed, capability: sedCapability(sed) } : commandName ? { capability: commandCapability(commandName, argumentWords) } : {}),
   };
 }
@@ -2351,19 +2359,6 @@ function classifyPreWrapperSegment(context: ExecutableSegmentClassificationConte
       requiresUserDecision: false,
     });
   }
-  if (ENVIRONMENT_DUMP_COMMANDS.has(context.commandName)) {
-    return segmentClassification(context, {
-      kind: "hard-denied",
-      primaryAction: "read",
-      risk: "hard-denied",
-      reason: `'${context.commandName}' prints process environment variables, which may contain secrets.`,
-      matchedPatterns: [context.commandName],
-      hardDenied: true,
-      dangerous: true,
-      requiresUserDecision: false,
-      credentialAccess: true,
-    });
-  }
   if (context.capability?.kind === "deny") {
     return segmentClassification(context, {
       kind: "hard-denied",
@@ -2376,7 +2371,7 @@ function classifyPreWrapperSegment(context: ExecutableSegmentClassificationConte
       requiresUserDecision: false,
     });
   }
-  if (context.envDumpLiteralAccess) {
+  if (context.environmentFileLiteralAccess) {
     return segmentClassification(context, {
       kind: "hard-denied",
       primaryAction: "read",
@@ -3322,6 +3317,7 @@ function aggregateCommandClassification(
     ...(error?.inspectionError ? { inspectionError: error.inspectionError } : {}),
     ...(unresolvedChildren.length ? { unresolvedChildren } : {}),
     ...(classifications.some(({ uncheckedRuntimeOperands }) => uncheckedRuntimeOperands) ? { uncheckedRuntimeOperands: true as const } : {}),
+    ...(classifications.some((item) => item.listsEnvironment) ? { listsEnvironment: true as const } : {}),
     ...(hardDenied ? { hardDenied, kind: "hard-denied", risk: "hard-denied", requiresUserDecision: false } : {}),
     reason: error?.inspectionError === "limit" ? error.reason : base.reason,
     dangerous: hardDenied || classifications.some((item) => item.dangerous),
@@ -4722,7 +4718,7 @@ export const PROCESS_ENVIRONMENT_FILE = /\/proc\/(?:\d+|self|thread-self)\/(?:ta
 
 function containsEnvDumpLiteral(value: string, interpreter = ""): boolean {
   const lower = value.toLowerCase();
-  return ENV_DUMP_INLINE_CODE_MARKERS.some((marker) => lower.includes(marker)) || PROCESS_ENVIRONMENT_FILE.test(value) ||
+  return ENV_DUMP_INLINE_CODE_MARKERS.some((marker) => lower.includes(marker)) ||
     ENV_READS_BY_INTERPRETER.some(([name, reads]) => name.test(interpreter) && reads.test(value));
 }
 

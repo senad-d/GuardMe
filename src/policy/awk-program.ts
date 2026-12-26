@@ -42,8 +42,10 @@ function readTokens(program: string): readonly Token[] | undefined {
     const rest = program.slice(index);
     if (char === "\\" && /^\\\r?\n/u.test(rest)) index += rest.startsWith("\\\r") ? 3 : 2;
     else if (char === " " || char === "\t" || char === "\r") index += 1;
-    else if (char === "#") index = program.indexOf("\n", index) === -1 ? program.length : program.indexOf("\n", index);
-    else if (char === "\n" || char === ";") {
+    else if (char === "#") {
+      const end = program.indexOf("\n", index);
+      index = end === -1 ? program.length : end;
+    } else if (char === "\n" || char === ";") {
       tokens.push({ kind: "end", text: "" });
       index += 1;
     } else if (char === '"') {
@@ -58,7 +60,8 @@ function readTokens(program: string): readonly Token[] | undefined {
       index = end + 1;
     } else {
       const name = /^[A-Za-z_]\w*/u.exec(rest)?.[0];
-      const number = name ? undefined : /^(?:0[xX][0-9a-fA-F]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)/u.exec(rest)?.[0];
+      const number = name ? undefined :
+        /^0[xX][0-9a-fA-F]+/u.exec(rest)?.[0] ?? /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/u.exec(rest)?.[0];
       const operator = OPERATORS.find((candidate) => rest.startsWith(candidate)) ?? char;
       if (name) tokens.push({ kind: "name", text: name });
       else if (number) tokens.push({ kind: "number", text: "" });
@@ -226,9 +229,12 @@ export function readAwkCall(args: readonly string[]): AwkCall {
       break;
     }
     if (!arg.startsWith("-") || arg === "-") break;
-    if (FILE_OPTIONS.has(option)) files.push(attached ?? args[index += 1] ?? "");
-    else if (SOURCE_OPTIONS.has(option)) programs.push(attached ?? args[index += 1] ?? "");
-    else if (/^-f./u.test(arg)) files.push(arg.slice(2));
+    const destination = FILE_OPTIONS.has(option) ? files : undefined;
+    const source = destination ?? (SOURCE_OPTIONS.has(option) ? programs : undefined);
+    if (source) {
+      if (attached === undefined) index += 1;
+      source.push(attached ?? args[index] ?? "");
+    } else if (/^-f./u.test(arg)) files.push(arg.slice(2));
     else if (VALUE_OPTIONS.has(option)) index += attached === undefined ? 1 : 0;
     else if (UNREAD_OPTION.test(arg)) unread ??= AWK_UNREAD_CODE;
     if (option === "-E" || option === "--exec") {

@@ -1,7 +1,10 @@
+import { homedir } from "node:os";
+
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 
-import { projectFileValues } from "../policy/secret-files.ts";
+import { policyStoreFiles, projectFileValues } from "../policy/secret-files.ts";
 import { hiddenValues, hideValues, type HiddenValue } from "../policy/secret-values.ts";
+import { takeEnvironmentListing } from "./environment-listings.ts";
 import { getGuardMeSessionState } from "./session-store.ts";
 
 export interface ShownToolResult {
@@ -16,22 +19,49 @@ const UNCHECKED_RESULT = "GuardMe could not check this tool result for secret va
 const unchecked = (): ToolResultEventResult => ({ content: [{ type: "text", text: UNCHECKED_RESULT }], isError: true });
 
 export function registerRedaction(pi: ExtensionAPI): void {
-  pi.on("tool_result", (event, ctx) => hideShownValues(event, ctx.cwd));
+  pi.on("tool_result", (event, ctx) => {
+    const state = getGuardMeSessionState();
+    const homeDir = state?.homeDir ?? homedir();
+    const policy = state?.config?.config;
+    return hideShownValues(event, {
+      projectFolder: ctx.cwd,
+      homeDir,
+      storeFiles: policyStoreFiles([...(policy?.zeroAccessPaths ?? []), ...(policy?.protectedCredentialPaths ?? [])], homeDir),
+      everyValue: takeEnvironmentListing(event.toolCallId),
+    });
+  });
 }
 
-export async function hideShownValues(result: ShownToolResult, projectFolder: string | undefined, environment: Environment = process.env): Promise<ToolResultEventResult | undefined> {
+export interface ShownValueSources {
+  readonly projectFolder?: string;
+  readonly homeDir?: string;
+  readonly storeFiles?: readonly string[];
+  readonly environment?: Environment;
+  readonly everyValue?: boolean;
+}
+
+export async function hideShownValues(
+  result: ShownToolResult,
+  { projectFolder, homeDir, storeFiles, environment = process.env, everyValue = false }: ShownValueSources,
+): Promise<ToolResultEventResult | undefined> {
   if (getGuardMeSessionState()?.enabled === false) return undefined;
   try {
-    return hideSecretValues(result, environment, projectFolder === undefined ? [] : await projectFileValues(projectFolder, environment));
+    const fileValues = projectFolder === undefined ? [] : await projectFileValues(projectFolder, environment, { homeDir, ...(storeFiles ? { storeFiles } : {}) });
+    return hideSecretValues(result, environment, fileValues, everyValue);
   } catch {
     return unchecked();
   }
 }
 
-export function hideSecretValues(result: ShownToolResult, environment: Environment = process.env, fileValues: readonly HiddenValue[] = []): ToolResultEventResult | undefined {
+export function hideSecretValues(
+  result: ShownToolResult,
+  environment: Environment = process.env,
+  fileValues: readonly HiddenValue[] = [],
+  everyValue = false,
+): ToolResultEventResult | undefined {
   if (getGuardMeSessionState()?.enabled === false) return undefined;
   try {
-    const values = [...hiddenValues(environment), ...fileValues];
+    const values = [...hiddenValues(environment, { everyValue }), ...fileValues];
     if (values.length === 0) return undefined;
     const names = new Set<string>();
     const content = hideIn(result.content ?? [], values, names) as NonNullable<ToolResultEventResult["content"]>;

@@ -299,7 +299,7 @@ function pythonCall(args: readonly string[]): ArchiveCall | undefined {
   if (action === "-l" || action === "--list" || action === "-t" || action === "--test") return { ...BASE, kind: "list", ...(archive === undefined ? {} : { archive }) };
   if (action === "-c" || action === "--create") return { ...BASE, kind: "create", ...(archive === undefined ? {} : { archive }), inputs: rest, followsLinks: true };
   if (action !== "-e" && action !== "--extract") return undefined;
-  const [folder] = rest.filter((word) => !word.startsWith("-"));
+  const folder = rest.find((word) => !word.startsWith("-"));
   return { ...BASE, ...(archive === undefined ? {} : { archive }), ...(folder === undefined ? {} : { folder }) };
 }
 
@@ -314,8 +314,10 @@ function jarCall(args: readonly string[]): ArchiveCall | undefined {
   if (letters.includes("c") || letters.includes("u")) {
     const inputs: string[] = [];
     for (let index = 0; index < operands.length; index += 1) {
-      if (operands[index] === "-C") inputs.push(joined(operands[index + 1] ?? "", operands[(index += 2)] ?? ""));
-      else inputs.push(operands[index] ?? "");
+      if (operands[index] === "-C") {
+        inputs.push(joined(operands[index + 1] ?? "", operands[index + 2] ?? ""));
+        index += 2;
+      } else inputs.push(operands[index] ?? "");
     }
     return { ...BASE, kind: "create", ...(archive === undefined ? {} : { archive }), inputs, followsLinks: true };
   }
@@ -366,7 +368,7 @@ function unrarCall(args: readonly string[]): ArchiveCall | undefined {
 
 function unarCall(args: readonly string[]): ArchiveCall | undefined {
   const folder = optionValue(args, "-o", "-output-directory");
-  const [archive] = args.filter((word, index) => !word.startsWith("-") && args[index - 1] !== "-o" && args[index - 1] !== "-output-directory");
+  const archive = args.find((word, index) => !word.startsWith("-") && args[index - 1] !== "-o" && args[index - 1] !== "-output-directory");
   if (archive === undefined) return undefined;
   return { ...BASE, archive, ...(folder === undefined ? {} : { folder }), unknown: UNREAD_FORMAT };
 }

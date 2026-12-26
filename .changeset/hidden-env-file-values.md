@@ -8,12 +8,12 @@ Before, a `.env` file was protected by the path rules alone. They refuse a comma
 
 Now GuardMe checks the result of every tool for these values, as it does for secret variables, and replaces each with `[hidden by GuardMe: NAME in FILE]`.
 
-- The env files are `.env` and `.env.*` in the folder of the session and below it. GuardMe reads them itself before each result, so a changed or a new file counts at once. The values stay in memory.
+- The env files are `.env` and `.env.*` in the folder of the session, below it, and above it up to the top of its git repository. GuardMe reads them itself before each result, so a changed or a new file counts at once. The values stay in memory.
 - A key counts like a variable with the same name: named like a secret (`TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `DATABASE_URL`), or listed in `GUARDME_SECRET_VARIABLES`. `PORT=3000` and `API_URL=…` stay visible.
 - The value is found as it is, in JSON, in an address and as base64. For an address with a password, the password is found on its own.
 - A value that a template file of the project holds too (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`) stays visible, because the template is public.
 - No command is refused for this, and no person is asked.
 
-Not covered: an env file above the folder of the session, an env file of more than 256 KB, key files and the credential stores of the home folder, and a value that a command changes before it prints it. A hidden value is hidden wherever it appears, also in a source file that holds the same text.
+Not covered: an env file above the top of the repository, an env file of more than 256 KB, key files and the other credential stores of the home folder, and a value that a command changes before it prints it. A hidden value is hidden wherever it appears, also in a source file that holds the same text.
 
 Measured on 54,216 recorded tool results: no result holds one of 100 random values, and the check takes 0.4 ms per result with 100 values. The search for env files takes 0.5 ms for a typical project and up to 34 ms for the largest of 50 local repositories.

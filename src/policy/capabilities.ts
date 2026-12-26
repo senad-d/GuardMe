@@ -1,8 +1,9 @@
 import { AWK_SHELL_VALUE, readAwkCall, readAwkPrograms } from "./awk-program.ts";
 
 export interface CapabilityVerdict {
-  readonly kind: "safe" | "deny" | "review";
+  readonly kind: "safe" | "deny" | "review" | "environment";
   readonly reason: string;
+  readonly listsEnvironment?: true;
 }
 
 export interface CapabilityWord {
@@ -12,11 +13,13 @@ export interface CapabilityWord {
 
 const deny = (reason: string): CapabilityVerdict => ({ kind: "deny", reason });
 const review = (reason: string): CapabilityVerdict => ({ kind: "review", reason });
+const listing = (reason: string): CapabilityVerdict => ({ kind: "environment", reason });
 
 export function commandCapability(name: string, args: readonly CapabilityWord[]): CapabilityVerdict | undefined {
   const values = args.map(({ value }) => value);
   switch (name) {
     case "export":
+    case "printenv":
       return listsVariables(name, args, () => false);
     case "set":
       return listsVariables(name, args, (value) => value.startsWith("-") || value.startsWith("+"));
@@ -40,9 +43,9 @@ export function commandCapability(name: string, args: readonly CapabilityWord[])
         : review("'envsubst' writes the values of environment variables into its output, which may contain secrets.");
     case "npm":
       return /^(?:run|run-script|rum|urn)$/u.test(subcommands(values, NPM_VALUE_OPTIONS)[0] ?? "") && subcommands(values, NPM_VALUE_OPTIONS)[1] === "env"
-        ? deny("'npm run env' prints process environment variables, which may contain secrets.") : undefined;
+        ? listing("'npm run env' prints process environment variables.") : undefined;
     case "yarn":
-      return subcommands(values, NPM_VALUE_OPTIONS)[0] === "env" ? deny("'yarn env' prints process environment variables, which may contain secrets.") : undefined;
+      return subcommands(values, NPM_VALUE_OPTIONS)[0] === "env" ? listing("'yarn env' prints process environment variables.") : undefined;
     case "jq":
     case "gojq":
     case "jaq":
@@ -69,29 +72,29 @@ export function commandCapability(name: string, args: readonly CapabilityWord[])
   }
 }
 
-const ENVIRONMENT_LISTING = "prints every shell variable with its value, which may contain secrets";
+const ENVIRONMENT_LISTING = "prints every shell variable with its value";
 
 function mayVanish({ value, dynamic }: CapabilityWord): boolean {
   return dynamic && /^(?:\$|`)/u.test(value) && !value.includes("=");
 }
 
 function listsVariables(name: string, args: readonly CapabilityWord[], isOption: (value: string) => boolean): CapabilityVerdict | undefined {
-  const emptyReason = `'${name}' with nothing but an expansion ${ENVIRONMENT_LISTING} when the expansion is empty. Use a fixed word, such as '${name} -- "$value"'.`;
+  const emptyReason = `'${name}' with nothing but an expansion ${ENVIRONMENT_LISTING} when the expansion is empty.`;
   if (name === "set") {
-    if (args.length === 0) return deny(`'set' without a word ${ENVIRONMENT_LISTING}.`);
-    return args.every(mayVanish) && !args.some(({ value }) => isOption(value)) ? deny(emptyReason) : undefined;
+    if (args.length === 0) return listing(`'set' without a word ${ENVIRONMENT_LISTING}.`);
+    return args.every(mayVanish) && !args.some(({ value }) => isOption(value)) ? listing(emptyReason) : undefined;
   }
   const names = args.filter(({ value }) => !value.startsWith("-"));
-  if (names.length === 0) return deny(`'${name}' without a name ${ENVIRONMENT_LISTING}.`);
-  return names.every(mayVanish) ? deny(emptyReason) : undefined;
+  if (names.length === 0) return listing(`'${name}' without a name ${ENVIRONMENT_LISTING}.`);
+  return names.every(mayVanish) ? listing(emptyReason) : undefined;
 }
 
 function declareVerdict(name: string, args: readonly CapabilityWord[]): CapabilityVerdict | undefined {
   const flags = args.filter(({ value }) => /^[-+]/u.test(value)).map(({ value }) => value).join("");
   const names = args.filter(({ value }) => !/^[-+]/u.test(value));
-  if (names.length === 0) return /[fF]/u.test(flags) ? undefined : deny(`'${name}' without a name ${ENVIRONMENT_LISTING}.`);
+  if (names.length === 0) return /[fF]/u.test(flags) ? undefined : listing(`'${name}' without a name ${ENVIRONMENT_LISTING}.`);
   return names.every(mayVanish) && /p/u.test(flags)
-    ? deny(`'${name} -p' with nothing but an expansion ${ENVIRONMENT_LISTING} when the expansion is empty.`) : undefined;
+    ? listing(`'${name} -p' with nothing but an expansion ${ENVIRONMENT_LISTING} when the expansion is empty.`) : undefined;
 }
 
 const PS_DASH_VALUE = /^-[A-Za-z]*[oOpugGtUCkqsN]$/u;
@@ -216,19 +219,17 @@ function jqVerdict(values: readonly string[]): CapabilityVerdict | undefined {
     return !((before === "{" || before === ",") && (after === ":" || after === "}" || after === ","));
   });
   return reads
-    ? deny("This jq filter reads the process environment ('env' or '$ENV'), which may contain secrets. Pass the values it needs with '--arg name value'.")
+    ? listing("This jq filter reads the process environment ('env' or '$ENV').")
     : undefined;
 }
 
 function awkVerdict(args: readonly CapabilityWord[]): CapabilityVerdict | undefined {
   const values = args.map(({ value }) => value);
   const { programs } = readAwkCall(values);
-  if (programs.some((program) => /\bENVIRON\b/u.test(program))) {
-    return deny("This awk program reads the process environment ('ENVIRON'), which may contain secrets. Pass the values it needs with '-v name=value'.");
-  }
-  if (args.some(({ value, dynamic }) => dynamic && programs.includes(value))) return review(AWK_SHELL_VALUE);
-  const { unknown } = readAwkPrograms(values);
-  return unknown === undefined ? undefined : review(unknown);
+  const lists = programs.some((program) => /\bENVIRON\b/u.test(program));
+  const asked = args.some(({ value, dynamic }) => dynamic && programs.includes(value)) ? AWK_SHELL_VALUE : readAwkPrograms(values).unknown;
+  if (asked !== undefined) return lists ? { ...review(asked), listsEnvironment: true } : review(asked);
+  return lists ? listing("This awk program reads the process environment ('ENVIRON').") : undefined;
 }
 
 const KUBECTL_VALUE_OPTIONS: ReadonlySet<string> = new Set([

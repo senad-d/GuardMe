@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 
-import { isSecretEnvName, SECRET_VARIABLES_ENV } from "./secret-env.ts";
+import { isGenericStoreKey, isHarmlessEnvName, isSecretEnvName, isStoreKeyName, SECRET_VARIABLES_ENV } from "./secret-env.ts";
 
 export interface HiddenValue {
   readonly name: string;
@@ -19,24 +19,57 @@ const MIN_PART_LENGTH = 12;
 const MIN_LINE_LENGTH = 16;
 const WORD_LENGTH = 16;
 const WORD = /^[A-Za-z]+$/u;
+const CAPITALS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const SMALLS = CAPITALS.toLowerCase();
+const DIGITS = "0123456789";
+// base64, base64url, base62, base36, base32 and hex spell their alphabet as these rows in one of these orders, and code that encodes carries it as text.
+const ALPHABET_TEXTS = [
+  `${CAPITALS}${SMALLS}${DIGITS}+/`,
+  `${CAPITALS}${SMALLS}${DIGITS}-_`,
+  `${DIGITS}${CAPITALS}${SMALLS}`,
+  `${DIGITS}${SMALLS}${CAPITALS}`,
+  `${SMALLS}${CAPITALS}${DIGITS}`,
+  `${DIGITS}${DIGITS}`,
+  `${CAPITALS}234567`,
+];
 const MAX_QUOTED_VALUE = 16 * 1024;
 
+const MAX_MARKER_NAME = 64;
+const MAX_MARKER_SOURCE = 120;
+const NO_LABEL_CHARACTER = /[^\w.~/@:+-]/gu;
+
 export function hiddenMarker(name: string, source?: string): string {
-  return source === undefined ? `[hidden by GuardMe: $${name}]` : `[hidden by GuardMe: ${name} in ${source}]`;
+  const shownName = name.replace(NO_LABEL_CHARACTER, "?").slice(0, MAX_MARKER_NAME);
+  return source === undefined ? `[hidden by GuardMe: $${shownName}]` : `[hidden by GuardMe: ${shownName} in ${source.replace(NO_LABEL_CHARACTER, "?").slice(-MAX_MARKER_SOURCE)}]`;
 }
 
 export function declaredSecretNames(environment: Readonly<Record<string, string | undefined>>): ReadonlySet<string> {
   return new Set((environment[SECRET_VARIABLES_ENV] ?? "").split(/[\s,]+/u).filter(Boolean));
 }
 
-export function hiddenValues(environment: Readonly<Record<string, string | undefined>>): readonly HiddenValue[] {
+export interface HiddenValueOptions {
+  readonly everyValue?: boolean;
+}
+
+export function hiddenValues(environment: Readonly<Record<string, string | undefined>>, { everyValue = false }: HiddenValueOptions = {}): readonly HiddenValue[] {
   const declared = declaredSecretNames(environment);
   const values: HiddenValue[] = [];
   for (const [name, value] of Object.entries(environment)) {
-    if (!value || name === SECRET_VARIABLES_ENV || !(declared.has(name) || isSecretEnvName(name)) || !holdsSecret(value, declared.has(name))) continue;
-    values.push({ name, forms: formsOf(value) });
+    if (!value || name === SECRET_VARIABLES_ENV) continue;
+    const namedSecret = (declared.has(name) || isSecretEnvName(name)) && holdsSecret(value, declared.has(name));
+    if (namedSecret || (everyValue && !isHarmlessValue(name, value))) values.push({ name, forms: formsOf(value) });
   }
   return values;
+}
+
+// Check once from the start of each run, stopping at its first colon.
+const ADDRESS_PASSWORD = /(?<![^\s/@])[^\s/@:]*:[^\s/@]+@/u;
+
+function isHarmlessValue(name: string, value: string): boolean {
+  if (value.length < MIN_VALUE_LENGTH || VARIABLE_REFERENCE.test(value) || isAlphabetPart(value)) return true;
+  if (isHarmlessEnvName(name)) return !ADDRESS_PASSWORD.test(value);
+  const parts = value.split(":");
+  return parts.length > 1 ? parts.every((part) => part === "" || isAbsolute(part)) : isAbsolute(value) && existsSync(value);
 }
 
 export interface EnvFileOptions {
@@ -44,28 +77,125 @@ export interface EnvFileOptions {
   readonly folder: string;
   readonly declared: ReadonlySet<string>;
   readonly templateValues?: ReadonlySet<string>;
+  readonly isSecretName?: (name: string) => boolean;
+  readonly isSecretValue?: (name: string, value: string) => boolean;
 }
 
-export function envFileValues(text: string, { source, folder, declared, templateValues }: EnvFileOptions): readonly HiddenValue[] {
+export function envFileValues(text: string, options: EnvFileOptions): readonly HiddenValue[] {
+  const { source, declared, isSecretName = isSecretEnvName } = options;
   const values: HiddenValue[] = [];
   for (const [name, candidates] of envFileEntries(text)) {
     const isDeclared = declared.has(name);
-    if (!isDeclared && !isSecretEnvName(name)) continue;
-    const forms = new Set<string>();
-    for (const candidate of candidates) {
-      if ((isDeclared || !templateValues?.has(candidate)) && holdsSecret(candidate, isDeclared, folder)) for (const form of formsOf(candidate)) forms.add(form);
-    }
-    if (forms.size > 0) values.push({ name, source, forms: [...forms].sort((a, b) => b.length - a.length) });
+    if (!isDeclared && !isSecretName(name)) continue;
+    const forms = envEntryForms(name, candidates, isDeclared, options);
+    if (forms.length > 0) values.push({ name, source, forms });
   }
   return values;
+}
+
+function envEntryForms(name: string, candidates: ReadonlySet<string>, isDeclared: boolean, { folder, templateValues, isSecretValue }: EnvFileOptions): readonly string[] {
+  const forms = new Set<string>();
+  for (const candidate of candidates) {
+    const holds = isSecretValue ? isSecretValue(name, candidate) : holdsSecret(candidate, isDeclared, folder);
+    if (!holds || (!isDeclared && templateValues?.has(candidate))) continue;
+    for (const form of formsOf(candidate)) forms.add(form);
+  }
+  return [...forms].sort((a, b) => b.length - a.length);
 }
 
 export function envFileTexts(text: string): readonly string[] {
   return [...envFileEntries(text).values()].flatMap((candidates) => [...candidates]);
 }
 
+const NPMRC_SECRET = /^_?(?:auth|authtoken|password|token|key|secret|otp)$|(?:token|password|secret)$/iu;
+
+// npm reads `key=value` lines. A key for one registry ends in `:_authToken`, `:_auth` or `:_password`, and a line that starts with `;` or `#` is a comment.
+export function npmrcValues(text: string, { source, folder }: Pick<EnvFileOptions, "source" | "folder">): readonly HiddenValue[] {
+  const values: HiddenValue[] = [];
+  for (const line of text.split(/\r?\n/u)) {
+    const at = line.indexOf("=");
+    if (at <= 0 || /^\s*[;#]/u.test(line)) continue;
+    const name = line.slice(0, at).trim().split(":").at(-1) ?? "";
+    const value = line.slice(at + 1).trim().replace(/^(["'])(.*)\1$/u, "$2");
+    if (NPMRC_SECRET.test(name) && holdsSecret(value, false, folder)) values.push({ name, source, forms: formsOf(value) });
+  }
+  return values;
+}
+
+// A netrc file is a row of words. The word behind `password` or `account` is the secret of the machine named before it.
+export function netrcValues(text: string, { source, folder }: Pick<EnvFileOptions, "source" | "folder">): readonly HiddenValue[] {
+  const words = text.split(/\s+/u).filter(Boolean);
+  const values: HiddenValue[] = [];
+  for (const [index, word] of words.entries()) {
+    const value = words[index + 1];
+    if ((word === "password" || word === "account") && value !== undefined && holdsSecret(value, false, folder)) values.push({ name: word, source, forms: formsOf(value) });
+  }
+  return values;
+}
+
+const PRIVATE_KEY_BLOCK = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----/gu;
+// Start each scheme scan at the edge of a run; capture from the first letter.
+const ADDRESS = /(?<![A-Za-z0-9+.-])[0-9+.-]*([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>`]+)/gu;
+const ONE_WORD = /^[^\s=:]{16,}=*$/u;
+const NAMES_A_VARIABLE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/u;
+const MAX_STORE_DEPTH = 16;
+const MAX_STORE_VALUES = 512;
+
+export interface StoreFileOptions {
+  readonly source: string;
+  readonly folder: string;
+  readonly declared?: ReadonlySet<string>;
+}
+
+// A credential store holds a private key between PEM lines, JSON, `key = value` or `key: value` lines, an address with a password, or one token and nothing else.
+// Pi runs a `key` of its auth.json that starts with `!` as a command, and takes one written like `SERVICE_API_KEY` for the name of a variable.
+export function storeFileValues(text: string, { source, folder, declared = new Set() }: StoreFileOptions): readonly HiddenValue[] {
+  const values: HiddenValue[] = [];
+  const add = (name: string, value: string): void => {
+    if (values.length < MAX_STORE_VALUES) values.push({ name, source, forms: formsOf(value) });
+  };
+  const isSecret = (name: string, value: string): boolean => (declared.has(name) ? holdsSecret(value, true, folder) : isStoreKeyName(name) && isStoreSecret(name, value, folder));
+  for (const [block] of text.matchAll(PRIVATE_KEY_BLOCK)) add("private-key", block);
+  const json = parsedJson(text);
+  if (json === undefined) {
+    const inLines = envFileValues(text, { source, folder, declared, isSecretName: isStoreKeyName, isSecretValue: isSecret });
+    values.push(...inLines.slice(0, MAX_STORE_VALUES - values.length));
+    const word = text.trim().replace(/^(["'])(.*)\1$/u, "$2");
+    if (ONE_WORD.test(word) && holdsSecret(word, false, folder)) add("token", word);
+  } else {
+    forEachJsonText(json, "", 0, (name, value) => {
+      if (isSecret(name, value)) add(name, value);
+    });
+  }
+  for (const [, address] of text.matchAll(ADDRESS)) {
+    if (address !== undefined && passwordsOf(address).length > 0) add("password", address);
+  }
+  return values;
+}
+
+function isStoreSecret(name: string, value: string, folder: string): boolean {
+  if (/^!\S*\s/u.test(value) || NAMES_A_VARIABLE.test(value) || !holdsSecret(value, false, folder)) return false;
+  return !isGenericStoreKey(name) || (value.length >= WORD_LENGTH && !/\s/u.test(value) && /\d/u.test(value));
+}
+
+function parsedJson(text: string): unknown {
+  const start = text.trimStart()[0];
+  if (start !== "{" && start !== "[") return undefined;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+function forEachJsonText(value: unknown, name: string, depth: number, found: (name: string, value: string) => void): void {
+  if (typeof value === "string") found(name, value);
+  if (typeof value !== "object" || value === null || depth >= MAX_STORE_DEPTH) return;
+  for (const [key, item] of Array.isArray(value) ? value.map((entry): [string, unknown] => [name, entry]) : Object.entries(value)) forEachJsonText(item, key, depth + 1, found);
+}
+
 const ENV_KEY = /^\s*(?:export\s+)?([\w.-]+)\s*(?:=|:\s)\s*/u;
-const ENV_QUOTES: ReadonlySet<string | undefined> = new Set(['"', "'", "`"]);
+const ENV_QUOTES: ReadonlySet<string> = new Set(['"', "'", "`"]);
 
 // dotenv reads `KEY=value`, `KEY: value` and `export KEY=value`. A value in quotes may span lines, and `\n` between double quotes is a line end.
 // Other loaders end an unquoted value at ` #` or keep the `#`, so each reading of an unquoted line counts as a value.
@@ -85,23 +215,32 @@ function envFileEntries(text: string): ReadonlyMap<string, ReadonlySet<string>> 
     const head = ENV_KEY.exec(line);
     if (head?.[1] !== undefined) {
       const name = head[1];
-      const start = at + head[0].length;
-      const quote = source[start];
-      const inner = ENV_QUOTES.has(quote) ? quotedValue(source, start, quote ?? "") : undefined;
-      if (inner === undefined) {
-        const rest = line.slice(head[0].length);
-        add(name, rest.trim());
-        add(name, rest.replace(/\s#.*$/u, "").trim());
-        add(name, rest.replace(/#.*$/u, "").trim());
-      } else {
-        add(name, inner);
-        add(name, inner.replace(/\\(["'`\\])/gu, "$1"));
-        if (quote === '"') add(name, inner.replace(/\\n/gu, "\n").replace(/\\r/gu, "\r"));
-      }
+      for (const value of envValueCandidates(source, at + head[0].length, end)) add(name, value);
     }
     at = end + 1;
   }
   return entries;
+}
+
+function envValueCandidates(source: string, start: number, end: number): readonly string[] {
+  const quote = source[start];
+  const inner = quote !== undefined && ENV_QUOTES.has(quote) ? quotedValue(source, start, quote) : undefined;
+  if (inner === undefined) return unquotedValues(source.slice(start, end));
+  const values = [inner, inner.replace(/\\(["'`\\])/gu, "$1")];
+  if (quote === '"') values.push(inner.replaceAll(String.raw`\n`, "\n").replaceAll(String.raw`\r`, "\r"));
+  return values;
+}
+
+function unquotedValues(line: string): readonly string[] {
+  // Only strip a comment that reaches the end without crossing a line separator.
+  const start = Math.max(0, line.lastIndexOf("\u2028"), line.lastIndexOf("\u2029"));
+  const tight = line.indexOf("#", start);
+  const spaced = line.slice(start).search(/\s#/u);
+  return [
+    line.trim(),
+    line.slice(0, spaced === -1 ? undefined : start + spaced).trim(),
+    line.slice(0, tight === -1 ? undefined : tight).trim(),
+  ];
 }
 
 function quotedValue(source: string, open: number, quote: string): string | undefined {
@@ -142,11 +281,17 @@ export function hideValues(text: string, values: readonly HiddenValue[]): Hidden
   return { text: shown + text.slice(cursor), names: [...names] };
 }
 
+const VARIABLE_REFERENCE = /^\$(?:\{[A-Za-z_]\w*(?:[:?+=-][^}]*)?\}|[A-Za-z_]\w*)$/u;
+
 function holdsSecret(value: string, declared: boolean, folder?: string): boolean {
-  if (value.length < MIN_VALUE_LENGTH) return false;
+  if (value.length < MIN_VALUE_LENGTH || VARIABLE_REFERENCE.test(value)) return false;
   if (declared) return true;
-  if (value.length < WORD_LENGTH && WORD.test(value)) return false;
+  if ((value.length < WORD_LENGTH && WORD.test(value)) || isAlphabetPart(value)) return false;
   return !namesFile(value, folder);
+}
+
+function isAlphabetPart(value: string): boolean {
+  return ALPHABET_TEXTS.some((text) => text.includes(value));
 }
 
 function namesFile(value: string, folder: string | undefined): boolean {
@@ -159,16 +304,35 @@ function formsOf(value: string): readonly string[] {
   const add = (form: string, least = MIN_VALUE_LENGTH): void => {
     if (form.length >= least) forms.add(form);
   };
-  for (const secret of [value, ...passwordsOf(value)]) {
+  for (const secret of [value, ...passwordsOf(value), ...tokenBehindScheme(value)]) {
     add(secret);
     add(JSON.stringify(secret).slice(1, -1));
     add(percentEncoded(secret));
+    for (const quoted of shellQuotedForms(secret)) add(quoted);
     for (const encoded of base64Forms(secret)) add(encoded, MIN_PART_LENGTH);
   }
   for (const line of value.includes("\n") ? value.split(/\r?\n/u) : []) {
     if (!line.startsWith("-----")) add(line.trim(), MIN_LINE_LENGTH);
   }
   return [...forms].sort((a, b) => b.length - a.length);
+}
+
+// bash prints a value between double quotes for 'export -p' and 'declare -p', between single quotes for 'set' and a trace,
+// and as $'...' when it holds a control character. dash leaves a single-quoted text for a quote with '"'"'.
+function shellQuotedForms(secret: string): readonly string[] {
+  return [
+    secret.replace(/[\\"$`]/gu, String.raw`\$&`),
+    secret.replaceAll("'", String.raw`'\''`),
+    secret.replaceAll("'", "'\"'\"'"),
+    secret.replace(/[\\']/gu, String.raw`\$&`).replaceAll("\n", String.raw`\n`).replaceAll("\t", String.raw`\t`).replaceAll("\r", String.raw`\r`),
+  ];
+}
+
+const AUTH_SCHEME = /^(?:Bearer|Basic|Token)\s+(\S+)$/iu;
+
+function tokenBehindScheme(value: string): readonly string[] {
+  const token = AUTH_SCHEME.exec(value)?.[1];
+  return token !== undefined && holdsSecret(token, false) ? [token] : [];
 }
 
 function passwordsOf(value: string): readonly string[] {
@@ -193,7 +357,7 @@ function percentEncoded(secret: string): string {
 function base64Forms(secret: string): readonly string[] {
   const bytes = Buffer.from(secret, "utf8");
   const whole = bytes.toString("base64");
-  const forms = [whole, whole.replace(/=+$/u, "")];
+  const forms = [whole, whole.replace(/={1,2}$/u, "")];
   for (const shift of [0, 1, 2]) {
     const encoded = Buffer.concat([Buffer.alloc(shift), bytes]).toString("base64");
     forms.push(encoded.slice(Math.ceil((shift * 8) / 6), Math.floor(((shift + bytes.length) * 8) / 6)));

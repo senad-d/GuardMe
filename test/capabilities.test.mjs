@@ -26,10 +26,10 @@ function decide(command, warned = false) {
     : first;
 }
 
-test("capabilities D1: a listing of the shell variables is refused, an assignment and an option are not", () => {
+test("capabilities D1: a listing of the shell variables counts as a listing of the environment, an assignment and an option do not", () => {
   const listings = ["export", "export -p", "export $names", "set", "set $x", "declare", "declare -p", "declare -x", "typeset", "typeset -p"];
   const ordinary = ["export NAME=value", "export NAME", "export -n NAME", "set -e", "set -euo pipefail", "set -o", "set +x", "set -- a b", "set -- $x", "set -e $x", "declare -p NAME", "declare -f", "declare -F"];
-  assert.deepEqual(verdicts([...listings, ...ordinary]), { ...every(listings, "deny"), ...every(ordinary, "ordinary") });
+  assert.deepEqual(verdicts([...listings, ...ordinary]), { ...every(listings, "environment"), ...every(ordinary, "ordinary") });
 });
 
 test("capabilities D2: a process listing with environments is refused, every other form is not", () => {
@@ -66,17 +66,17 @@ test("capabilities D5: Compose prints its resolved file only as names or not at 
   assert.deepEqual(verdicts([...refused, ...ordinary]), { ...every(refused, "deny"), ...every(ordinary, "ordinary") });
 });
 
-test("capabilities D6: a filter or program that reads the environment is refused", () => {
+test("capabilities D6: a filter or program that reads the environment counts as a listing of it", () => {
   const filter = (program, ...rest) => commandCapability("jq", [...rest, program].map((value) => ({ value, dynamic: false })))?.kind ?? "ordinary";
-  for (const program of ["env", "env.HOME", "$ENV", "$ENV.PATH", "env|keys", "[env, 1]", "{a: env}", "\"\\(env.HOME)\""]) assert.equal(filter(program, "-n"), "deny", program);
+  for (const program of ["env", "env.HOME", "$ENV", "$ENV.PATH", "env|keys", "[env, 1]", "{a: env}", "\"\\(env.HOME)\""]) assert.equal(filter(program, "-n"), "environment", program);
   for (const program of [".env", ".environment", ".a.env.b", "{env: .x}", "{env}", "{name, env}", ".[] | select(.name == \"env\")", "has(\"env\")", ".[$env]"]) assert.equal(filter(program), "ordinary", program);
   assert.equal(commandCapability("jq", words("--arg env prod .[$env]")), undefined);
   assert.equal(commandCapability("jq", words("-f env")), undefined);
   const awk = (program, ...before) => commandCapability("awk", [...before, program, "file.txt"].map((value) => ({ value, dynamic: false })))?.kind ?? "ordinary";
-  assert.equal(awk("BEGIN { print ENVIRON[\"HOME\"] }"), "deny");
+  assert.equal(awk("BEGIN { print ENVIRON[\"HOME\"] }"), "environment");
   assert.equal(awk("{ print $1 }"), "ordinary");
   assert.equal(awk("{ print $1 }", "-v", "ENVIRON=1"), "ordinary");
-  assert.deepEqual(verdicts(["npm run env", "npm run-script env", "npm --prefix app run env", "yarn env"]), every(["npm run env", "npm run-script env", "npm --prefix app run env", "yarn env"], "deny"));
+  assert.deepEqual(verdicts(["npm run env", "npm run-script env", "npm --prefix app run env", "yarn env"]), every(["npm run env", "npm run-script env", "npm --prefix app run env", "yarn env"], "environment"));
   assert.deepEqual(verdicts(["npm run build", "npm test", "npm run env:check", "yarn build", "envsubst --variables $A"]), every(["npm run build", "npm test", "npm run env:check", "yarn build", "envsubst --variables $A"], "ordinary"));
   assert.equal(verdict("envsubst"), "review");
 });
@@ -118,13 +118,33 @@ test("capabilities D14: Terraform, OpenTofu and Terragrunt show state and output
 });
 
 test("capabilities D9: a refused form stays refused inside a wrapper, a script line and a compound", () => {
-  for (const command of ["export -p", "true && export", "bash -c 'export -p'", "timeout 5 ps e", "nohup ps -E &", "if true; then declare -p; fi", "command export", "echo x; gh auth status -t", "xargs pi auth print-api-key < list.txt"]) {
+  for (const command of ["timeout 5 ps e", "nohup ps -E &", "echo x; gh auth status -t", "xargs pi auth print-api-key < list.txt", "if true; then gh auth token; fi", "bash -c 'ps e'"]) {
     const decision = decide(command);
     assert.deepEqual([decision.outcome, decision.hard], ["deny", true], command);
   }
   for (const command of ["export NAME=value && echo ok", "ps aux | grep node", "gh auth status", "set -euo pipefail; ls", "docker compose config -q", "pi --version", "chmod +x run.sh"]) {
     assert.equal(decide(command).outcome, "allow", command);
   }
+});
+
+test("capabilities D15: a listing of the environment runs and is marked, wherever it stands in the call", () => {
+  const listings = [
+    "env", "env | sort", "printenv", "printenv -0", "printenv $NAME", "printenv | grep NODE", "export", "export -p", "true && export", "bash -c 'export -p'", "if true; then declare -p; fi", "command export",
+    "set", "declare", "declare -x", "typeset", "typeset -p", "echo \"$(env)\"", "timeout 5 env", "nohup env &", "jq -n env", "jq -n '$ENV.PATH'", "awk 'BEGIN { print ENVIRON[\"HOME\"] }'", "npm run env", "yarn env",
+    "node -e 'console.log(process.env)'", "python3 -c 'import os; print(os.environ)'", "ruby -e 'puts ENV.to_h'", "ls; env; ls",
+  ];
+  for (const command of listings) {
+    assert.deepEqual([decide(command).outcome, classifyShellCommand(command).listsEnvironment], ["allow", true], command);
+  }
+  for (const command of ["env -0", "env NAME=value", "declare -p $NAME"]) {
+    assert.deepEqual([decide(command).outcome, classifyShellCommand(command).listsEnvironment], ["coach", true], command);
+  }
+  const ordinary = ["printenv HOME", "printenv HOME PATH", "printenv --null HOME", "printenv HOME $NAME", "export NAME=value && echo ok", "env LABEL=x node app.js", "env -i node app.js", "set -euo pipefail; ls", "jq .name file.json", "ls", "echo env"];
+  for (const command of ordinary) {
+    assert.deepEqual([decide(command).outcome, classifyShellCommand(command).listsEnvironment], ["allow", undefined], command);
+  }
+  assert.deepEqual([decide("declare -p NAME").outcome, classifyShellCommand("declare -p NAME").listsEnvironment], ["coach", undefined]);
+  assert.equal(decide("declare -x PATH=/synthetic/bin").outcome, "coach");
 });
 
 test("capabilities D10: a form that needs a person asks for this call only, and no agent retry stands in", () => {
@@ -174,7 +194,7 @@ test("capabilities D13: the built-in rules keep more credential stores from ever
   };
   const stores = [
     "~/.pgpass", "~/.my.cnf", "~/.mylogin.cnf", "~/.config/rclone/rclone.conf", "~/.m2/settings.xml", "~/.m2/settings-security.xml", "~/.gradle/gradle.properties",
-    "~/.claude.json", "~/.codex/auth.json", "~/.pi/agent/models.json", "~/.boto", "~/.s3cfg", "~/.config/doctl/config.yaml", "~/.wrangler/config/default.toml", "~/.fly/config.yml",
+    "~/.claude.json", "~/.codex/auth.json", "~/.pi/agent/models.json", "~/.pi/agent/mcp-auth.json", "~/.boto", "~/.s3cfg", "~/.config/doctl/config.yaml", "~/.wrangler/config/default.toml", "~/.fly/config.yml",
     "/etc/shadow", "/etc/sudoers", "/etc/sudoers.d/extra",
   ];
   for (const path of stores) {
@@ -182,7 +202,7 @@ test("capabilities D13: the built-in rules keep more credential stores from ever
     assert.equal(await ruling("bash", { command: `cat ${path}` }), "protectedCredentialPaths", path);
     assert.equal(await ruling("bash", { command: `sort ${path}` }), "protectedCredentialPaths", path);
   }
-  for (const path of ["/etc/passwd", "/etc/hosts", "~/.gitconfig", "~/.pi/agent/settings.json", "~/.m2/repository/a.pom", "~/.gradle/caches/a.bin"]) {
+  for (const path of ["/etc/passwd", "/etc/hosts", "~/.gitconfig", "~/.pi/agent/settings.json", "~/.pi/agent/mcp.json", "~/.m2/repository/a.pom", "~/.gradle/caches/a.bin"]) {
     assert.equal(await ruling("read", { path }), "allow", path);
     assert.equal(await ruling("bash", { command: `cat ${path}` }), "allow", path);
   }

@@ -137,7 +137,9 @@ class SedReader {
   private textArgument(): boolean {
     for (;;) {
       const line = this.restOfLine();
-      const backslashes = /\\*$/u.exec(line)?.[0].length ?? 0;
+      let start = line.length;
+      while (start > 0 && line[start - 1] === "\\") start -= 1;
+      const backslashes = line.length - start;
       if (backslashes % 2 === 0 || this.at >= this.text.length) return true;
     }
   }
@@ -291,7 +293,8 @@ function sedArguments(args: readonly SedWord[]): SedArguments {
     } else if (arg === "-" || !arg.startsWith("-")) {
       operands.push(word);
     } else if (!arg.startsWith("--")) {
-      const [, option, attached = ""] = /^-[A-Za-z]*?([efi])(.*)$/su.exec(arg) ?? [];
+      const [prefix = "", option] = /^-[A-Za-z]*?([efi])/u.exec(arg) ?? [];
+      const attached = arg.slice(prefix.length);
       if (option === "i") {
         if (attached === "" && next && !next.dynamic && (next.value === "" || BACKUP_SUFFIX.test(next.value))) index += 1;
       } else if (option) {
