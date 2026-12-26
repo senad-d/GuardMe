@@ -1,5 +1,5 @@
 ---
-"@senad-d/guardme": patch
+"@senad-d/guardme": minor
 ---
 
 GuardMe refuses a call that would write a marker over a real value.

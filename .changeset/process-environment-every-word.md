@@ -1,5 +1,5 @@
 ---
-"@senad-d/guardme": patch
+"@senad-d/guardme": minor
 ---
 
 The file of a process environment on Linux (`/proc/<pid>/environ`, `/proc/self/environ`, and the same file of a thread) is refused for every shell command. Before, the refusal held for the commands GuardMe knew to read files: `sort /proc/1/environ`, `nl`, `jq -R .`, `paste` and `sort /proc/*/environ` read it. It now holds for a word of any command, for a pattern that can match such a file, behind a folder change, in a variable, and for the name inside inline code or a script. A listing or a test of the file shows no value and stays allowed.

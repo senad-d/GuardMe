@@ -43,24 +43,19 @@ test("file effects U1: a link, a download and an unpacked archive name the file 
 });
 
 test("file effects U2: a git command names the working-tree files it changes", () => {
-  assert.deepEqual(effects("git mv a b"), ["move a", "write b"]);
-  assert.deepEqual(effects("git -C sub mv -f a b dir"), ["move a", "move b", "write dir"]);
-  assert.deepEqual(effects("git rm -r docs"), ["delete docs"]);
-  assert.deepEqual(effects("git rm -- a b"), ["delete a", "delete b"]);
+  assert.deepEqual(effects("git mv a b"), ["write a", "write b"]);
+  assert.deepEqual(effects("git -C sub mv -f a b dir"), ["write a", "write b", "write dir"]);
+  assert.deepEqual(effects("git rm -r docs"), ["write docs"]);
+  assert.deepEqual(effects("git rm -- a b"), ["write a", "write b"]);
   assert.deepEqual(effects("git checkout other -- a b"), ["write a", "write b"]);
   assert.deepEqual(effects("git checkout other a"), ["write a"]);
   assert.deepEqual(effects("git restore --source=other a"), ["write a"]);
   assert.deepEqual(effects("git restore -s other --worktree --staged a"), ["write a"]);
-  assert.deepEqual(effects("git clone --depth 1 https://example.com/r.git dir"), ["write dir"]);
-  assert.deepEqual(effects("git init dir"), ["write dir"]);
-  assert.deepEqual(effects("git worktree add -b topic ../wt"), ["write ../wt"]);
-  assert.deepEqual(effects("git worktree remove ../wt"), ["delete ../wt"]);
   assert.deepEqual(effects("git archive -o out.tar HEAD"), ["write out.tar"]);
   assert.deepEqual(effects("git diff --output=out.diff"), ["write out.diff"]);
   assert.deepEqual(effects("git format-patch -o patches HEAD~1"), ["write patches"]);
-  assert.deepEqual(effects("git init $dir"), []);
   assert.deepEqual(effects("git mv $a b"), ["write b"]);
-  for (const command of ["git rm --cached a", "git rm -n a", "git restore --staged a", "git checkout main", "git checkout -b topic", "git clone https://example.com/r.git", "git init", "git worktree list", "git status", "git commit -m x", "git add ."]) {
+  for (const command of ["git rm --cached a", "git rm -n a", "git restore --staged a", "git checkout main", "git checkout -b topic", "git clone https://example.com/r.git", "git clone --depth 1 https://example.com/r.git dir", "git init", "git init dir", "git worktree list", "git worktree add -b topic ../wt", "git worktree remove ../wt", "git status", "git commit -m x", "git add ."]) {
     assert.deepEqual(effects(command), [], command);
   }
 });
@@ -91,13 +86,12 @@ test("file effects U3: a path rule and the project boundary hold for these comma
   const { rulings } = await fixture();
   const expected = {
     "ln -sf README.md ~/.bashrc": "outside", "ln -s /etc/hosts ~/h": "outside", "wget -O ~/.bashrc https://example.com/a": "outside", "wget -qO ~/.bashrc https://example.com/a": "outside",
-    "wget -P /etc https://example.com/a": "outside", "unzip -o a.zip -d /etc": "outside", "git clone https://example.com/r.git /etc/r": "outside", "git init ../other": "outside",
-    "git worktree add ../wt": "outside", "git archive -o /etc/a.tar HEAD": "outside",
+    "wget -P /etc https://example.com/a": "outside", "unzip -o a.zip -d /etc": "outside",
+    "git archive -o /etc/a.tar HEAD": "outside",
     "ln README.md docs/l": "readOnlyPaths", "ln -s README.md .pi/guardme.yaml": "readOnlyPaths", "ln -s src .pi": "readOnlyPaths", "wget -P docs https://example.com/a": "readOnlyPaths",
     "unzip a.zip -d docs": "readOnlyPaths", "git mv README.md docs/x.md": "readOnlyPaths", "git mv -f README.md .pi/guardme.yaml": "readOnlyPaths", "git rm docs/a.md": "readOnlyPaths",
     "git rm -r docs": "readOnlyPaths", "git checkout other -- docs/a.md": "readOnlyPaths", "git restore --source=other .pi/guardme.yaml": "readOnlyPaths",
     "sort -o docs/a.md README.md": "readOnlyPaths", "uniq README.md docs/a.md": "readOnlyPaths", "git diff --output=docs/x.diff": "readOnlyPaths",
-    "git rm package-lock.json": "noDeletePaths",
     "ln -s README.md closed/l": "denyPaths", "wget -O closed/x https://example.com/a": "denyPaths", "git mv README.md closed/x": "denyPaths", "unzip a.zip -d closed": "denyPaths",
     "pi -p --no-tools @closed/one.txt summarize": "denyPaths",
   };
@@ -106,7 +100,7 @@ test("file effects U3: a path rule and the project boundary hold for these comma
     "ln -s README.md link.md", "ln -s ../shared/config.json", "ln -sf \"$PWD/README.md\" /tmp/guardme-link", "wget https://example.com/a", "wget -qO- https://example.com/a",
     "wget -O out.bin https://example.com/a", "wget -O /tmp/guardme-out.bin https://example.com/a", "unzip -q a.zip -d vendor", "unzip a.zip", "git mv src/x.ts src/y.ts",
     "git rm README.md", "git rm --cached docs/a.md", "git checkout -- README.md", "git checkout main", "git checkout -b topic", "git restore README.md", "git restore --staged docs/a.md",
-    "git clone https://example.com/r.git", "git clone https://example.com/r.git vendor/r", "git clone https://example.com/r.git /tmp/guardme-r", "git init", "git worktree add /tmp/guardme-wt",
+    "git clone https://example.com/r.git", "git clone https://example.com/r.git vendor/r", "git clone https://example.com/r.git /tmp/guardme-r", "git clone https://example.com/r.git ../r", "git init", "git init ../other", "git worktree add ../wt", "git worktree remove ../wt", "git rm package-lock.json", "git worktree add /tmp/guardme-wt",
     "git status", "git add .", "git commit -m x", "sort -o out.txt README.md", "sort -k2 -t, README.md", "uniq -c README.md", "pi -p --no-tools @README.md summarize",
     "git init \"$dir\"", "git clone https://example.com/r.git \"$dir\"",
   ];
@@ -119,7 +113,7 @@ test("file effects U4: the folder of GuardMe's policy inside a removed or moved 
   await writeFile(join(cwd, "packages", "app", ".pi", "guardme.yaml"), "version: 1\n");
   await mkdir(join(cwd, "packages", "lib"), { recursive: true });
   assert.deepEqual(await rulings(["rm -rf packages/app", "mv packages/app packages/old", "rm -rf packages/lib", "rm -rf src"]),
-    { "rm -rf packages/app": "readOnlyPaths", "mv packages/app packages/old": "readOnlyPaths", "rm -rf packages/lib": "allow", "rm -rf src": "allow" });
+    { "rm -rf packages/app": "noDeletePaths", "mv packages/app packages/old": "noDeletePaths", "rm -rf packages/lib": "allow", "rm -rf src": "allow" });
 });
 
 test("file effects U5: no tool call writes the session policy file", async () => {

@@ -54,6 +54,7 @@ export class RpcPiClient {
     this.options = {
       repoRoot: REPO_ROOT,
       providerPath: SCRIPTED_PROVIDER,
+      toolArgs: ["--tools", "read,bash,edit,write,grep,find,ls"],
       timeoutMs: DEFAULT_TIMEOUT_MS,
       ...options,
     };
@@ -83,8 +84,7 @@ export class RpcPiClient {
       "guardme-e2e",
       "--model",
       "scripted",
-      "--tools",
-      "read,bash,edit,write,grep,find,ls",
+      ...this.options.toolArgs,
       "--offline",
       "--no-session",
       "--approve",

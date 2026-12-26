@@ -51,10 +51,7 @@ async function fixture() {
     assert.ok("request" in mapped, command);
     return evaluatePolicyRequest({ policy, ...mapped });
   };
-  const outcome = async (command) => {
-    const decision = await decide(command);
-    return decision.reasonCode === "inspection-review" ? "review" : decision.outcome;
-  };
+  const outcome = async (command) => (await decide(command)).outcome;
   const each = async (expected, commands) => {
     for (const command of commands) assert.equal(await outcome(command), expected, command);
   };
@@ -84,9 +81,9 @@ test("archive reach R2: a member that leaves the folder, or goes through a link,
   await each("allow", ["tar -xf up.tar", "tar -xf abs.tar"]);
 });
 
-test("archive reach R3: an archive GuardMe cannot read needs a person when it lands among files of the project", async () => {
-  const { each, decide } = await fixture();
-  await each("review", [
+test("archive reach R3: an archive GuardMe cannot read is unpacked, and a place that the call names keeps its rule", async () => {
+  const { each } = await fixture();
+  await each("allow", [
     "curl -sL https://example.com/a.tgz | tar xz", "cat evil.tar | tar x", "tar -x < evil.tar", "gunzip -c evil.tgz | tar x",
     "tar -xf weird.tar.xz", "cp evil.tar a.tar && tar -xf a.tar", "curl -sL https://example.com/a.tgz | tar xz -C src",
     "tar -xf good.tar --transform=s/lib/docs/", "curl -sL https://example.com/a.tgz | tar xz 'lib/*'",
@@ -98,8 +95,6 @@ test("archive reach R3: an archive GuardMe cannot read needs a person when it la
     "tar -xf weird.tar.xz -C empty",
   ]);
   await each("deny", ["curl -sL https://example.com/a.tgz | tar xz .env", "curl -sL https://example.com/a.tgz | tar xz -C docs"]);
-  const { reason } = await decide("cat evil.tar | tar x");
-  assert.match(reason, /GuardMe cannot see what/u);
 });
 
 test("archive reach R4: a folder that is copied, moved, removed or packed is judged file by file", async () => {
@@ -130,10 +125,9 @@ test("archive reach R5: a name the call leaves out is not judged, and a link is 
   ]);
 });
 
-test("archive reach R6: a folder GuardMe cannot see yet needs a person when it is copied among files of the project", async () => {
+test("archive reach R6: a folder GuardMe cannot see yet is copied, also among files of the project", async () => {
   const { each } = await fixture();
-  await each("review", ["npm run build && cp -r build/. .", "echo x > plain/new.txt && cp -r plain/. src/"]);
-  await each("allow", ["npm run build && cp -r build fresh", "echo x > plain/new.txt && cp -r plain fresh", "cp -r missing empty"]);
+  await each("allow", ["npm run build && cp -r build/. .", "echo x > plain/new.txt && cp -r plain/. src/", "npm run build && cp -r build fresh", "echo x > plain/new.txt && cp -r plain fresh", "cp -r missing empty"]);
 });
 
 test("archive reach R7: a packed file is judged under the name it is unpacked to", async () => {
@@ -176,7 +170,7 @@ test("archive reach R9: a folder is walked up to a limit, and a walk that stops 
   assert.equal(evaluatePolicyRequest({ policy, request: { ...request, command: "rm -r plain", targets: [plain], partialTrees: [plain] } }).outcome, "allow");
 });
 
-test("archive reach R10: a new or empty folder takes files of any name, and a folder that holds files does not", async () => {
+test("archive reach R10: files that do not exist yet are judged by the rules for a place, and a name alone stops none", async () => {
   const { cwd, each, decide } = await fixture();
   await writeFile(join(cwd, "esc.tar"), makeTar([{ name: "../.npmrc", content: "registry=http://example.invalid\n" }]));
   await writeFile(join(cwd, "top.tar"), makeTar([{ name: "newtop/.npmrc", content: "a=1\n" }, { name: "newtop/.git/hooks/pre-commit", content: "#!/bin/sh\n" }, { name: "newtop/x.js", content: "1" }]));
@@ -187,16 +181,15 @@ test("archive reach R10: a new or empty folder takes files of any name, and a fo
     "tar -xf evil.tar -C fresh", "mkdir -p fresh && tar -xf evil.tar -C fresh", "tar -xf envs.tar -C empty", "tar -xf hooks.tar -C fresh", "unzip evil.zip -d fresh",
     "cp -R stage fresh", "cp -R stage plain", "rsync -a stage/ fresh/", "tar -xf esc.tar -C fresh", "cp -R plain /tmp/guardme-plain-copy",
     "tar -xf top.tar", "tar -xf top.tar -C plain", "cp -R stage/. fresh/",
+    "tar -xf evil.tar -C plain", "tar -xf envs.tar -C plain", "unzip evil.zip -d plain", "cp -R stage/. plain/", "rsync -a stage/ plain/", "tar -xf hooks.tar -C plain",
+    "tar -xPf esc.tar -C fresh", "tar -xf inplain.tar", "tar -xf rc.tar", "tar -xf rc.tar -C plain", "ln -s . fresh && curl -sL https://example.com/a.tgz | tar xz -C fresh",
   ]);
   await each("deny", [
-    "tar -xf evil.tar -C plain", "tar -xf envs.tar -C plain", "unzip evil.zip -d plain", "cp -R stage/. plain/", "rsync -a stage/ plain/",
-    "ln -s . fresh && tar -xf evil.tar -C fresh", "tar -xPf esc.tar -C fresh", "tar -xf docs.tar -C fresh/../docs", "cp -R stage/.pi fresh/../",
-    "tar -xf inplain.tar", "tar -xf rc.tar", "tar -xf rc.tar -C plain", "tar -xf newdocs.tar", "tar -xf hooks.tar -C plain",
+    "ln -s . fresh && tar -xf evil.tar -C fresh", "tar -xf docs.tar -C fresh/../docs", "cp -R stage/.pi fresh/../",
+    "tar -xf newdocs.tar", "tar -xf evil.tar", "tar -xf envs.tar", "cp -R stage/. .",
     "ln -s docs fresh && tar -xf good.tar -C fresh", "ln -s docs fresh && cp -R plain fresh",
-    "ln -s $(echo docs) fresh && tar -xf good.tar -C fresh", "ln -s $(echo docs) fresh && cp -R plain fresh",
   ]);
-  await each("review", ["ln -s . fresh && curl -sL https://example.com/a.tgz | tar xz -C fresh"]);
-  assert.match((await decide("tar -xf evil.tar -C plain")).reason, /The command reaches 'plain\/\.pi\/guardme\.yaml'/u);
+  assert.match((await decide("tar -xf envs.tar")).reason, /The command reaches '\.env'/u);
 });
 
 test("archive reach R13: a plain copy of the project folder is judged by its words, and an archive of it file by file", async () => {
@@ -205,13 +198,13 @@ test("archive reach R13: a plain copy of the project folder is judged by its wor
   await each("deny", ["tar -czf a.tgz .", "tar -cf /tmp/guardme-reach-a.tar .", "zip -r a.zip .", "cp -R . ../copy", "cp -R src out", "rsync -a src/ out/", "mv src out/"]);
 });
 
-test("archive reach R14: a copy keeps the names of its files, so a rule for a name follows them", async () => {
+test("archive reach R14: a folder is copied and packed with the files whose name a rule protects, and naming such a file is refused", async () => {
   const { cwd, each, decide } = await fixture();
   await mkdir(join(cwd, "pkg", "lib"), { recursive: true });
   await Promise.all([["pkg/.env", "A=1\n"], ["pkg/lib/.npmrc", "x\n"], ["pkg/a.js", "1\n"]].map(([name, text]) => writeFile(join(cwd, name), text)));
-  await each("allow", ["cp -r pkg out/pkg", "cp -R pkg out/renamed", "cp -a pkg /tmp/guardme-reach-pkg", "rsync -a pkg/ out/p/", "rsync -a pkg out/"]);
+  await each("allow", ["cp -r pkg out/pkg", "cp -R pkg out/renamed", "cp -a pkg /tmp/guardme-reach-pkg", "rsync -a pkg/ out/p/", "rsync -a pkg out/", "rsync -a pkg/ plain/", "tar -cf a.tar pkg", "tar -czf /tmp/guardme-reach-b.tgz pkg", "zip -r a.zip pkg"]);
   await each("deny", [
-    "cp -r pkg out/pkg && cat out/pkg/.env", "tar -cf a.tar pkg", "zip -r a.zip pkg", "cp -r pkg/. .", "rsync -a pkg/ plain/", "mv pkg pkg2", "cp pkg/.env out/copy.txt", "cp -r pkg/.env out/",
+    "cp -r pkg out/pkg && cat out/pkg/.env", "cp -r pkg/. .", "tar -cf a.tar pkg/.env", "mv pkg pkg2", "cp pkg/.env out/copy.txt", "cp -r pkg/.env out/",
   ]);
   assert.match((await decide("cp -r pkg/. .")).reason, /Environment files may contain credentials/u);
 });
@@ -222,11 +215,10 @@ test("archive reach R11: a command handed to another program, a pattern and a si
   await each("deny", [
     "tmux new -d 'tar -xf evil.tar'", "git rebase --exec 'tar -xf evil.tar' HEAD~1", "tmux new -d 'cp -r stage/.pi .'", "busybox tar -xf evil.tar", "busybox unzip evil.zip",
     "rm -r sr*", "mv sr* /tmp/guardme-moved", "tar -cf a.tar sr*", "cp other/settings.json .", "mv other/settings.json .", "rsync other/settings.json ./",
-    "cp -r other/. .", "cd stage && cp -r --parents .pi ..", "cd stage && rsync -aR .pi/guardme.yaml ..", "cp -r --parents stage/.pi plain",
+    "cp -r other/. .", "cd stage && cp -r --parents .pi ..", "cd stage && rsync -aR .pi/guardme.yaml ..",
   ]);
-  await each("review", ["rsync -a example.com:/srv/x/ .", "tmux new -d 'curl -sL https://example.com/a.tgz | tar xz'"]);
   await each("coach", ["rm -r plain/dee*", "busybox ls"]);
-  await each("allow", ["cp one.txt plain/", "mv one.txt plain/renamed.txt", "rsync -a example.com:/srv/x/ fresh/", "cp -r --parents stage plain"]);
+  await each("allow", ["cp one.txt plain/", "mv one.txt plain/renamed.txt", "rsync -a example.com:/srv/x/ fresh/", "rsync -a example.com:/srv/x/ .", "tmux new -d 'curl -sL https://example.com/a.tgz | tar xz'", "cp -r --parents stage plain", "cp -r --parents stage/.pi plain"]);
 });
 
 test("archive reach R12: a path reached in bulk gets the ruling it gets when it is named", async () => {

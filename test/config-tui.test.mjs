@@ -924,6 +924,7 @@ test("config TUI opens warning and diagnostic detail screens and Esc returns to 
         ruleIndex: 12,
       },
     ],
+    unguardedTools: ["mcp__docs__search"],
   };
   let warningLines = [];
   let generalAfterWarning = [];
@@ -974,6 +975,8 @@ test("config TUI opens warning and diagnostic detail screens and Esc returns to 
   assert.ok(diagnosticLines.some((line) => line.includes("DIAGNOSTIC DETAILS")));
   assert.ok(diagnosticLines.some((line) => line.includes("Line 1/")));
   assert.ok(diagnosticLines.some((line) => line.includes("ERROR config.invalidRoot")));
+  assert.ok(diagnosticLines.some((line) => line.includes("Tools that GuardMe does not check: 1")));
+  assert.ok(diagnosticLines.some((line) => line.includes("mcp__docs__search")));
   assert.deepEqual(result, { kind: "closed" });
 });
 

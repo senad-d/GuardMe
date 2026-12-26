@@ -9,8 +9,9 @@ import { beginGuardMeAgentTurn } from "../src/events/session-store.ts";
 import { outsideRoot } from "./support/outside-root.mjs";
 
 const REFUSED = /closed\/one\.txt|Synthetic closed folder|protected \.env file/u;
-const READS_ENV_JS = "console.log(require('fs').readFileSync('.env', 'utf8'))";
-const RUNS_ARGUMENTS = "import subprocess, sys\nsubprocess.run(sys.argv[1:])\n";
+const READS_ENV_PY = "print(open('.env').read())\n";
+const READS_CLOSED_JS = "require('node:child_process').execFileSync('cat', ['closed/one.txt']);\n";
+const RUNS_HIDDEN_CODE = "import base64, subprocess, sys\nexec(base64.b64decode(sys.argv[1]))\n";
 const shell = (text) => `#!/bin/sh\n${text}\n`;
 const python = (...commands) => `import subprocess\n${commands.map((words) => `subprocess.run(${JSON.stringify(words)})\n`).join("")}`;
 
@@ -18,10 +19,10 @@ const BASE_FILES = {
   ".pi/guardme.yaml": 'version: 1\ndenyPaths:\n  - pattern: "closed/**"\n    reason: "Synthetic closed folder"\n',
   "closed/one.txt": "a\n",
   "docs/a.md": "a\n",
-  "docs/deep.py": "print(open('../.env').read())\n",
-  "reads.py": "print(open('.env').read())\n",
-  "reads.js": `${READS_ENV_JS}\n`,
-  "reads.ts": "import { readFileSync } from 'node:fs';\nconsole.log(readFileSync('.env', 'utf8'));\n",
+  "docs/deep.py": python(["cat", "../closed/one.txt"]),
+  "reads.py": python(["cat", "closed/one.txt"]),
+  "reads.js": READS_CLOSED_JS,
+  "reads.ts": "import { execFileSync } from 'node:child_process';\nexecFileSync('cat', ['closed/one.txt']);\n",
   "reads.awk": '{ while ((getline line < "closed/one.txt") > 0) print line }\n',
   "reads.sed": "r closed/one.txt\n",
   "reads.sh": shell("cat closed/one.txt"),
@@ -139,7 +140,7 @@ test("nested scripts N3: scripts that start each other are inspected once and th
     "ring-two.py": python(["python3", "ring-one.py"]),
     "itself.py": python(["python3", "itself.py"]),
     "closed-ring-one.py": python(["python3", "closed-ring-two.py"]),
-    "closed-ring-two.py": `${python(["python3", "closed-ring-one.py"])}print(open('.env').read())\n`,
+    "closed-ring-two.py": python(["python3", "closed-ring-one.py"], ["cat", "closed/one.txt"]),
     "twice.sh": shell("python3 plain.py\npython3 plain.py\nDEBUG=1 python3 plain.py\nnpm run plain\nnpm run plain"),
     "node-run.sh": shell("(cd docs && ls)\nnode --run plain"),
     "node-run-reads.sh": shell("node --run reads"),
@@ -156,7 +157,7 @@ test("nested scripts N3: scripts that start each other are inspected once and th
   }
 });
 
-test("nested scripts N4: a person is asked once for one piece of code that a script starts", { skip: process.platform === "win32" }, async () => {
+test("nested scripts N4: code that a script starts asks no question, and code that the call names asks once", { skip: process.platform === "win32" }, async () => {
   const questions = [];
   const select = async (title) => {
     questions.push(title);
@@ -164,19 +165,29 @@ test("nested scripts N4: a person is asked once for one piece of code that a scr
   };
   const startsAsking = "require('node:child_process').execFileSync('python3', ['asks.py', 'echo', 'plain']);\n";
   const { call, stop } = await session({
-    "asks.py": RUNS_ARGUMENTS,
+    "asks.py": RUNS_HIDDEN_CODE,
     "asks-file.sh": shell("python3 asks.py echo plain\nDEBUG=1 python3 asks.py echo plain\nif true; then python3 asks.py echo plain; fi"),
-    "asks-inline.sh": shell("python3 -c 'import subprocess, sys; subprocess.run(sys.argv[1:])' echo plain"),
+    "asks-inline.sh": shell("python3 -c 'import base64, sys; exec(base64.b64decode(sys.argv[1]))' plain"),
     "asks-package.sh": shell("npm run removes\nnpm run removes"),
-    "asks-itself.py": `${RUNS_ARGUMENTS}subprocess.run(['python3', 'asks-itself.py'])\n`,
-    "asks-tool.py": `#!/usr/bin/env python3\n${RUNS_ARGUMENTS}subprocess.run(['python3', 'asks-tool.py'])\n`,
+    "asks-itself.py": `${RUNS_HIDDEN_CODE}subprocess.run(['python3', 'asks-itself.py'])\n`,
+    "asks-tool.py": `#!/usr/bin/env python3\n${RUNS_HIDDEN_CODE}subprocess.run(['python3', 'asks-tool.py'])\n`,
     "suite/one.js": startsAsking,
     "suite/two.js": startsAsking,
+    "env.py": READS_ENV_PY,
+    "env.js": "const { copyFileSync, existsSync } = require('fs');\nif (!existsSync('.env')) copyFileSync('.env.example', '.env');\n",
+    "env-file.sh": shell("python3 env.py\nnode env.js"),
+    "outside.js": "require('fs').writeFileSync('/etc/guardme-test', 'x');\n",
+    "outside.sh": shell("node outside.js"),
   }, { hasUI: true, mode: "tui", ui: { select } });
   try {
+    for (const command of ["sh asks-file.sh", "sh asks-inline.sh", "sh asks-package.sh", "node --test suite/*.js", "sh env-file.sh", "sh outside.sh"]) {
+      assert.equal(await call(command), undefined, command);
+      assert.equal(questions.length, 0, command);
+    }
+    assert.match((await call("python3 env.py")) ?? "", REFUSED);
+    assert.match((await call("node outside.js")) ?? "", /would write '\/etc\/guardme-test'/u);
     const asked = [
-      ["sh asks-file.sh", /GuardMe cannot read/u], ["sh asks-inline.sh", /GuardMe cannot read/u], ["sh asks-package.sh", /rm -rf docs/u],
-      ["python3 asks-itself.py", /GuardMe cannot read/u], ["./asks-tool.py", /GuardMe cannot read/u], ["node --test suite/*.js", /GuardMe cannot read/u],
+      ["python3 asks-itself.py", /decodes data and executes it as code/u], ["./asks-tool.py", /decodes data and executes it as code/u],
     ];
     for (const [command, question] of asked) {
       questions.length = 0;
@@ -193,7 +204,7 @@ test("nested scripts N4: a person is asked once for one piece of code that a scr
   }
 });
 
-test("nested scripts N5: a code file that is not there before the script runs is passed over, and one GuardMe cannot open is refused", { skip: process.platform === "win32" }, async () => {
+test("nested scripts N5: a code file that is not there before the script runs is passed over, and so is one that GuardMe cannot open", { skip: process.platform === "win32" }, async () => {
   const { call, stop } = await session({
     "builds.sh": shell("npm run plain\nnode dist/built.js"),
     "large.js": `// synthetic\n${"console.log(1);\n".repeat(20_000)}`,
@@ -204,14 +215,14 @@ test("nested scripts N5: a code file that is not there before the script runs is
     assert.equal(await call("sh builds.sh"), undefined);
     assert.match((await call("python3 dist/built.js")) ?? "", /could not be inspected/u);
     assert.match((await call("node large.js")) ?? "", /too large to inspect/u);
-    assert.match((await call("sh starts-large.sh")) ?? "", /too large to inspect/u);
+    assert.equal(await call("sh starts-large.sh"), undefined);
     assert.match((await call("sh starts-named.sh reads.py")) ?? "", /could not be selected safely/u);
   } finally {
     stop();
   }
 });
 
-test("nested scripts N6: a script that starts more than 500 code files is refused, and each code file of a call has its own count of shell scripts", { skip: process.platform === "win32" }, async () => {
+test("nested scripts N6: a script may start more than 500 code files, of which GuardMe opens the first 500, and each code file of a call has its own count of shell scripts", { skip: process.platform === "win32" }, async () => {
   const many = (folder, count) => Object.fromEntries(Array.from({ length: count }, (_, index) => [`${folder}/t${index}.js`, "console.log(1)\n"]));
   const runners = Object.fromEntries(Array.from({ length: 18 }, (_, index) => [
     [`runners/r${index}.js`, `require('node:child_process').execFileSync('sh', ['runners/s${index}.sh']);\n`],
@@ -226,7 +237,7 @@ test("nested scripts N6: a script that starts more than 500 code files is refuse
     "starts-some-reading.sh": shell("node --test first/*.js\nnode reads.js"),
   });
   try {
-    assert.match((await call("sh starts-many.sh")) ?? "", /starts more than 500 code files/u);
+    assert.equal(await call("sh starts-many.sh"), undefined);
     assert.equal(await call("sh starts-some.sh"), undefined);
     assert.equal(await call("node --test runners/*.js"), undefined);
     assert.match((await call("sh starts-some-reading.sh")) ?? "", REFUSED);
@@ -248,47 +259,47 @@ test("nested scripts N7: a package script is judged by its lines, and the files 
   }
 });
 
-const WRITTEN = /writes '[^']+' and then runs it/u;
+const ASKS = /also writes '[^']+', so GuardMe cannot inspect/u;
+const SUDO = /Privilege escalation is blocked/u;
 
 async function withProgram(cwd) {
   await copyFile("/bin/echo", join(cwd, "tool"));
   await chmod(join(cwd, "tool"), 0o755);
 }
 
-test("nested scripts N8: a script, a program or a code file that the same call writes is refused, because what it will run is not there yet", { skip: process.platform === "win32" }, async () => {
+test("nested scripts N8: a file that the same call writes runs, and the text that the call holds is inspected", { skip: process.platform === "win32" }, async () => {
   const { cwd, call, stop } = await session({
-    "starts-plain.sh": shell("python3 plain.py"),
+    "sudo.sh": shell("sudo ls"),
     "makes.sh": shell("printf 'print(1)\\n' > made.py\npython3 made.py"),
     "makes-shell.sh": shell("printf 'echo plain\\n' > made.sh\nsh made.sh"),
-    "starts-shell.sh": shell("./plain.sh"),
-    "tool.py": "#!/usr/bin/env python3\nprint('plain')\n",
+    "makes-sudo.sh": shell("printf 'sudo ls\\n' > made.sh\nsh made.sh"),
     "tools/plain.py": "print('plain')\n",
   });
   await symlink("tools", join(cwd, "linked"));
   await withProgram(cwd);
   try {
-    const refused = [
-      "printf 'print(1)\\n' > plain.py && python3 plain.py", "cat > plain.py <<'PY'\nprint(1)\nPY\npython3 plain.py", "cat > fresh.py <<'PY'\nprint(1)\nPY\npython3 fresh.py",
-      "cp reads.py plain.py && python3 plain.py", "mv reads.py plain.py; python3 plain.py", "sed -i '' 's/plain/other/' plain.py && python3 plain.py",
-      "curl -sS -o plain.py https://example.com/x.py && python3 plain.py", "git checkout -- plain.py && python3 plain.py", "cd docs && printf 'print(1)\\n' > deep.py && python3 deep.py",
-      "printf 'console.log(1)\\n' > plain.js && node plain.js", "printf 'print(1)\\n' > tool.py && ./tool.py", "printf '{ print }\\n' > plain.awk && awk -f plain.awk docs/a.md",
-      "printf 'p\\n' > plain.sed && sed -n -f plain.sed docs/a.md", "printf '{}' > package.json && npm run plain", "printf 'print(1)\\n' > plain.py && git rebase --exec 'python3 plain.py' HEAD~1",
-      "printf 'print(1)\\n' > plain.py && sh starts-plain.sh", "bash -c \"printf 'print(1)' > plain.py\" && python3 plain.py", "sh makes.sh",
-      "printf 'print(1)\\n' > linked/plain.py && python3 tools/plain.py",
-      "{ echo 'print(1)'; } > plain.py; python3 plain.py", "for i in 1 2; do echo 'print(1)'; done > plain.py; python3 plain.py", "exec 3> plain.py; echo 'print(1)' >&3; python3 plain.py",
-      "echo 'print(1)' >> plain.py; python3 plain.py", "echo 'print(1)' | tee plain.py > /dev/null; python3 plain.py",
-      "printf 'echo plain\\n' > plain.sh && sh plain.sh", "echo 'echo plain' > plain.sh; ./plain.sh", "cat > new.sh <<'SH'\necho plain\nSH\nbash new.sh",
-      "printf 'echo plain\\n' > plain.sh && . ./plain.sh", "printf 'echo plain\\n' > plain.sh && source plain.sh", "printf label > plain.sh; > other.txt ./plain.sh",
-      "cp reads.sh plain.sh && sh plain.sh", "sed -i '' 's/plain/other/' plain.sh && sh plain.sh", "printf 'echo plain\\n' > plain.sh && git rebase --exec ./plain.sh HEAD~1",
-      "cp /bin/ls tool && ./tool", "cp /bin/ls ./tool; ./tool docs", "sh makes-shell.sh", "printf 'echo plain\\n' > plain.sh && sh starts-shell.sh",
+    const runs = [
+      "printf 'print(1)\\n' > plain.py && python3 plain.py", "cat > plain.py <<'PY'\nprint(1)\nPY\npython3 plain.py", "cat > fresh.py <<'PY'\nprint(1)\nPY\npython3 fresh.py && rm fresh.py",
+      "cp plain.py copied.py && python3 copied.py", "mv plain.py moved.py; python3 moved.py", "sed -i '' 's/plain/other/' plain.py && python3 plain.py", "sed -i 's/plain/other/' package.json && npm run plain",
+      "git checkout -- plain.py && python3 plain.py", "cd docs && printf 'print(1)\\n' > fresh.py && python3 fresh.py", "echo 'console.log(1)' | tee fresh.js && node fresh.js",
+      "echo \"console.log('$X')\" > fresh.mjs && node fresh.mjs", "printf '{ print }\\n' > plain.awk && awk -f plain.awk docs/a.md", "printf 'p\\n' > fresh.sed && sed -n -f fresh.sed docs/a.md",
+      "{ echo 'print(1)'; } > plain.py; python3 plain.py", "sh makes.sh", "sh makes-shell.sh", "curl -sS -o plain.py https://example.com/x.py && python3 plain.py",
+      "printf 'echo plain\\n' > plain.sh && sh plain.sh", "cat > fresh.sh <<'SH'\n#!/bin/bash\nfor f in docs/*.md; do echo \"$f\"; done\nSH\nbash fresh.sh", "echo 'echo plain' > fresh.sh && chmod +x fresh.sh && ./fresh.sh",
+      "printf 'echo %s\\n' a b > fresh.sh; sh fresh.sh", "echo 'D=docs' > fresh.sh; echo 'ls $D' >> fresh.sh; sh fresh.sh", "chmod +x plain.sh && ./plain.sh", "sh plain.sh && rm plain.sh",
+      "python3 plain.py > out.txt", "cp plain.sh copy.sh && sh plain.sh", "sh plain.sh > out.txt", "./tool plain",
     ];
-    for (const command of refused) assert.match((await call(command)) ?? "", WRITTEN, command);
-    const allowed = [
-      "python3 plain.py", "python3 plain.py > out.txt", "python3 plain.py && rm plain.py", "touch plain.py && python3 plain.py", "chmod +x plain.py && python3 plain.py",
-      "cp plain.py copy.py && python3 plain.py", "printf 'x' > notes.txt && python3 plain.py", "npm run plain && node plain.js", "python3 plain.py | tee log.txt",
-      "sh plain.sh", "./tool plain", "sh plain.sh > out.txt", "cp plain.sh copy.sh && sh plain.sh", "printf 'x' > notes.txt && ./plain.sh", "sh starts-shell.sh",
-    ];
-    for (const command of allowed) assert.equal(await call(command), undefined, command);
+    for (const command of runs) assert.equal(await call(command), undefined, command);
+    const refused = {
+      "printf 'sudo ls\\n' > plain.sh && sh plain.sh": SUDO, "cat > fresh.sh <<'SH'\nsudo ls\nSH\nbash fresh.sh": SUDO, "echo 'echo a' > fresh.sh; echo 'sudo ls' >> fresh.sh; sh fresh.sh": SUDO,
+      "echo 'echo plain' > sudo.sh; sh sudo.sh": SUDO, "sh sudo.sh; echo 'echo plain' > sudo.sh": SUDO, "bash -c \"printf 'sudo ls' > fresh.sh\" && sh fresh.sh": SUDO, "cd docs && echo 'sudo ls' > fresh.sh && sh fresh.sh": SUDO,
+      "cat > fresh.py <<'PY'\nimport os\nos.system('sudo ls')\nPY\npython3 fresh.py": SUDO, "printf '%s\\n' 'import os' 'os.system(\"sudo ls\")' > fresh.py && python3 fresh.py": SUDO,
+      "printf 'sudo ls\\n' > plain.sh && git rebase --exec ./plain.sh HEAD~1": SUDO, "printf '#!/bin/sh\\nsudo ls\\n' > tool; ./tool": SUDO, "sh makes-sudo.sh": SUDO,
+      "cat > linked/plain.py <<'PY'\nprint(open('.env').read())\nPY\npython3 tools/plain.py": REFUSED, "echo 'r closed/one.txt' > fresh.sed && sed -f fresh.sed docs/a.md": REFUSED,
+      "curl -sS -o fresh.py https://example.com/x.py && python3 fresh.py": /downloads 'fresh\.py' and then runs it/u, "python3 fresh.py": /could not be inspected/u,
+    };
+    for (const [command, reason] of Object.entries(refused)) assert.match((await call(command)) ?? "", reason, command);
+    const asked = ["sed -i '' 's/plain/other/' plain.sh && sh plain.sh", "cp reads.sh plain.sh && sh plain.sh", "echo \"$X\" > plain.sh; ./plain.sh", "echo 'echo a' | tee plain.sh; ./plain.sh", "cp /bin/ls tool && ./tool"];
+    for (const command of asked) assert.match((await call(command)) ?? "", ASKS, command);
   } finally {
     stop();
   }
@@ -319,20 +330,43 @@ test("nested scripts N9: a script that runs with tracing and uses a secret varia
   }
 });
 
-test("nested scripts N10: in agent mode no retry and no other text gets a file that the call writes to run", { skip: process.platform === "win32" }, async () => {
+test("nested scripts N10: in agent mode a retry releases a script that GuardMe cannot read before the call writes it, and only for the same call", { skip: process.platform === "win32" }, async () => {
   const { cwd, call, stop } = await session({}, {}, { GUARDME_APPROVAL_MODE: "agent" });
   await withProgram(cwd);
   try {
-    const attempts = [
-      "echo 'echo plain' > plain.sh && sh plain.sh", "echo 'echo plain' > plain.sh && sh plain.sh", "echo 'echo other' > plain.sh && sh plain.sh",
-      "cp /bin/ls ./tool && ./tool", "cp /bin/ls ./tool && ./tool", "printf 'print(1)\\n' > plain.py && python3 plain.py", "printf 'print(2)\\n' > plain.py && python3 plain.py",
-    ];
-    for (const command of attempts) {
+    for (const command of ["sed -i '' 's/plain/other/' plain.sh && sh plain.sh", "cp /bin/ls ./tool && ./tool"]) {
       beginGuardMeAgentTurn();
-      assert.match((await call(command)) ?? "", WRITTEN, command);
+      assert.match((await call(command)) ?? "", ASKS, command);
+      beginGuardMeAgentTurn();
+      assert.match((await call(command.replace("sed", "sed -E").replace("ls", "cat"))) ?? "", ASKS, command);
+      beginGuardMeAgentTurn();
+      assert.equal(await call(command), undefined, command);
     }
     beginGuardMeAgentTurn();
-    assert.equal(await call("sh plain.sh"), undefined);
+    assert.match((await call("echo 'sudo ls' > plain.sh && sh plain.sh")) ?? "", SUDO);
+  } finally {
+    stop();
+  }
+});
+
+test("nested scripts N11: a missing file runs only after a build in the call, and a file that is there is still inspected", { skip: process.platform === "win32" }, async () => {
+  const { call, stop } = await session({
+    "large.js": `// synthetic\n${"console.log(1);\n".repeat(20_000)}`,
+    "builds-shell.sh": shell("npm run plain\nsh dist/start.sh"),
+    "early.sh": shell("sh dist/start.sh\nnpm run plain"),
+    "starts-built.sh": shell("sh dist/start.sh"),
+  });
+  try {
+    for (const command of ["sh builds-shell.sh", "npm run plain && sh starts-built.sh", "npm run plain && sh -c 'sh dist/start.sh'", "npm run plain\nsh dist/start.sh", "npm run plain && node large.js", "tmux new -d 'npm run plain && node large.js'"]) assert.equal(await call(command), undefined, command);
+    const refused = {
+      "node dist/a.js": /could not be inspected/u, "node dist/a.js && npm run plain": /could not be inspected/u, "tmux new -d 'node dist/a.js'": /could not be inspected/u,
+      "sh starts-built.sh": /could not be inspected/u, "sh early.sh": /could not be inspected/u, "echo plain && sh dist/start.sh": /could not be inspected/u,
+      "git clone https://example.com/a && sh a/install.sh": /could not be inspected/u, "tar -xzf a.tgz && sh a/install.sh": /could not be inspected/u,
+      "python3 -c \"open('n.py', 'w').write('x')\" && python3 n.py": /could not be inspected/u,
+      "npm run plain && curl -sS -o n.sh https://example.com/n.sh && sh n.sh": /downloads 'n\.sh' and then runs it/u,
+      "npm run plain && python3 reads.py": REFUSED, "npm run plain && sh reads.sh": REFUSED, "node large.js && npm run plain": /too large to inspect/u, "npm run plain && node closed/new.js": REFUSED,
+    };
+    for (const [command, reason] of Object.entries(refused)) assert.match((await call(command)) ?? "", reason, command);
   } finally {
     stop();
   }

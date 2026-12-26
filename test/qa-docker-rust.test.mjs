@@ -145,8 +145,8 @@ test("G6: outside-project refusals name the blocked path", async () => {
   const cwd = outsideRoot("guardme-qa-g6-");
   const other = outsideRoot("guardme-qa-g6-other-");
   const list = await shell("ls $UNSET_DIR/rust", cwd);
-  assert.equal(list.outcome, "deny");
-  assert.match(list.reason, /Outside-project list .*Blocked path: '\$UNSET_DIR\/rust'/);
+  assert.equal(list.outcome, "coach");
+  assert.match(list.reason, /cannot tell which path .*Blocked path: '\$UNSET_DIR\/rust' \(list\)/);
   const write = await evaluate("write", { path: join(other, "x.txt"), content: "x" }, cwd);
   assert.equal(write.outcome, "deny");
   assert.match(write.reason, /Outside-project write .*Blocked path: /);

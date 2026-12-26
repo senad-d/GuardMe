@@ -1,5 +1,5 @@
 ---
-"@senad-d/guardme": patch
+"@senad-d/guardme": minor
 ---
 
 GuardMe hides the secret values of the project's env files in what a tool returns.

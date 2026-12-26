@@ -2,8 +2,6 @@ export interface SedScriptEffects {
   readonly reads: readonly string[];
   readonly writes: readonly string[];
   readonly commands: readonly string[];
-  readonly runsInput: boolean;
-  readonly unknown: boolean;
 }
 
 export interface SedWord {
@@ -18,12 +16,10 @@ export interface SedCall extends SedScriptEffects {
   readonly sandbox: boolean;
 }
 
-export const SED_RUNS_INPUT_REASON = "This sed script runs its input as a command (the 'e' command without a command of its own, or the 'e' flag of 's').";
-export const SED_UNKNOWN_REASON = "GuardMe cannot read this sed script to its end, so it cannot tell which files it writes or which commands it runs.";
-
 const FIRST_VALUE = 0xe000;
 const LAST_VALUE = 0xf8ff;
-const isValue = (character: string | undefined): boolean => character !== undefined && character.charCodeAt(0) >= FIRST_VALUE && character.charCodeAt(0) <= LAST_VALUE;
+const valueCode = (character: string | undefined): number => character?.codePointAt(0) ?? 0;
+const isValue = (character: string | undefined): boolean => valueCode(character) >= FIRST_VALUE && valueCode(character) <= LAST_VALUE;
 
 const NO_ARGUMENT = new Set(["=", "d", "D", "g", "G", "h", "H", "n", "N", "p", "P", "x", "z", "F"]);
 const NUMBER_ARGUMENT = new Set(["q", "Q", "l", "L"]);
@@ -41,7 +37,6 @@ class SedReader {
   private readonly reads: string[] = [];
   private readonly writes: string[] = [];
   private readonly commands: string[] = [];
-  private runsInput = false;
   private readonly text: string;
   private readonly values: readonly string[];
 
@@ -51,13 +46,13 @@ class SedReader {
   }
 
   read(): SedScriptEffects {
-    const complete = this.script() && this.depth === 0;
+    this.script();
     const unique = (names: readonly string[]) => [...new Set(names.map((name) => this.restore(name)))];
-    return { reads: unique(this.reads), writes: unique(this.writes), commands: unique(this.commands), runsInput: this.runsInput, unknown: !complete };
+    return { reads: unique(this.reads), writes: unique(this.writes), commands: unique(this.commands) };
   }
 
   private restore(text: string): string {
-    return [...text].map((character) => isValue(character) ? this.values[character.charCodeAt(0) - FIRST_VALUE] ?? character : character).join("");
+    return [...text].map((character) => isValue(character) ? this.values[valueCode(character) - FIRST_VALUE] ?? character : character).join("");
   }
 
   private script(): boolean {
@@ -101,15 +96,11 @@ class SedReader {
     if (NO_ARGUMENT.has(name)) return this.ends();
     if (NUMBER_ARGUMENT.has(name)) {
       this.skip(/[ \t]/u);
-      this.skip(/[0-9]/u);
+      this.skip(/\d/u);
       return this.ends();
     }
     if (TEXT_ARGUMENT.has(name)) return this.textArgument();
-    if (name === ":" || LABEL_ARGUMENT.has(name)) {
-      this.skip(/[^;\n}]/u);
-      return true;
-    }
-    if (name === "v") {
+    if (name === ":" || name === "v" || LABEL_ARGUMENT.has(name)) {
       this.skip(/[^;\n}]/u);
       return true;
     }
@@ -117,8 +108,7 @@ class SedReader {
     if (name === "e") {
       this.skip(/[ \t]/u);
       const command = this.restOfLine().trim();
-      if (command === "") this.runsInput = true;
-      else this.commands.push(command);
+      if (command !== "") this.commands.push(command);
       return true;
     }
     if (name === "s") return this.substitute();
@@ -163,9 +153,9 @@ class SedReader {
 
   private address(second: boolean): "found" | "none" | "bad" {
     const character = this.text[this.at] ?? "";
-    if (/[0-9]/u.test(character) || isValue(character) || (second && (character === "+" || character === "~"))) {
+    if (/\d/u.test(character) || isValue(character) || (second && (character === "+" || character === "~"))) {
       this.at += 1;
-      while (/[0-9~]/u.test(this.text[this.at] ?? "") || isValue(this.text[this.at])) this.at += 1;
+      while (/[\d~]/u.test(this.text[this.at] ?? "") || isValue(this.text[this.at])) this.at += 1;
       return "found";
     }
     if (character === "$") {
@@ -204,16 +194,15 @@ class SedReader {
     let index = this.at + 1;
     if (this.text[index] === "^") index += 1;
     if (this.text[index] === "]") index += 1;
-    for (; index < this.text.length; index += 1) {
+    while (index < this.text.length) {
       const character = this.text[index];
       if (character === "\n") return undefined;
+      if (character === "]") return index;
       if (character === "[" && /[:.=]/u.test(this.text[index + 1] ?? "")) {
         const close = this.text.indexOf(`${this.text[index + 1]}]`, index + 2);
         if (close < 0) return undefined;
-        index = close + 1;
-      } else if (character === "]") {
-        return index;
-      }
+        index = close + 2;
+      } else index += 1;
     }
     return undefined;
   }
@@ -225,10 +214,7 @@ class SedReader {
     if (!this.delimited(delimiter, true) || !this.delimited(delimiter, false)) return false;
     for (;;) {
       const flag = this.text[this.at] ?? "";
-      if (/[gpiImM0-9]/u.test(flag)) {
-        this.at += 1;
-      } else if (flag === "e") {
-        this.runsInput = true;
+      if (/[gpiImM0-9e]/u.test(flag)) {
         this.at += 1;
       } else if (flag === "w") {
         this.at += 1;
@@ -271,44 +257,56 @@ function sedArguments(args: readonly SedWord[]): SedArguments {
   for (let index = 0; index < args.length; index += 1) {
     const word = args[index] as SedWord;
     const arg = word.value;
-    const next = args[index + 1];
     if (arg === "--") {
       operands.push(...args.slice(index + 1));
       break;
     }
-    if (arg === "--sandbox") sandbox = true;
-    if (arg === "--expression" || arg === "--file") {
-      if (next && arg === "--file") files.push(next.value);
-      else if (next) scripts.push(next);
-      given = true;
-      index += 1;
-    } else if (arg.startsWith("--expression=")) {
-      scripts.push({ value: arg.slice("--expression=".length), dynamic: word.dynamic });
-      given = true;
-    } else if (arg.startsWith("--file=")) {
-      files.push(arg.slice("--file=".length));
-      given = true;
-    } else if (SCRIPT_OPTIONS_WITH_VALUE.has(arg)) {
-      index += 1;
-    } else if (arg === "-" || !arg.startsWith("-")) {
+    if (arg === "-" || !arg.startsWith("-")) {
       operands.push(word);
-    } else if (!arg.startsWith("--")) {
-      const [prefix = "", option] = /^-[A-Za-z]*?([efi])/u.exec(arg) ?? [];
-      const attached = arg.slice(prefix.length);
-      if (option === "i") {
-        if (attached === "" && next && !next.dynamic && (next.value === "" || BACKUP_SUFFIX.test(next.value))) index += 1;
-      } else if (option) {
-        const value = attached === "" ? next : { value: attached, dynamic: word.dynamic };
-        if (attached === "") index += 1;
-        if (value && option === "f") files.push(value.value);
-        else if (value) scripts.push(value);
-        given = true;
-      }
+      continue;
     }
+    sandbox ||= arg === "--sandbox";
+    const parsed = readSedOption(word, args[index + 1]);
+    index += parsed.consumesNext ? 1 : 0;
+    given = recordSedOption(parsed, files, scripts) || given;
   }
   if (!given && operands[0]) scripts.push(operands[0]);
   const inputs = operands.slice(given ? 0 : 1).map(({ value }) => value).filter((value) => value !== "-");
   return { scripts, files, inputs, sandbox };
+}
+
+interface SedOption {
+  readonly kind: "file" | "expression" | "other";
+  readonly word?: SedWord;
+  readonly consumesNext?: boolean;
+}
+
+function recordSedOption(option: SedOption, files: string[], scripts: SedWord[]): boolean {
+  if (option.kind === "other") return false;
+  if (option.word === undefined) return true;
+  if (option.kind === "file") files.push(option.word.value);
+  else scripts.push(option.word);
+  return true;
+}
+
+function readSedOption(word: SedWord, next: SedWord | undefined): SedOption {
+  const arg = word.value;
+  if (SCRIPT_OPTIONS_WITH_VALUE.has(arg)) return { kind: "other", consumesNext: true };
+  if (!arg.startsWith("--")) return readShortSedOption(word, next);
+  const equals = arg.indexOf("=");
+  const name = equals < 0 ? arg : arg.slice(0, equals);
+  if (name !== "--expression" && name !== "--file") return { kind: "other" };
+  const kind = name === "--file" ? "file" : "expression";
+  return equals < 0 ? { kind, word: next, consumesNext: true } : { kind, word: { ...word, value: arg.slice(equals + 1) } };
+}
+
+function readShortSedOption(word: SedWord, next: SedWord | undefined): SedOption {
+  const [prefix = "", option] = /^-[A-Za-z]*?([efi])/u.exec(word.value) ?? [];
+  if (option === undefined) return { kind: "other" };
+  const attached = word.value.slice(prefix.length);
+  if (option === "i") return { kind: "other", consumesNext: attached === "" && next?.dynamic === false && (next.value === "" || BACKUP_SUFFIX.test(next.value)) };
+  const kind = option === "f" ? "file" : "expression";
+  return attached === "" ? { kind, word: next, consumesNext: true } : { kind, word: { value: attached, dynamic: word.dynamic } };
 }
 
 export function sedInvocation(args: readonly string[]): { readonly scripts: readonly string[]; readonly files: readonly string[]; readonly sandbox: boolean } {
@@ -316,7 +314,7 @@ export function sedInvocation(args: readonly string[]): { readonly scripts: read
   return { scripts: scripts.map(({ value }) => value), files, sandbox };
 }
 
-const NO_EFFECTS: SedScriptEffects = { reads: [], writes: [], commands: [], runsInput: false, unknown: false };
+const NO_EFFECTS: SedScriptEffects = { reads: [], writes: [], commands: [] };
 
 export function readSedCall(args: readonly SedWord[]): SedCall {
   const { scripts, files, inputs, sandbox } = sedArguments(args);
@@ -325,23 +323,30 @@ export function readSedCall(args: readonly SedWord[]): SedCall {
   const read = (assumed: boolean) => {
     const values: string[] = [];
     const text = scripts.map((script, index) => {
-      const parts = !script.dynamic ? [script.value] : spelled[index] ?? (assumed ? maskedText(script.value) : [script.value]);
-      return parts.map((part) => typeof part === "string" ? part : String.fromCharCode(FIRST_VALUE + values.push(part.value) - 1)).join("");
+      if (!script.dynamic) return script.value;
+      const parts = spelled[index] ?? (assumed ? maskedText(script.value) : [script.value]);
+      return parts.map((part) => maskSedPart(part, values)).join("");
     }).join("\n");
-    return values.length > LAST_VALUE - FIRST_VALUE ? { ...NO_EFFECTS, unknown: true } : new SedReader(text, values).read();
+    return values.length > LAST_VALUE - FIRST_VALUE ? NO_EFFECTS : new SedReader(text, values).read();
   };
   const found = read(true);
   const plain = scripts.some(({ dynamic }, index) => dynamic && spelled[index] === undefined) ? read(false) : NO_EFFECTS;
   const both = (pick: (effects: SedScriptEffects) => readonly string[]) => [...new Set([...pick(found), ...pick(plain)])];
   return {
     reads: both(({ reads }) => reads), writes: both(({ writes }) => writes), commands: both(({ commands }) => commands),
-    runsInput: found.runsInput || plain.runsInput, unknown: found.unknown, inputs, files, sandbox,
+    inputs, files, sandbox,
   };
+}
+
+function maskSedPart(part: ScriptPart, values: string[]): string {
+  if (typeof part === "string") return part;
+  const code = FIRST_VALUE + values.push(part.value) - 1;
+  return code <= LAST_VALUE ? String.fromCodePoint(code) : "";
 }
 
 function valuesBySpelling({ value, raw }: SedWord): readonly ScriptPart[] | undefined {
   const parts = maskedFromRaw(raw);
-  return parts && parts.map((part) => typeof part === "string" ? part : part.value).join("") === value ? parts : undefined;
+  return parts?.map((part) => typeof part === "string" ? part : part.value).join("") === value ? parts : undefined;
 }
 
 type ScriptPart = string | { readonly value: string };
@@ -352,32 +357,37 @@ function valueEnd(text: string, start: number): number | undefined {
     return close < 0 ? text.length : close + 1;
   }
   const next = text[start + 1] ?? "";
-  if (next === "(" || next === "{") {
-    const [open, close] = next === "(" ? ["(", ")"] : ["{", "}"];
-    let depth = 0;
-    for (let index = start + 1; index < text.length; index += 1) {
-      if (text[index] === "\\") index += 1;
-      else if (text[index] === open) depth += 1;
-      else if (text[index] === close && (depth -= 1) === 0) return index + 1;
-    }
-    return text.length;
-  }
+  if (next === "(" || next === "{") return braceValueEnd(text, start + 1, next);
   if (/[A-Za-z_]/u.test(next)) return start + 1 + (/^\w+/u.exec(text.slice(start + 1))?.[0].length ?? 0);
-  return /[0-9@*#?!$-]/u.test(next) ? start + 2 : undefined;
+  return /[\d@*#?!$-]/u.test(next) ? start + 2 : undefined;
+}
+
+function braceValueEnd(text: string, start: number, open: "(" | "{"): number {
+  const close = open === "(" ? ")" : "}";
+  let depth = 1;
+  let index = start + 1;
+  while (index < text.length) {
+    const character = text[index];
+    index += character === "\\" ? 2 : 1;
+    if (character === open) depth += 1;
+    if (character === close && (depth -= 1) === 0) return index;
+  }
+  return text.length;
 }
 
 function maskedText(text: string): readonly ScriptPart[] {
   const parts: ScriptPart[] = [];
   let plain = "";
-  for (let index = 0; index < text.length; index += 1) {
+  let index = 0;
+  while (index < text.length) {
     const end = text[index] === "$" || text[index] === "`" ? valueEnd(text, index) : undefined;
     if (end === undefined) {
-      plain += text[index];
+      plain += text[index++];
       continue;
     }
     parts.push(plain, { value: text.slice(index, end) });
     plain = "";
-    index = end - 1;
+    index = end;
   }
   return [...parts, plain];
 }
@@ -387,34 +397,40 @@ function maskedFromRaw(raw: string | undefined): readonly ScriptPart[] | undefin
   const parts: ScriptPart[] = [];
   let plain = "";
   let quote: "'" | '"' | undefined;
-  for (let index = 0; index < raw.length; index += 1) {
-    const character = raw[index] ?? "";
-    if (quote === "'") {
-      if (character === "'") quote = undefined;
-      else plain += character;
-    } else if (character === "\\") {
-      const next = raw[index + 1] ?? "";
-      if (quote === '"' && !/[$`"\\\n]/u.test(next)) plain += character;
-      else {
-        if (next !== "\n") plain += next;
-        index += 1;
-      }
-    } else if (character === '"') {
-      quote = quote === '"' ? undefined : '"';
-    } else if (character === "'") {
-      quote = "'";
-    } else if (character === "$" && raw[index + 1] === "'" && quote === undefined) {
-      return undefined;
-    } else {
-      const end = character === "$" || character === "`" ? valueEnd(raw, index) : undefined;
-      if (end === undefined) {
-        plain += character;
-        continue;
-      }
-      parts.push(plain, { value: raw.slice(index, end) });
-      plain = "";
-      index = end - 1;
+  let index = 0;
+  while (index < raw.length) {
+    const start = index++;
+    const character = raw[start] ?? "";
+    const next = raw[index] ?? "";
+    const consumed = rawSedCharacter(character, next, quote);
+    if (consumed === "unsupported") return undefined;
+    if (consumed) {
+      quote = consumed.quote;
+      plain += consumed.text;
+      index += consumed.advance;
+      continue;
     }
+    const end = character === "$" || character === "`" ? valueEnd(raw, start) : undefined;
+    if (end === undefined) {
+      plain += character;
+      continue;
+    }
+    parts.push(plain, { value: raw.slice(start, end) });
+    plain = "";
+    index = end;
   }
   return quote === undefined ? [...parts, plain] : undefined;
+}
+
+type SedQuote = "'" | '"' | undefined;
+
+function rawSedCharacter(character: string, next: string, quote: SedQuote): { quote: SedQuote; text: string; advance: number } | "unsupported" | undefined {
+  if (quote === "'") return character === "'" ? { quote: undefined, text: "", advance: 0 } : { quote, text: character, advance: 0 };
+  if (character === "\\") {
+    if (quote === '"' && !/[$`"\\\n]/u.test(next)) return { quote, text: "\\", advance: 0 };
+    return { quote, text: next === "\n" ? "" : next, advance: 1 };
+  }
+  if (character === '"' || character === "'") return { quote: quote === character ? undefined : character, text: "", advance: 0 };
+  if (character === "$" && next === "'" && quote === undefined) return "unsupported";
+  return undefined;
 }

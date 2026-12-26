@@ -175,7 +175,9 @@ test("child invocations before code: R51 distinguish exec with no program from m
     'command exec -a label -- "$PROGRAM"', 'exec -z sample', "exec -a", "exec -- ''",
   ]) {
     const result = classifyShellCommand(command);
-    assert.equal(result.hardDenied, true, command);
+    assert.equal(result.hardDenied, false, command);
+    assert.equal(result.requiresUserDecision, true, command);
+    assert.equal(result.review?.mode, "once", command);
     assert.ok(result.inspectionError, command);
   }
 });

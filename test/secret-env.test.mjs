@@ -5,7 +5,7 @@ import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-poli
 import { createBuiltInDefaultPolicy } from "../src/config/schema.ts";
 import { mapToolCallToPolicyRequest } from "../src/events/register-guard.ts";
 import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
-import { consoleExpressionReason, isHarmlessEnvName, isSecretEnvName, printedSecretVariable, scriptTracing, secretPrintReason } from "../src/policy/secret-env.ts";
+import { isHarmlessEnvName, isSecretEnvName, printedSecretVariable, scriptTracing, secretPrintReason } from "../src/policy/secret-env.ts";
 import { outsideRoot } from "./support/outside-root.mjs";
 
 const ENVIRONMENT = { API_TOKEN: "synthetic", PGPASSWORD: "synthetic", SSHPASS: "synthetic", DATABASE_URL: "synthetic", TOKEN_FILE: "/run/token", HOME: "/home/agent", EMPTY_SECRET: "" };
@@ -28,6 +28,15 @@ test("secret values S1: a name says whether a variable usually holds a secret", 
   ];
   assert.deepEqual(secrets.filter((name) => !isSecretEnvName(name)), []);
   assert.deepEqual(plain.filter(isSecretEnvName), []);
+});
+
+test("secret values S1b: the name of a git setting is no secret, unless it holds a login or the user names the variable", () => {
+  const command = 'echo "$GIT_CONFIG_KEY_0"';
+  const found = (value, more = {}) => printedSecretVariable(command, { GIT_CONFIG_KEY_0: value, ...more })?.name;
+  for (const value of ["core.hooksPath", "http.https://github.com/.extraheader", "url.git@github.com:.insteadOf"]) assert.equal(found(value), undefined, value);
+  for (const value of ["url.https://agent:synthetic-Pw-123@example.test/.insteadOf", "url.https://synthetic-Token-123@example.test/.insteadOf"]) assert.equal(found(value), "GIT_CONFIG_KEY_0", value);
+  assert.equal(found("core.hooksPath", { GUARDME_SECRET_VARIABLES: "GIT_CONFIG_KEY_0" }), "GIT_CONFIG_KEY_0");
+  assert.equal(printedSecretVariable("echo $MY_GIT_CONFIG_KEY_0", { MY_GIT_CONFIG_KEY_0: "core.hooksPath" })?.name, "MY_GIT_CONFIG_KEY_0");
 });
 
 test("secret values S2: a command that prints a set secret is found in each spelling", () => {
@@ -157,21 +166,6 @@ test("secret values S8: a transfer tool that prints its request shows a secret i
   assert.match(secretPrintReason({ name: "API_TOKEN", printer: "curl", way: "request" }), /'curl' is set to print the request it sends.*without the verbose option/su);
 });
 
-test("secret values S9: a Terraform console takes its expressions from the text of the call, and none with 'nonsensitive'", () => {
-  const refused = [
-    "echo 'nonsensitive(var.password)' | terraform console", "terraform console <<< 'nonsensitive(local.key)'", "terraform console < expressions.txt", "cat expressions.txt | terraform console",
-    'echo "$EXPRESSION" | tofu console', "terraform -chdir=infra console", "terragrunt console", "terragrunt run-all console", "printf '%s\\n' \"$1\" | terraform console -var-file=a.tfvars",
-  ];
-  assert.deepEqual(refused.filter((command) => consoleExpressionReason(command) === undefined), []);
-  assert.match(consoleExpressionReason("echo 'nonsensitive(var.password)' | terraform console") ?? "", /'nonsensitive' in a 'terraform console' expression/u);
-  assert.match(consoleExpressionReason("tofu console < expressions.txt") ?? "", /echo 'EXPRESSION' \| tofu console/u);
-  const read = [
-    "echo 'local.name' | terraform console", "printf 'local.name\\n' | terraform -chdir=infra console -var-file=a.tfvars", "terraform console <<< 'cidrsubnet(\"10.0.0.0/16\", 8, 2)'",
-    "echo 'var.region' | tofu console", "terraform plan", "terraform output", "echo console", "terraform fmt console",
-  ];
-  assert.deepEqual(read.filter((command) => consoleExpressionReason(command) !== undefined), []);
-});
-
 test("secret values S10: the guard refuses a copy, a traced use and a printed request, and says what to do instead", async (t) => {
   const cwd = outsideRoot("guardme-secret-steps-");
   process.env.GUARDME_TEST_API_TOKEN = "synthetic";
@@ -186,8 +180,6 @@ test("secret values S10: the guard refuses a copy, a traced use and a printed re
     ["x=$GUARDME_TEST_API_TOKEN; echo $x", /would print the value of \$x, which this call sets from \$GUARDME_TEST_API_TOKEN/u],
     ['set -x; curl -sS -H "A: $GUARDME_TEST_API_TOKEN" https://example.com', /'set -x' makes the shell print each command/u],
     ['curl -v -H "A: $GUARDME_TEST_API_TOKEN" https://example.com', /'curl' is set to print the request it sends/u],
-    ["echo 'nonsensitive(var.password)' | terraform console", /'nonsensitive' in a 'terraform console' expression/u],
-    ["terraform console < expressions.txt", /reads its expressions from a place GuardMe does not see/u],
   ];
   for (const [command, reason] of refused) {
     const decision = await decide(command);

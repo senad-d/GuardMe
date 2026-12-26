@@ -1,4 +1,4 @@
-import { COMPOSE_VALUE_OPTIONS, DOCKER_VALUE_OPTIONS } from "./capabilities.ts";
+import { COMPOSE_VALUE_OPTIONS, DOCKER_VALUE_OPTIONS } from "./docker-call.ts";
 import { GIT_GLOBAL_VALUE_OPTIONS } from "./utility-access.ts";
 
 const TERRAGRUNT_NAMES = ["working-dir", "config", "source", "download-dir", "iam-role", "log-level", "parallelism", "queue-include-dir", "queue-exclude-dir"];

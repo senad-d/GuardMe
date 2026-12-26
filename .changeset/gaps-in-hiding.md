@@ -1,5 +1,5 @@
 ---
-"@senad-d/guardme": patch
+"@senad-d/guardme": minor
 ---
 
 GuardMe closes gaps in the hiding of secret values.

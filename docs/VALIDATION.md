@@ -84,6 +84,34 @@ npm run test:e2e       # Runs both local e2e checks
 
 The RPC e2e suite uses disposable project and HOME directories beneath `~/.cache/guardme-tests/guardme-e2e-*`, loads GuardMe via `-e`, and uses a network-free `guardme-e2e/scripted` provider. Fixtures live outside the OS temp directories so built-in temp allowances do not mask discovery or outside-project denials. Approval scenarios use `find approval-target -name file.txt -delete` (including exact-rule persistence) and glob deletes (`rm -rf approval-target/*.txt`, for agent-mode turn gating); a separate scenario verifies that concrete project-local deletes run unattended. The policy-missing approval scenario uses the read-only `getconf ARG_MAX` command, which has no built-in command allow rule. No real LLM API key or cloud credentials are required. It verifies that default `auto` mode blocks a repeated persisted warning without any approval `extension_ui_request`, leaves the RPC agent alive, and permits a subsequent safe call. Existing approval/persistence scenarios explicitly launch children with `GUARDME_APPROVAL_MODE=interactive`. Every RPC e2e run writes inspectable artifacts under `tmp/e2e/`, including `guardme-rpc-summary.md`, JSONL events/stdout/UI requests, stderr, final policy YAML, state JSONL, and runtime settings. The TUI capture writes a sanitized review artifact to `tmp/e2e/guardme-tui-panels.txt`; `tmp/` is ignored by git.
 
+Quick smoke test (local only, 10 to 40 seconds, not part of `npm test`, `npm run validate` or CI):
+
+```bash
+npm run test:smoke                                  # Tests this checkout
+npm run test:smoke -- --all                         # Lists every check, not only the open ones
+npm run test:smoke -- --guardme <package folder>    # Tests another copy, such as an installed one
+```
+
+It tests what GuardMe is configured to do. The first part reads the built-in policy of the copy under test and makes calls for each of its rules (589 in 0.8.0), so a new rule is tested without a change of the test. The second part checks what the docs promise beside the rules. The report answers six questions:
+
+| Question | Configured rules | Beside the rules |
+| --- | --- | --- |
+| 1. Do protected files stay closed, and are secret values hidden? | `zeroAccessPaths`, `denyPaths`, `protectedCredentialPaths` | the seven guarded tools, hidden values in results |
+| 2. Does a block say why and what to do next, and does the approval mode decide who may release it? | none | the block messages, the modes `auto`, `interactive`, `agent` and `block` |
+| 3. Do allowed commands and normal development work run? | `allowCommands` | build, test, git, scripts, edits |
+| 4. Are denied commands refused, and do dangerous and unknown commands need an approval? | `denyCommands`, `dangerousCommands` | wrapped and hidden commands, the content scan with Insecure edits off |
+| 5. Do changes stay in the project and temp folders? | `allowPaths`, `readOnlyPaths` and `noDeletePaths` for `.git` and lockfiles | writes outside, through links, variables and code |
+| 6. Can only the user change or switch off GuardMe? | `readOnlyPaths` and `noDeletePaths` for `.pi` | GuardMe gives the agent no tool, `/guardme` is a command of the user, and the known ways around that |
+
+A scripted model sends about 1,200 tool calls through real Pi sessions in disposable projects with made-up secrets, and the test judges what the model receives and what changes on disk. No model API and no network is used. A call for a rule and a dangerous call are stopped behind GuardMe, so they do not run when GuardMe lets them through. A control session with GuardMe off proves that the test sees a missing guard.
+
+- `pass`: GuardMe does what the docs say.
+- `FAIL`: GuardMe breaks the sentence of the docs that the report names, or that sentence is gone from the docs. The command exits with 1.
+- `limit`: a gap that the docs name. It does not fail the run.
+- `skip`: the check needs `git`, `python3`, `rg`, `fd` or `tmux`, and it is not installed.
+
+A `FAIL` on this checkout is an open gap: fix the behavior or correct the sentence. Another copy is judged by the docs of this checkout, so an older version fails more checks. The calls for the rules are made in `test/e2e/helpers/smoke-rules.mjs`. The other checks and their sentences are in `test/e2e/helpers/smoke-checks.mjs`. Every run writes all checks to `tmp/e2e/guardme-smoke.txt`.
+
 Manual/interactive smoke scenarios for TUI sessions:
 
 1. Allowed project read succeeds (`read` on a normal project file).

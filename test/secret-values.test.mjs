@@ -4,13 +4,14 @@ import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import test from "node:test";
 
-import { markEnvironmentListing, noteEnvironmentListing, takeEnvironmentListing, withCallFacts } from "../src/events/environment-listings.ts";
+import { noteEnvironmentListing, withCallFacts } from "../src/events/call-facts.ts";
+import { markEnvironmentListing, takeEnvironmentListing } from "../src/events/environment-listings.ts";
 import { evaluateGuardedToolCall } from "../src/events/register-guard.ts";
 import { startGuardMeSession, stopGuardMeSession } from "../src/events/register-lifecycle.ts";
 import { hideSecretValues, hideShownValues, registerRedaction } from "../src/events/register-redaction.ts";
 import { clearGuardMeSessionState, setGuardMeSessionState } from "../src/events/session-store.ts";
 import { envFilesOf, MAX_ENV_FILE_BYTES, MAX_ENV_FILES, projectFileValues } from "../src/policy/secret-files.ts";
-import { envFileTexts, envFileValues, hiddenMarker, hiddenValues, hideValues } from "../src/policy/secret-values.ts";
+import { envFileTexts, envFileValues, hiddenMarker, hiddenValues, hideValues, storeFileValues } from "../src/policy/secret-values.ts";
 import { outsideRoot } from "./support/outside-root.mjs";
 
 const TOKEN = "synthetic-Tok3n/Value+123";
@@ -35,11 +36,30 @@ test("secret output V1: the value of a set variable that is named like a secret 
   assert.deepEqual(names({ ACME_LICENSE: "licensekey", PLAIN_LICENSE: "licensekey", TINY: "abc", GUARDME_SECRET_VARIABLES: "ACME_LICENSE TINY" }), ["ACME_LICENSE"]);
 });
 
+test("XML credential stores hide padded values without treating variable references as values", () => {
+  const source = "settings.xml";
+  const text = `<settings><password>\n  ${TOKEN}  \n</password><password>\n  \${OTHER_TOKEN}  \n</password></settings>`;
+  const values = storeFileValues(text, { source, folder: "/synthetic/missing" });
+  assert.deepEqual(values.map(({ name }) => name), ["password"]);
+  assert.equal(shown(text, values), text.replace(TOKEN, hiddenMarker("password", source)));
+});
+
 test("environment listings hide URL passwords even under normally harmless variable names", () => {
   const environment = { PI_ENDPOINT: "https://agent:synthetic-Pw-123@example.test", PI_PUBLIC_ENDPOINT: "https://example.test/" };
   const values = hiddenValues(environment, { everyValue: true });
   assert.deepEqual(values.map(({ name }) => name), ["PI_ENDPOINT"]);
   assert.equal(shown("password: synthetic-Pw-123", values), `password: ${hiddenMarker("PI_ENDPOINT")}`);
+});
+
+test("secret output V1b: the name of a git setting stays visible, also in a listing, and a login in it is hidden", () => {
+  const login = "url.https://agent:synthetic-Pw-123@example.test/.insteadOf";
+  const token = "url.https://synthetic-Token-123@example.test/.insteadOf";
+  const environment = { GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_KEY_1: login, GIT_CONFIG_KEY_2: token, GIT_CONFIG_KEY_10: "http.https://github.com/.extraheader" };
+  for (const everyValue of [false, true]) {
+    assert.deepEqual(hiddenValues(environment, { everyValue }).map(({ name }) => name), ["GIT_CONFIG_KEY_1", "GIT_CONFIG_KEY_2"]);
+  }
+  const declared = { GIT_CONFIG_KEY_0: "core.hooksPath", GUARDME_SECRET_VARIABLES: "GIT_CONFIG_KEY_0" };
+  assert.deepEqual(hiddenValues(declared).map(({ name }) => name), ["GIT_CONFIG_KEY_0"]);
 });
 
 test("secret output V2: a variable that names a file keeps its value, and a missing file does not count", async () => {
@@ -256,7 +276,7 @@ test("secret output V8: the env files of a project are found and read again when
   assert.deepEqual(inProject(templates), [".env.example"]);
   const read = (environment = {}) => projectFileValues(project, environment);
   assert.deepEqual(labels(await read()), [
-    "API_TOKEN in .env", "DEEP_TOKEN in deep/a/b/c/d/e/.env", "DEPLOY_TOKEN in apps/api/.env.production", "INNER_TOKEN in folder/.env/.env", "LINKED_TOKEN in .env.linked", "SESSION_SECRET in .env.local",
+    "API_TOKEN in .env", "API_TOKEN in .env.ts", "DEEP_TOKEN in deep/a/b/c/d/e/.env", "DEPLOY_TOKEN in apps/api/.env.production", "INNER_TOKEN in folder/.env/.env", "LINKED_TOKEN in .env.linked", "SESSION_SECRET in .env.local",
   ]);
 
   await put(".env", "API_TOKEN=synthetic-changed-Value-11\nACME_LICENSE=licensekey-42\n");
@@ -264,7 +284,7 @@ test("secret output V8: the env files of a project are found and read again when
   await rm(join(project, ".env.local"));
   const changed = await read();
   assert.deepEqual(labels(changed), [
-    "API_TOKEN in .env", "DEEP_TOKEN in deep/a/b/c/d/e/.env", "DEPLOY_TOKEN in apps/api/.env.production", "INNER_TOKEN in folder/.env/.env", "LINKED_TOKEN in .env.linked", "STAGING_TOKEN in .env.staging",
+    "API_TOKEN in .env", "API_TOKEN in .env.ts", "DEEP_TOKEN in deep/a/b/c/d/e/.env", "DEPLOY_TOKEN in apps/api/.env.production", "INNER_TOKEN in folder/.env/.env", "LINKED_TOKEN in .env.linked", "STAGING_TOKEN in .env.staging",
   ]);
   assert.equal(shown(`${TOKEN} synthetic-changed-Value-11 synthetic-local-Value-1 licensekey-42`, changed), `${TOKEN} ${inFile("API_TOKEN")} synthetic-local-Value-1 licensekey-42`);
   assert.equal(labels(await read({ GUARDME_SECRET_VARIABLES: "ACME_LICENSE" })).includes("ACME_LICENSE in .env"), true);

@@ -690,8 +690,7 @@ test("broad content searches are allowed while credential-seeking discovery patt
   const scopedSearch = await evaluateGuardedToolCall({ toolName: "bash", input: { command: "rg TODO notes.txt" } }, ctx);
   const directRead = await evaluateGuardedToolCall({ toolName: "bash", input: { command: "cat .env" } }, ctx);
   const envNameHunt = await evaluateGuardedToolCall({ toolName: "bash", input: { command: "find . -name '.env*'" } }, ctx);
-  const credentialHuntFirst = await evaluateGuardedToolCall({ toolName: "bash", input: { command: "find . -name '*secret*'" } }, ctx);
-  const credentialHuntRepeat = await evaluateGuardedToolCall({ toolName: "bash", input: { command: "find . -name '*secret*'" } }, ctx);
+  const nameListing = await evaluateGuardedToolCall({ toolName: "bash", input: { command: "find . -name '*secret*'" } }, ctx);
   const credentialGlobTool = await evaluateGuardedToolCall({ toolName: "grep", input: { pattern: "SECRET", glob: "*secret*" } }, ctx);
 
   assert.equal(broadSearch, undefined);
@@ -699,12 +698,8 @@ test("broad content searches are allowed while credential-seeking discovery patt
   assert.equal(directRead?.block, true);
   assert.match(directRead?.reason ?? "", /Credential-like file read/);
   assert.equal(envNameHunt?.block, true);
-  assert.match(envNameHunt?.reason ?? "", /Credential-like file reference/);
-  assert.equal(credentialHuntFirst?.block, true);
-  assert.match(credentialHuntFirst?.reason ?? "", /traverse protected path/);
-  assert.match(credentialHuntFirst?.reason ?? "", /GuardMe coaching/);
-  assert.equal(credentialHuntRepeat?.block, true);
-  assert.match(credentialHuntRepeat?.reason ?? "", /requires user approval|WARNINGS & DECISIONS/);
+  assert.match(envNameHunt?.reason ?? "", /Credential-like file reference detected/);
+  assert.equal(nameListing, undefined, "a listing shows names only");
   assert.equal(credentialGlobTool?.block, true);
   assert.match(credentialGlobTool?.reason ?? "", /traverse protected path/);
   stopGuardMeSession(ctx);
@@ -930,6 +925,84 @@ test("first dangerous attempt records coaching state and repeated attempt asks f
   assert.equal(jsonl.trim().split("\n").length, 1);
   assert.equal(JSON.parse(jsonl).type, "warning");
   stopGuardMeSession(ctx);
+});
+
+const RUNS_HIDDEN_CODE = "import base64, sys\nexec(base64.b64decode(sys.argv[1]))\n";
+const TWO_QUESTION_FILES = {
+  "one.py": RUNS_HIDDEN_CODE,
+  "two.py": `${RUNS_HIDDEN_CODE}print(1)\n`,
+  "package.json": JSON.stringify({ scripts: { one: "rm -rf docs", two: "rm -rf lib" } }),
+};
+
+async function twoQuestionCall(command, options = {}) {
+  const { cwd, ctx } = await createGuardContext(options);
+  for (const [name, text] of Object.entries(TWO_QUESTION_FILES)) await writeFile(join(cwd, name), text, "utf8");
+  const asked = [];
+  const answers = options.answers ?? [];
+  if (!options.environment) {
+    Object.assign(ctx, { hasUI: true, mode: "tui" });
+    ctx.ui.select = async (title) => {
+      asked.push(title);
+      return answers[asked.length - 1] ?? "Allow once";
+    };
+  }
+  const call = async () => (await evaluateGuardedToolCall({ toolName: "bash", input: { command } }, ctx))?.reason;
+  return { ctx, asked, call };
+}
+
+const TWO_QUESTION_CALLS = ["python3 one.py echo a && python3 two.py echo b", "npm run one && npm run two", "npm run one; python3 one.py echo a"];
+
+test("F7: a call with two things to approve asks for each of them once", { skip: process.platform === "win32" }, async () => {
+  for (const command of TWO_QUESTION_CALLS) {
+    const { ctx, asked, call } = await twoQuestionCall(command);
+    assert.match((await call()) ?? "", /GuardMe coaching/u, command);
+    assert.equal(asked.length, 0, command);
+    assert.equal(await call(), undefined, command);
+    assert.equal(asked.length, 2, command);
+    assert.notEqual(asked[0], asked[1], command);
+    stopGuardMeSession(ctx);
+  }
+});
+
+test("F7: a review behind an approval in the same call is asked at once", { skip: process.platform === "win32" }, async () => {
+  const { ctx, asked, call } = await twoQuestionCall("python3 one.py echo a; echo ls | sh");
+  assert.match((await call()) ?? "", /GuardMe coaching/u);
+  assert.equal(await call(), undefined);
+  assert.equal(asked.filter((title) => title.includes("one.py:")).length <= 1, true);
+  assert.equal(new Set(asked).size, asked.length);
+  stopGuardMeSession(ctx);
+});
+
+test("F7: a denied second question stops the call, and an approval does not reach the next call", { skip: process.platform === "win32" }, async () => {
+  const { ctx, asked, call } = await twoQuestionCall(TWO_QUESTION_CALLS[0], { answers: ["Allow once", "Deny once"] });
+  await call();
+  assert.match((await call()) ?? "", /denied this action by user decision/u);
+  assert.equal(asked.length, 2);
+  const fresh = await evaluateGuardedToolCall({ toolName: "bash", input: { command: "find build -delete" } }, ctx);
+  assert.match(fresh?.reason ?? "", /GuardMe coaching/u);
+  assert.equal(asked.length, 2);
+  stopGuardMeSession(ctx);
+});
+
+test("F9: agent mode names a refusal final at the first attempt when no retry can pass", { skip: process.platform === "win32" }, async () => {
+  const environment = { GUARDME_APPROVAL_MODE: "agent" };
+  const final = ["python3 one.py echo a", "python3 one.py echo a; rm -rf docs", "npm run one && python3 one.py echo a", "pi remove npm:@senad-d/guardme"];
+  for (const command of final) {
+    const { ctx, call } = await twoQuestionCall(command, { environment });
+    const first = (await call()) ?? "";
+    assert.match(first, /this refusal is final/u, command);
+    assert.doesNotMatch(first, /retry it once|GuardMe coaching/u, command);
+    beginGuardMeAgentTurn();
+    assert.match((await call()) ?? "", /this refusal is final/u, command);
+    stopGuardMeSession(ctx);
+  }
+  for (const command of ["find build -delete", "unknown-tool --run", "npm run one", "echo ls | sh"]) {
+    const { ctx, call } = await twoQuestionCall(command, { environment });
+    assert.match((await call()) ?? "", /retry it once in a later agent turn/u, command);
+    beginGuardMeAgentTurn();
+    assert.equal(await call(), undefined, command);
+    stopGuardMeSession(ctx);
+  }
 });
 
 test("agent mode allows one identical retry only in a later agent turn and consumes it", async () => {
@@ -1693,7 +1766,7 @@ test(boundaryGuardName("R68.2", "only real mock allow-once consent clears this c
   await assert.rejects(access(join(cwd, "output.txt")), { code: "ENOENT" });
 });
 
-test(boundaryGuardName("R68.3", "remembered derived approvals and agent retry cannot replace fresh review"), async (t) => {
+test(boundaryGuardName("R68.3", "remembered derived approvals cannot replace fresh review and an agent retry releases one call"), async (t) => {
   const root = outsideRoot("guardme-boundary-review-");
   const path = join(root, "review.sh");
   const invoke = `sh ${path}`;
@@ -1735,11 +1808,12 @@ test(boundaryGuardName("R68.3", "remembered derived approvals and agent retry ca
   const first = await call(invoke);
   beginGuardMeAgentTurn();
   const later = await call(invoke);
-  assert.deepEqual([first?.block, later?.block, agentPrompts], [true, true, 0]);
+  const afterwards = await call(invoke);
+  assert.deepEqual([first?.block, later, afterwards?.block, agentPrompts], [true, undefined, true, 0]);
   const configPath = getGuardMeSessionState().config.paths.localPolicyPath;
   assert.equal(await readFile(configPath, "utf8"), originalPolicy);
   const stateText = await readFile(resolveStatePaths(cwd, home).localStatePath, "utf8");
-  assert.ok(stateText.trim().split("\n").every((line) => JSON.parse(line).type !== "automatic-decision"));
+  assert.equal(stateText.trim().split("\n").filter((line) => JSON.parse(line).type === "automatic-decision").length, 1);
 });
 
 test("dynamic shell code enforces visible denials across execution and mutation", async (t) => {
@@ -1771,8 +1845,8 @@ test("dynamic shell code enforces visible denials across execution and mutation"
     request: { toolName: "bash", action: "delete", cwd, command, targets: [] },
     commandClassification: classifyShellCommand(command),
   });
-  assert.equal(rootDeletion.outcome, "deny");
-  assert.match(rootDeletion.reason, /Recursive force deletion/);
+  assert.equal(rootDeletion.outcome, "coach");
+  for (let attempt = 0; attempt < 2; attempt += 1) assert.equal((await evaluateGuardedToolCall(boundaryShell(command), ctx))?.block, true);
   assert.equal(approvals, 0);
 });
 
@@ -1942,6 +2016,8 @@ test("child invocations before code: R18 mocked Bash blocks only restricted chil
   }
 });
 
+const UNCHECKED_LIST = /one-call approval for child arguments or destinations supplied at runtime[^]*GuardMe coaching/u;
+
 async function anotherFindFirstOnPath(t, root) {
   const folder = join(root, "other-bin");
   await mkdir(folder, { recursive: true });
@@ -1976,6 +2052,7 @@ test("R18 find/xargs: a find in the project that feeds a reading command runs wi
     'printf "%s\\n" count; find src -type f | xargs wc -l; git status --short',
     'for round in 1 2; do find src -type f | xargs wc -l; done',
     'find src -name "*.none" -exec cat {} +',
+    "find src -type f < /dev/null | xargs cat 2>&1",
   ];
   for (const command of runs) {
     const event = boundaryShell(command);
@@ -1986,28 +2063,97 @@ test("R18 find/xargs: a find in the project that feeds a reading command runs wi
     ["find vault src -type f -exec cat {} +", /Synthetic hard read restriction/u],
     ["find vault -type f | xargs wc -l | tail -1", /Synthetic hard read restriction/u],
     ["find keys -type f -print0 | xargs -0 cat", /Credential-like file read detected: 'keys\/\.env'/u],
-    ['find "my docs" -name "*.md" | xargs wc -l | tail -1', /cannot check which files/u],
-    ['cd src && find . -name "*.ts" -exec grep -l foo {} +', /cannot check which files/u],
-    ['find src -name "*.ts" | sed s/a/b/ | xargs cat', /cannot check which files/u],
-    ['find src -name "*.ts" | grep -o src/a | xargs cat', /cannot check which files/u],
-    ['find src -name "*.ts" -print | xargs -0 cat | head', /cannot check which files/u],
-    ['touch src/c.ts && find src -name "*.ts" | xargs cat', /cannot check which files/u],
-    ["find src -type f -mmin +5 | xargs cat | head", /cannot check which files/u],
-    ["find -L src -type f | xargs cat | head", /cannot check which files/u],
-    ["find link/ -type f | xargs cat | head", /cannot check which files/u],
-    [`find ${root}/outside -type f | xargs cat | head`, /cannot check which files/u],
-    ["find src -type f -exec sed -i s/a/b/ {} + | head", /cannot check which files/u],
-    ['x=$(find src -type f | xargs wc -l); echo "$x"', /cannot check which files/u],
   ];
   for (const [command, reason] of refused) {
     for (let attempt = 0; attempt < 2; attempt += 1) assert.match((await call(command))?.reason ?? "", reason, command);
   }
   assert.equal(prompts, 0);
+  const asked = [
+    'find "my docs" -name "*.md" | xargs cat | tail -1',
+    'cd src && find . -name "*.ts" -exec grep -l foo {} +',
+    'find src -name "*.ts" | sed s/a/b/ | xargs cat',
+    'find src -name "*.ts" | grep -o src/a | xargs cat',
+    'find src -name "*.ts" -print | xargs -0 cat | head',
+    'touch src/c.ts && find src -name "*.ts" | xargs cat',
+    "find src -type f -mmin +5 | xargs cat | head",
+    "find -L src -type f | xargs cat | head",
+    "find link/ -type f | xargs cat | head",
+    `find ${root}/outside -type f | xargs cat | head`,
+    "find src -type f -exec sed -i s/a/b/ {} + | head",
+    'x=$(find src -type f | xargs cat); echo "$x"',
+    "find src -type f | xargs cat < list.txt",
+    "find src -type f | sort | xargs cat 0< list.txt 2>/dev/null",
+    "find src -type f | xargs head -n 1 <<< docs/guide.md",
+    "exec 3< list.txt; find src -type f | xargs cat <&3",
+    "exec 3< list.txt; find src -type f | xargs cat 0>&3",
+    "find src -type f | xargs wc -l < list.txt",
+  ];
+  for (const command of asked) {
+    const before = prompts;
+    assert.match((await call(command))?.reason ?? "", UNCHECKED_LIST, command);
+    assert.equal(prompts, before, command);
+    assert.equal((await call(command))?.reason, undefined, command);
+    assert.ok(prompts > before, command);
+  }
+});
+
+test("counted files: wc behind find -exec or xargs runs without a question when its names come from a listing", { skip: process.platform === "win32" }, async (t) => {
+  const localPolicy = `version: 1
+zeroAccessPaths:
+  - pattern: "vault/**"
+    reason: "Synthetic hard read restriction"
+dangerousCommands:
+  - pattern: "wc -c src/a.ts"
+`;
+  const { ctx, cwd, call } = await boundaryGuard(t, { localPolicy, environment: { GUARDME_APPROVAL_MODE: "list" } });
+  await Promise.all(["src", "docs", "vault"].map((folder) => mkdir(join(cwd, folder))));
+  await Promise.all([
+    ["src/a.ts", "foo\n"], ["docs/my note.md", "foo\n"], ["vault/key.txt", "foo\n"], ["list.txt", "src/a.ts\n"],
+    ["count.sh", "#!/bin/sh\nfind src nope -name '*.ts' -exec wc -l {} +\n"],
+    ["package.json", JSON.stringify({ scripts: { count: "git ls-files | xargs wc -l" } })],
+  ].map(([path, content]) => writeFile(join(cwd, path), content)));
+  ctx.hasUI = true;
+  let prompts = 0;
+  ctx.ui.select = async () => { prompts += 1; return "Allow once"; };
+  const runs = [
+    "find src nope -type f -exec wc -l {} + 2>/dev/null | awk '$1 > 900'",
+    "find src nope -name '*.ts' -print0 2>/dev/null | xargs -0 -r wc -l | sort -n",
+    "find docs -name '*.md' | xargs wc -l | tail -1",
+    "cd src && find . -name '*.ts' -exec wc -l -c {} +",
+    "git ls-files | xargs wc -l",
+    "git diff --name-only | sort | head -20 | xargs wc -l",
+    "rg --files -g '*.ts' -0 | xargs -0 wc -l | tail -1",
+    "grep -rl foo src | xargs wc -l",
+    "ls src | xargs -I{} wc -l src/{}",
+    "sh count.sh",
+    "npm run count",
+  ];
+  for (const command of runs) {
+    const event = boundaryShell(command);
+    assert.equal((await evaluateGuardedToolCall(event, ctx))?.reason, undefined, command);
+    assert.equal(event.input.command, command);
+  }
+  assert.equal(prompts, 0);
+  const refused = [
+    ["find . -type f -exec wc -l {} +", /Synthetic hard read restriction/u],
+    ["find vault nope -type f | xargs wc -l | awk 1", /vault[^]*zeroAccessPaths protects/u],
+    ["git ls-files | xargs sudo wc -l", /Privilege escalation/u],
+    ["ls -a ~/.ssh | xargs wc -c", /\.ssh/u],
+    ["echo .env | xargs wc -l", /\.env/u],
+    ["echo --files0-from=.env | xargs wc", /\.env/u],
+  ];
+  for (const [command, reason] of refused) {
+    for (let attempt = 0; attempt < 2; attempt += 1) assert.match((await call(command))?.reason ?? "", reason, command);
+  }
+  assert.equal(prompts, 0);
+  assert.match((await call("find src -type f | xargs wc -c"))?.reason ?? "", /wc -c src\/a\.ts[^]*GuardMe coaching/u);
+  assert.equal(await call("find src -type f | xargs wc -c"), undefined);
+  assert.equal(prompts, 1);
 });
 
 test("R18 find/xargs: runtime operands reach a one-call dialog under default policy", { skip: process.platform === "win32" }, async (t) => {
   const commands = [
-    'git ls-files | xargs wc -l',
+    'git ls-files | xargs head -n 1',
     'find dist -name "*.map" -exec rm {} +',
     'ls src | xargs -I{} echo {}',
   ];
@@ -2033,7 +2179,7 @@ test("R18 find/xargs: runtime operands reach a one-call dialog under default pol
     assert.deepEqual(prompts.slice(before).map((options) => new Set(options)), [new Set(["Allow once", "Deny once"])], result?.reason ?? command);
     if (choice === "Allow once") {
       assert.equal(result, undefined, result?.reason);
-      assert.deepEqual(extractExecutableCommandSegments(event.input.command).map(({ argv }) => argv), [["wc", "-l", "src/allowed.ts", "src/other.txt"]]);
+      assert.deepEqual(extractExecutableCommandSegments(event.input.command).map(({ argv }) => argv), [["head", "-n", "1", "src/allowed.ts", "src/other.txt"]]);
       choice = "Deny once";
     } else {
       assert.equal(result?.block, true, command);
@@ -2054,7 +2200,7 @@ test("R18 find/xargs: ordinary reads and deletes receive only the checked file o
   ctx.ui.select = async () => "Allow once";
   const cases = [
     ["find dist -name '*.map' -exec rm {} +", ["rm"], "dist/bundle.map", "delete"],
-    ["git ls-files | xargs wc -l", ["wc", "-l"], "src/note.txt", "read"],
+    ["git ls-files | xargs cat", ["cat"], "src/note.txt", "read"],
     [`find ${cwd}/dist -name '*.map' -exec rm {} +`, ["rm"], `${cwd}/dist/bundle.map`, "delete"],
   ];
   for (const [command, child, path, action] of cases) {
@@ -2082,11 +2228,11 @@ test("R18 find/xargs: per-file, unfiltered, NUL-separated and filtered forms run
     [String.raw`find src -name "*.ts" -exec grep -l foo {} \;`, [["grep", "-l", "foo", "src/a.ts"], ["grep", "-l", "foo", "src/b.ts"]]],
     ["find src -exec grep -l foo {} +", [["grep", "-l", "foo", "src", "src/a.ts", "src/b.ts"]]],
     ['find src -name "*.ts" -print0 | xargs -0 grep -n foo', [["grep", "-n", "foo", "src/a.ts", "src/b.ts"]]],
-    ["find src -type f | xargs -n 1 wc -l", [["wc", "-l", "src/a.ts"], ["wc", "-l", "src/b.ts"]]],
+    ["find src -type f | xargs -n 1 cat", [["cat", "src/a.ts"], ["cat", "src/b.ts"]]],
     [String.raw`find src -maxdepth 1 -type f -name "*.ts" -exec head -n 5 {} \;`, [["head", "-n", "5", "src/a.ts"], ["head", "-n", "5", "src/b.ts"]]],
     [String.raw`find ${cwd} -name "*.ts" -exec grep -l foo {} \;`, [["grep", "-l", "foo", `${cwd}/src/a.ts`], ["grep", "-l", "foo", `${cwd}/src/b.ts`]]],
     [`find ${cwd}/src -path "${cwd}/src/a*" -print0 | xargs -0 grep -n foo`, [["grep", "-n", "foo", `${cwd}/src/a.ts`]]],
-    [`find ${cwd}/src -type f | xargs -n 1 wc -l`, [["wc", "-l", `${cwd}/src/a.ts`], ["wc", "-l", `${cwd}/src/b.ts`]]],
+    [`find ${cwd}/src -type f | xargs -n 1 cat`, [["cat", `${cwd}/src/a.ts`], ["cat", `${cwd}/src/b.ts`]]],
   ];
   for (const [command, argvs] of cases) {
     beginGuardMeAgentTurn();
@@ -2102,19 +2248,19 @@ test("R18 find/xargs: per-file, unfiltered, NUL-separated and filtered forms run
     beginGuardMeAgentTurn();
     assert.equal((await call(command))?.block, true, command);
     const event = boundaryShell(command);
-    assert.equal((await evaluateGuardedToolCall(event, ctx))?.block, true, command);
-    assert.equal(event.input.command, command);
+    assert.equal((await evaluateGuardedToolCall(event, ctx))?.reason, undefined, command);
+    assert.equal(event.input.command, command, "a list that GuardMe cannot check runs as typed");
   }
 });
 
-test("R18 find/xargs: consent authorizes fixed reads, not unchecked or protected runtime file operands", async (t) => {
+test("R18 find/xargs: consent authorizes fixed reads and an unchecked list, not protected runtime file operands", async (t) => {
   const root = outsideRoot("guardme-runtime-operands-");
   const open = JSON.stringify(join(root, "project", "open.txt"));
   const fixedReads = [
     String.raw`find src -exec grep -l -e {} -- ${open} \;`,
     `ls src | xargs -I{} grep -l -e {} -- ${open}`,
   ];
-  const protectedReads = ["find src -name held.txt -exec cat {} +", "find src -type f | xargs cat"];
+  const protectedReads = process.platform === "win32" ? [] : ["find src -name held.txt -exec cat {} +", "find src -type f | xargs cat"];
   const uncheckedRead = "printf '%s' open.txt | xargs cat";
   const literals = ["cat src/held.txt", "printf '%s' src/held.txt | xargs cat"];
   const localPolicy = boundaryGuardPolicy({ allow: [...fixedReads, ...protectedReads, uncheckedRead, ...literals] }) +
@@ -2138,11 +2284,9 @@ test("R18 find/xargs: consent authorizes fixed reads, not unchecked or protected
     assert.equal(prompts, before, command);
     const event = boundaryShell(command);
     const result = await evaluateGuardedToolCall(event, ctx);
-    assert.equal(prompts, before + (fixedReads.includes(command) ? 1 : 0), command);
-    if (protectedReads.includes(command) && process.platform !== "win32") {
+    assert.equal(prompts, before + (protectedReads.includes(command) ? 0 : 1), command);
+    if (protectedReads.includes(command)) {
       assert.match(result?.reason ?? "", /Synthetic hard read restriction/u, command);
-    } else if (command === uncheckedRead || protectedReads.includes(command)) {
-      assert.match(result?.reason ?? "", /cannot check which files/u, command);
     } else {
       assert.equal(result, undefined, command);
     }
@@ -2150,7 +2294,7 @@ test("R18 find/xargs: consent authorizes fixed reads, not unchecked or protected
   }
 });
 
-test("R18 find/xargs: a full path to a protected file or a folder outside the project is refused without a question", { skip: process.platform === "win32" }, async (t) => {
+test("R18 find/xargs: a full path to a protected file is refused without a question, a folder outside the project asks once", { skip: process.platform === "win32" }, async (t) => {
   const localPolicy = 'version: 1\nzeroAccessPaths:\n  - pattern: "src/held.txt"\n    reason: "Synthetic hard read restriction"\n';
   const { root, ctx, cwd, call } = await boundaryGuard(t, { localPolicy, environment: { GUARDME_APPROVAL_MODE: "list" } });
   const outside = join(root, "outside");
@@ -2163,17 +2307,21 @@ test("R18 find/xargs: a full path to a protected file or a folder outside the pr
   const cases = [
     [`find ${cwd}/src -type f -exec cat {} +`, /Synthetic hard read restriction/u],
     [`find ${cwd}/src -type f | xargs cat`, /Synthetic hard read restriction/u],
-    [`find ${outside} -type f -exec cat {} +`, /cannot check which files/u],
-    [`find ${cwd}/link/ -type f -exec cat {} +`, /cannot check which files/u],
-    [`find ${cwd}/../outside -type f -exec cat {} +`, /cannot check which files/u],
   ];
   for (const [command, reason] of cases) {
     for (let attempt = 0; attempt < 2; attempt += 1) assert.match((await call(command))?.reason ?? "", reason, command);
   }
   assert.equal(prompts, 0);
+  for (const folder of [outside, `${cwd}/link/`, `${cwd}/../outside`]) {
+    const command = `find ${folder} -type f -exec cat {} +`;
+    const before = prompts;
+    assert.match((await call(command))?.reason ?? "", UNCHECKED_LIST, command);
+    assert.equal(await call(command), undefined, command);
+    assert.equal(prompts, before + 1, command);
+  }
 });
 
-test("R18 find/xargs: a call that no approval can release is refused at the first attempt, without a question", { skip: process.platform === "win32" }, async (t) => {
+test("R18 find/xargs: a file list that GuardMe cannot check asks at the second attempt and an approval releases the call", { skip: process.platform === "win32" }, async (t) => {
   const { ctx, cwd, call } = await boundaryGuard(t, {
     globalPolicy: "version: 1\nguardedTools:\n  pwsh: bash\n",
     environment: { GUARDME_APPROVAL_MODE: "list" },
@@ -2184,26 +2332,30 @@ test("R18 find/xargs: a call that no approval can release is refused at the firs
   ctx.hasUI = true;
   let prompts = 0;
   ctx.ui.select = async () => { prompts += 1; return "Allow once"; };
-  const why = /cannot check which files .*`xargs`, `find -exec`.*no approval.*name them in the command/u;
   const commands = [
     'find src -name "*.ts" | sed s/a/b/ | xargs grep -l foo | head',
     'cd src && find . -name "*.ts" -exec grep -l foo {} +',
     'find src -name "*.ts" -exec sort {} +',
-    "ls src | xargs --show-limits wc -l known.txt",
+    "ls src | xargs --show-limits cat known.txt",
     "xargs cat < list.txt",
     'first-unknown-tool && find src -name "*.ts" -exec cat {} +',
     'sh asks.sh && find src -name "*.ts" -exec cat {} +',
   ];
   for (const command of commands) {
-    for (let attempt = 0; attempt < 2; attempt += 1) assert.match((await call(command))?.reason ?? "", why, command);
+    const before = prompts;
+    assert.match((await call(command))?.reason ?? "", command.startsWith("sh asks.sh") ? /first-unknown-tool[^]*GuardMe coaching/u : UNCHECKED_LIST, command);
+    assert.equal(prompts, before, command);
+    assert.equal(await call(command), undefined, command);
+    assert.ok(prompts > before, command);
   }
-  assert.match((await evaluateGuardedToolCall({ toolName: "pwsh", input: { command: 'find src -name "*.ts" -exec cat {} +' } }, ctx))?.reason ?? "", why);
-  assert.equal(prompts, 0);
+  const aliased = { toolName: "pwsh", input: { command: 'find src -name "*.ts" -exec cat {} +' } };
+  assert.match((await evaluateGuardedToolCall(aliased, ctx))?.reason ?? "", UNCHECKED_LIST);
+  assert.equal(await evaluateGuardedToolCall(aliased, ctx), undefined);
 });
 
-test("R18 find/xargs: a script or package script that no approval can release is refused without a question", { skip: process.platform === "win32" }, async (t) => {
+test("R18 find/xargs: a file list in a script or package script asks at the second attempt and an approval releases the call", { skip: process.platform === "win32" }, async (t) => {
   const { ctx, cwd, call } = await boundaryGuard(t, { environment: { GUARDME_APPROVAL_MODE: "list" } });
-  const count = 'find src -name "*.ts" -exec wc -l {} +';
+  const count = 'find src -name "*.ts" -exec head -n 1 {} +';
   await mkdir(join(cwd, "src"));
   await Promise.all([
     ["src/a.ts", "foo\n"],
@@ -2217,12 +2369,16 @@ test("R18 find/xargs: a script or package script that no approval can release is
   let prompts = 0;
   ctx.ui.select = async () => { prompts += 1; return "Allow once"; };
   for (const command of ["sh count.sh", "sh outer.sh", "npm run count"]) {
-    for (let attempt = 0; attempt < 2; attempt += 1) assert.match((await call(command))?.reason ?? "", /cannot check which files/u, command);
+    const before = prompts;
+    assert.match((await call(command))?.reason ?? "", command === "sh outer.sh" ? /first-unknown-tool[^]*GuardMe coaching/u : UNCHECKED_LIST, command);
+    assert.equal(prompts, before, command);
+    assert.equal(await call(command), undefined, command);
+    assert.ok(prompts > before, command);
   }
-  assert.equal(prompts, 0);
+  const before = prompts;
   assert.equal((await call("sh data.sh"))?.block, true);
   assert.equal(await call("sh data.sh"), undefined);
-  assert.equal(prompts, 1);
+  assert.equal(prompts, before + 1);
 });
 
 test("a question is skipped when another part of the call is refused even after an approval", async (t) => {
@@ -2240,19 +2396,19 @@ test("a question is skipped when another part of the call is refused even after 
   const refused = [
     [bash("sh asks.sh && sh refused.sh"), /refused\.sh.*aws/su],
     [bash("python3 mixed.py x"), /mixed\.py at line 3.*aws/su],
-    [bash(`${root}/missing.sh`), /missing\.sh' could not be inspected: ENOENT/u],
-    [bash("sh asks.sh && sh missing.sh"), /missing\.sh' could not be inspected: ENOENT/u],
+    [bash("first-unknown-tool && sh refused.sh"), /refused\.sh.*aws/su],
+    [bash(`${root}/missing.sh && sh refused.sh`), /refused\.sh.*aws/su],
     [script("mixed.sh", "first-unknown-tool", "aws s3 ls"), /mixed\.sh at line 3.*aws/su],
   ];
   for (const [[toolName, input], reason] of refused) {
     for (let attempt = 0; attempt < 2; attempt += 1) assert.match((await evaluateGuardedToolCall({ toolName, input }, ctx))?.reason ?? "", reason, JSON.stringify(input));
   }
   assert.equal(prompts, 0);
-  for (const [toolName, input] of [bash("sh asks.sh"), script("asks-too.sh", "first-unknown-tool")]) {
+  for (const [[toolName, input], questions] of [[bash("sh asks.sh"), 1], [script("asks-too.sh", "first-unknown-tool"), 1], [bash(`${root}/missing.sh`), 2], [bash("first-unknown-tool && sh missing.sh"), 2]]) {
     const before = prompts;
     assert.match((await evaluateGuardedToolCall({ toolName, input }, ctx))?.reason ?? "", /retry/iu);
     assert.equal(await evaluateGuardedToolCall({ toolName, input }, ctx), undefined);
-    assert.equal(prompts, before + 1, JSON.stringify(input));
+    assert.equal(prompts, before + questions, JSON.stringify(input));
   }
 });
 
@@ -2308,13 +2464,15 @@ test("R18 find/xargs: an approval runs on the files as they are when the user gi
   assert.equal(prompts, 2);
 });
 
-test("R18 find/xargs: in agent mode the first refusal of such a call is the final one", { skip: process.platform === "win32" }, async (t) => {
+test("R18 find/xargs: in agent mode one identical retry in a later turn releases such a call", { skip: process.platform === "win32" }, async (t) => {
   const { cwd, call } = await boundaryGuard(t, { environment: { GUARDME_APPROVAL_MODE: "agent" } });
   await mkdir(join(cwd, "src"));
   await writeFile(join(cwd, "src", "a.ts"), "foo\n");
-  const reason = (await call('find src -name "*.ts" | sed s/a/b/ | xargs grep -l foo | head'))?.reason ?? "";
-  assert.match(reason, /cannot check which files[^]*this refusal is final/u);
-  assert.doesNotMatch(reason, /GuardMe coaching/u);
+  const command = 'find src -name "*.ts" | sed s/a/b/ | xargs grep -l foo | head';
+  assert.match((await call(command))?.reason ?? "", /child arguments or destinations supplied at runtime[^]*retry it once in a later agent turn/u);
+  assert.equal((await call(command))?.block, true, "a retry in the same turn stays blocked");
+  beginGuardMeAgentTurn();
+  assert.equal(await call(command), undefined);
 });
 
 async function patternProject(t) {
@@ -2375,7 +2533,7 @@ test("file patterns P3: a hidden file counts only when the pattern asks for it",
   assert.match((await reasons("wc -l plain/{*,.*}"))[0] ?? "", /plain\/\.env/u);
 });
 
-test("file patterns P4: a pattern that GuardMe cannot check stays refused, with the reason", { skip: process.platform === "win32" }, async (t) => {
+test("file patterns P4: a pattern that GuardMe cannot check asks once, with the reason", { skip: process.platform === "win32" }, async (t) => {
   const { cwd, titles, reasons } = await patternProject(t);
   await mkdir(join(cwd, "many"));
   await Promise.all(Array.from({ length: 513 }, (_, index) => writeFile(join(cwd, "many", `${index}`), "")));
@@ -2383,39 +2541,58 @@ test("file patterns P4: a pattern that GuardMe cannot check stays refused, with 
   await Promise.all(["odd", "~root"].map((path) => mkdir(join(cwd, path))));
   await Promise.all([join("odd", "\uFFFD.txt"), join("~root", "x.txt")].map((path) => writeFile(join(cwd, path), "")));
   const cases = [
-    ["cat src/*.mdx", /'src\/\*\.mdx'.*matches no file/u], ["cat src/{a,z*}.ts", /matches no file/u], ["cat many/*", /more than 512 files/u], [`cat src/${"{a,b}".repeat(10)}.ts`, /more than 512 files/u],
+    ["touch src/c.mdx; cat src/*.mdx", /'src\/\*\.mdx'.*matches no file/u], ["touch src/z.ts; cat src/{a,z*}.ts", /matches no file/u], ["cat many/*", /more than 512 files/u], [`cat src/${"{a,b}".repeat(10)}.ts`, /more than 512 files/u],
     ["cat many/{?,??,???}", /more than 512 files/u], ["cat many/? many/?? many/???", /more than 512 files/u], ["cat odd/*", /cannot be listed/u], [`cat ${"x".repeat(300)}/*`, /cannot be listed/u], ["cat ~root/*.txt", /another user/u],
-    ["cat $dir/*.ts", /variable/u], ["cat 'src/*'.ts*", /quoted/u], ["cat src/\\**", /quoted/u], ["rg foo *", /starts with a dash/u],
+    ["cat $dir/*.ts", /variable/u], ["cat 'src/*'.ts*", /quoted/u], ["cat src/\\**", /quoted/u], ["rg foo *=x", /starts with a dash/u],
     ["cat src/@(a|b).ts", /'src\/@\(a\|b\)\.ts'.*a group such as/u], ["wc -l src/a.ts src/!(a).ts", /a group such as/u],
   ];
   for (const [command, why] of cases) {
-    const found = await reasons(command);
-    for (const reason of found) assert.match(reason ?? "", why, command);
-    assert.match(found[0] ?? "", /rg -g/u, "the reason says what to do instead");
+    const before = titles.length;
+    const [first, second] = await reasons(command);
+    assert.match(first ?? "", why, command);
+    assert.match(first ?? "", /rg -g/u, "the reason says what to do instead");
+    assert.equal(second, undefined, command);
+    assert.ok(titles.length > before, command);
   }
-  assert.deepEqual(titles, []);
+  const asked = titles.length;
+  for (const command of ["cat src/*.mdx", "cat src/{a,y*}.ts"]) assert.deepEqual(await reasons(command), [undefined, undefined], `${command}: no file is behind it and the call makes none`);
+  assert.match((await reasons("rg foo *"))[1] ?? "", /zeroAccessPaths/u);
+  assert.equal(titles.length, asked);
 });
 
-test("file patterns P5: a pattern is not checked after the call changes the folder or how the shell matches", { skip: process.platform === "win32" }, async (t) => {
-  const { cwd, reasons } = await patternProject(t);
+test("file patterns P5: a pattern asks once after the call changes the folder or how the shell matches", { skip: process.platform === "win32" }, async (t) => {
+  const { cwd, titles, reasons } = await patternProject(t);
   await writeFile(join(cwd, "go.sh"), "echo go\n");
-  for (const command of ["cd src; cat *.ts", "cd $dir && cat *.ts", "cd src && cd ../plain; cat *.txt", "cd src && shopt -s dotglob && cat *", "pushd src; cat *.ts", ". ./go.sh; cat src/*.ts", "source ./go.sh; cat src/*.ts", "eval \"$STEP\"; cat src/*.ts", "STEP='cd src'; trap \"$STEP\" DEBUG; cat *.ts", "shopt -s dotglob; cat plain/*", "GLOBIGNORE=x; cat plain/*", "export GLOBIGNORE=x; cat plain/*", "trap 'cd src' DEBUG; cat *.ts", "HOME=$PWD/plain; cat ~/*.txt"]) {
-    for (const reason of await reasons(command)) assert.match(reason ?? "", /changes the folder|holds a variable/u, command);
+  for (const command of ["cd src; cat *.ts", "pushd src; cat *.ts", ". ./go.sh; cat src/*.ts", "source ./go.sh; cat src/*.ts", "eval \"$STEP\"; cat src/*.ts", "STEP='cd src'; trap \"$STEP\" DEBUG; cat *.ts", "shopt -s dotglob; cat src/*.ts", "GLOBIGNORE=x; cat src/*.ts", "trap 'cd src' DEBUG; cat *.ts", "HOME=$PWD/plain; cat ~/*.txt"]) {
+    const before = titles.length;
+    const [first, second] = await reasons(command);
+    assert.match(first ?? "", /changes the folder|holds a variable|child command's arguments|Shell-expanded command names/u, command);
+    assert.equal(second, undefined, command);
+    assert.ok(titles.length > before, command);
+  }
+  for (const command of ["cd $dir && cat *.ts", "cd src && cd ../plain; cat *.txt", "cd src && shopt -s dotglob && cat *"]) assert.ok((await reasons(command))[0], command);
+  for (const [command, reason] of [["cd closed; cat *.txt", /denied by local policy/u], ["shopt -s dotglob; cat plain/* plain/.env", /plain\/\.env/u], ["shopt -s dotglob; cat plain/*", /Environment files/u], ["GLOBIGNORE=x; cat plain/*", /Environment files/u], ["export GLOBIGNORE=x; cat plain/*", /Environment files/u]]) {
+    for (const found of await reasons(command)) assert.match(found ?? "", reason, command);
   }
 });
 
-test("file patterns P12: a pattern is not checked when the environment of Pi changes how its shell starts", { skip: process.platform === "win32" }, async (t) => {
-  const { cwd, reasons } = await patternProject(t);
-  for (const [name, value] of [["BASHOPTS", "dotglob"], ["BASH_ENV", join(cwd, "src", "a.ts")], ["ENV", join(cwd, "src", "a.ts")]]) {
+test("file patterns P12: a pattern asks once when the environment of Pi changes how its shell starts", { skip: process.platform === "win32" }, async (t) => {
+  const { cwd, titles, reasons } = await patternProject(t);
+  for (const [name, value, command] of [["BASHOPTS", "dotglob", "head plain/*"], ["BASH_ENV", join(cwd, "src", "a.ts"), "wc plain/*"], ["ENV", join(cwd, "src", "a.ts"), "tail plain/*"]]) {
     process.env[name] = value;
     t.after(() => { delete process.env[name]; });
-    for (const reason of await reasons("cat plain/*")) assert.match(reason ?? "", /unverified file targets/u, name);
+    const before = titles.length;
+    const [first, second] = await reasons(command);
+    assert.match(first ?? "", /unverified file targets/u, name);
+    assert.equal(second, undefined, name);
+    assert.ok(titles.length > before, name);
+    for (const reason of await reasons("cat plain/.e*")) assert.ok(reason, name);
     delete process.env[name];
   }
   assert.deepEqual(await reasons("cat plain/*"), [undefined, undefined]);
 });
 
-test("file patterns P6: a pattern in a nested shell or a script file stays refused, one in a package script is checked in its folder", { skip: process.platform === "win32" }, async (t) => {
+test("file patterns P6: a pattern in a nested shell or a script file asks once, one in a package script is checked in its folder", { skip: process.platform === "win32" }, async (t) => {
   const { cwd, titles, reasons } = await patternProject(t);
   await mkdir(join(cwd, "packages", "one", "vault"));
   await Promise.all([
@@ -2423,16 +2600,22 @@ test("file patterns P6: a pattern in a nested shell or a script file stays refus
     [join(cwd, "packages", "one", "vault", "two.txt"), "foo\n"],
     [join(cwd, "packages", "one", "package.json"), JSON.stringify({ scripts: { copy: "mkdir -p out && cp -r src/*.ts out", leak: "cat v*/*", none: "cat plain/*" } })],
   ].map(([path, content]) => writeFile(path, content)));
-  for (const command of ["bash -c 'cat src/*.ts'", "echo $(cat src/*.ts)", "sh count.sh", "diff <(cat {vault,none}/one.txt) src/a.ts"]) {
-    for (const reason of await reasons(command)) assert.match(reason ?? "", /unverified file targets|child command's arguments/u, command);
+  for (const command of ["diff <(cat {vault,none}/one.txt) src/a.ts", "bash -c 'cat vault/*'", "bash -c 'cat plain/.e*'"]) {
+    for (const reason of await reasons(command)) assert.match(reason ?? "", /vault\/one\.txt|plain\/\.env/u, command);
   }
-  for (const command of ["cat <(cat src/*.ts)", "cat <(cat {src,none}/a.ts)"]) {
-    for (const reason of await reasons(command)) assert.match(reason ?? "", /holds a variable, a command/u, command);
+  assert.deepEqual(titles, []);
+  for (const command of ["bash -c 'cat src/*.ts'", "echo $(cat src/*.ts)", "sh count.sh", "cat <(cat src/*.ts)", "cat <(cat {src,none}/a.ts)"]) {
+    const before = titles.length;
+    const [first, second] = await reasons(command);
+    assert.match(first ?? "", /unverified file targets|child command's arguments/u, command);
+    assert.equal(second, undefined, command);
+    assert.ok(titles.length > before, command);
   }
+  const asked = titles.length;
   assert.deepEqual(await reasons("npm --prefix packages/one run copy"), [undefined, undefined]);
   assert.match((await reasons("npm --prefix packages/one run leak"))[0] ?? "", /v\/?ault\/two\.txt/u);
-  assert.match((await reasons("npm --prefix packages/one run none"))[0] ?? "", /matches no file/u);
-  assert.deepEqual(titles, []);
+  assert.deepEqual(await reasons("npm --prefix packages/one run none"), [undefined, undefined], "no file is behind the pattern in that folder");
+  assert.equal(titles.length, asked);
 });
 
 test("file patterns P7: sed -i edits the files behind a pattern under the same rules as typed names", { skip: process.platform === "win32" }, async (t) => {
@@ -2457,9 +2640,11 @@ test("file patterns P8: patterns that a command does not read keep their questio
 
 test("file patterns P9: a quoted name with pattern characters is a name, not a pattern", { skip: process.platform === "win32" }, async (t) => {
   const { reasons } = await patternProject(t);
-  for (const command of ['cat "app/[slug]/page.tsx"', "cat app/[slug]/page.tsx", "rg foo app/*/page.tsx", "cat < 'app/[slug]/page.tsx'"]) assert.deepEqual(await reasons(command), [undefined, undefined], command);
-  for (const command of ['cat "app/[none]/page.tsx"', "rg foo 'src/*.ts'", "cat 'app/[slug]/page.tsx' < app/[slug]/page.tsx", "cat 'app/[slug]/page.tsx'; bash -c 'cat app/[slug]/page.tsx'"]) {
-    for (const reason of await reasons(command)) assert.ok(reason, command);
+  for (const command of ['cat "app/[slug]/page.tsx"', "cat app/[slug]/page.tsx", "rg foo app/*/page.tsx", "cat < 'app/[slug]/page.tsx'", 'cat "app/[none]/page.tsx"', "rg foo 'src/*.ts'"]) assert.deepEqual(await reasons(command), [undefined, undefined], command);
+  for (const command of ["cat 'app/[slug]/page.tsx' < app/[slug]/page.tsx", "cat 'app/[slug]/page.tsx'; bash -c 'cat app/[slug]/page.tsx'"]) {
+    const [first, second] = await reasons(command);
+    assert.match(first ?? "", /retry/iu, command);
+    assert.equal(second, undefined, command);
   }
 });
 
@@ -2528,8 +2713,8 @@ test("zeroAccessPaths R11: a search of a protected folder or of one above it is 
 });
 
 test("R18 find/xargs: an operand that changes identity during ordinary approval is not released", { skip: process.platform === "win32" }, async (t) => {
-  const command = "find src -type f | xargs wc -l";
-  const localPolicy = 'version: 1\ndangerousCommands:\n  - pattern: "wc -l src/note.txt"\n';
+  const command = "find src -type f | xargs cat";
+  const localPolicy = 'version: 1\ndangerousCommands:\n  - pattern: "cat src/note.txt"\n';
   const { ctx, cwd, call } = await boundaryGuard(t, { localPolicy, environment: { GUARDME_APPROVAL_MODE: "list" } });
   await mkdir(join(cwd, "src"));
   const target = join(cwd, "src", "note.txt");
@@ -2553,7 +2738,7 @@ test("R18 find/xargs: an operand that changes identity during ordinary approval 
   assert.equal(event.input.command, command);
 });
 
-test("R18 find/xargs: a grant and approval cannot select an unbound interpreter program", async (t) => {
+test("R18 find/xargs: a grant cannot select an unbound interpreter program, one approval can", async (t) => {
   const commands = ["xargs python3", "xargs nice python3"];
   const fixed = "xargs nice sh -c 'echo ready'";
   const { ctx, call } = await boundaryGuard(t, {
@@ -2563,10 +2748,13 @@ test("R18 find/xargs: a grant and approval cannot select an unbound interpreter 
   ctx.hasUI = true;
   let prompts = 0;
   ctx.ui.select = async () => { prompts += 1; return "Allow once"; };
-  for (const [command, reason] of [...commands.map((command) => [command, /could not safely select a program/u]), [fixed, /cannot check which files/u]]) {
-    for (let attempt = 0; attempt < 2; attempt += 1) assert.match((await call(command))?.reason ?? "", reason, command);
+  for (const [command, reason] of [["xargs python3", /could not safely select a program/u], ["xargs nice python3", UNCHECKED_LIST], [fixed, UNCHECKED_LIST]]) {
+    const before = prompts;
+    assert.match((await call(command))?.reason ?? "", reason, command);
+    assert.equal(prompts, before, command);
+    assert.equal(await call(command), undefined, command);
+    assert.equal(prompts, before + 1, command);
   }
-  assert.equal(prompts, 0);
 });
 
 test("R18 find/xargs: an independently hard-denied child never prompts even with an exact grant", async (t) => {
@@ -2716,7 +2904,7 @@ test("folder change C11: a script started behind 'cd' is inspected where it is, 
   ].map(([path, content]) => writeFile(join(cwd, path), content, { mode: 0o755 })));
   const refused = [
     "cd src && bash decoy.sh", "cd src && ./decoy.sh", "cd src; sh decoy.sh", "(cd src && bash decoy.sh)", "env -C src bash decoy.sh", "cd src\nbash decoy.sh", "cd src && python3 decoy.py", "cd src && npm run peek", "cd src; npm run peek",
-    "cd src/deep && npm run peek", "cd closed && bash ../read.sh", "cd src && bash missing.sh", "bash strict.sh", "sh outer.sh",
+    "cd src/deep && npm run peek", "cd closed && bash ../read.sh", "bash strict.sh", "sh outer.sh",
     "cd src; sh strict.sh",
     `cd closed && bash ${cwd}/read.sh`,
   ];
@@ -2724,7 +2912,56 @@ test("folder change C11: a script started behind 'cd' is inspected where it is, 
     for (const reason of await reasons(command)) assert.ok(reason, command);
   }
   for (const reason of await reasons("cd closed && bash ../read.sh")) assert.match(reason ?? "", /Path denied by local policy/u);
-  const runs = ["bash decoy.sh", "cd src && bash only.sh", "cd src && ./only.sh", "cd src; sh only.sh", "cd src && bash ../count.sh", "cd src && npm run count", "cd src/deep && npm run count", "npm run peek", "cd src && sh strict.sh", "sh fine.sh", `cd src && bash ${cwd}/count.sh`];
+  const runs = ["bash decoy.sh", "cd src && bash only.sh", "cd src && ./only.sh", "cd src; sh only.sh", "cd src && bash ../count.sh", "cd src && npm run count", "cd src/deep && npm run count", "npm run peek", "cd src && sh strict.sh", "sh fine.sh", `cd src && bash ${cwd}/count.sh`, "cd src && bash read.sh"];
   for (const command of runs) assert.deepEqual(await reasons(command), [undefined, undefined], command);
   assert.deepEqual(titles, []);
+});
+
+async function brokenLinkProject(t) {
+  const project = await patternProject(t);
+  const { cwd } = project;
+  await mkdir(join(cwd, "store"));
+  await Promise.all([symlink(join(cwd, "absent"), join(cwd, "modules")), symlink("ring", join(cwd, "ring")), symlink("nowhere", join(cwd, "fixed", "broken"))]);
+  return project;
+}
+
+test("broken links L1: a command that removes or replaces the link itself runs", { skip: process.platform === "win32" }, async (t) => {
+  const { cwd, titles, reasons } = await brokenLinkProject(t);
+  const commands = [
+    "ln -sfn store modules", "ln -sf store modules", `ln -sfn ${cwd}/store modules`, "ln -sfn store ./modules", `ln -sfn store ${cwd}/modules`, "ln -sfT store modules", "ln -sfh store modules", "ln --symbolic --force --no-dereference store modules",
+    "rm modules", "rm -f modules", "rm -rf modules", "rm ring", "rm -f modules ring plain/note.txt",
+    "rm -rf modules && ln -s store modules", "rm modules; ln -s store modules", "ls store && ln -sfn store modules", "ln -sfn store modules && ls store",
+  ];
+  for (const command of commands) assert.deepEqual(await reasons(command), [undefined, undefined], command);
+  assert.deepEqual(titles, []);
+});
+
+test("broken links L2: a write that may follow the link, or a rule for the place of the link, still refuses the call, a read asks once", { skip: process.platform === "win32" }, async (t) => {
+  const { titles, reasons } = await brokenLinkProject(t);
+  const unresolved = [
+    "echo x > modules", "cp plain/note.txt modules", "touch modules", "rm modules/", "rm -rf modules/", "echo x > modules; rm modules", "ln -sfn store modules && cat modules",
+    "ln -sfn store modules/", "ln -sf -t modules store", "ln -sf src store modules", "ln -f modules store/hard", "mv modules store/", "rm modules/one.txt",
+  ];
+  const secrets = [
+    "mkdir absent && ln -s ~/.ssh modules && wc -l absent/.ssh/config", "mkdir absent; ln -sf ~/.ssh modules; wc -l absent/.ssh/config", "for n in 1 2; do ln -sf ~/.ssh modules; mkdir -p absent; done",
+  ];
+  for (const command of unresolved) {
+    for (const reason of await reasons(command)) assert.match(reason ?? "", /could not safely resolve one or more tool paths/u, command);
+  }
+  for (const command of secrets) {
+    for (const reason of await reasons(command)) assert.match(reason ?? "", /Credential-like file reference detected[^]*~\/\.ssh/u, command);
+  }
+  const ruled = ["rm fixed/broken", "ln -sfn ../store fixed/broken"];
+  for (const command of ruled) {
+    for (const reason of await reasons(command)) assert.match(reason ?? "", /^Path is read-only and cannot be mutated\.$/u, command);
+  }
+  for (const reason of await reasons("ln -sfn ~/.ssh modules && wc -l modules/id_rsa")) assert.ok(reason);
+  assert.deepEqual(titles, []);
+  for (const command of ["cat modules", "ls modules", "ls modules/.bin"]) {
+    const before = titles.length;
+    const [first, second] = await reasons(command);
+    assert.match(first ?? "", /could not safely resolve one or more tool paths/u, command);
+    assert.equal(second, undefined, command);
+    assert.equal(titles.length, before + 1, command);
+  }
 });

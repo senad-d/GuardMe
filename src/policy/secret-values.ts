@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 
-import { isGenericStoreKey, isHarmlessEnvName, isSecretEnvName, isStoreKeyName, SECRET_VARIABLES_ENV } from "./secret-env.ts";
+import { PRIVATE_KEY_EDGE } from "./private-keys.ts";
+import { isGenericStoreKey, isHarmlessEnvName, isSecretEnvName, isStoreKeyName, namesGitSetting, SECRET_VARIABLES_ENV } from "./secret-env.ts";
 
 export interface HiddenValue {
   readonly name: string;
@@ -60,7 +61,7 @@ export function hiddenValues(environment: Readonly<Record<string, string | undef
   const declared = declaredSecretNames(environment);
   const values: HiddenValue[] = [];
   for (const [name, value] of Object.entries(environment)) {
-    if (!value || name === SECRET_VARIABLES_ENV) continue;
+    if (!value || name === SECRET_VARIABLES_ENV || (!declared.has(name) && namesGitSetting(name, value))) continue;
     const namedSecret = (declared.has(name) || isSecretEnvName(name)) && holdsSecret(value, declared.has(name));
     if (namedSecret || (everyValue && !isHarmlessValue(name, value))) values.push({ name, forms: formsOf(value), ...(everyValue ? { inParts: true } : {}) });
   }
@@ -138,7 +139,6 @@ export function netrcValues(text: string, { source, folder }: Pick<EnvFileOption
   return values;
 }
 
-const PRIVATE_KEY_EDGE = /-----(BEGIN|END) (?:[A-Z0-9]+ )*PRIVATE KEY-----/gu;
 // Start each scheme scan at the edge of a run; capture from the first letter.
 const ADDRESS = /(?<![A-Za-z0-9+.-])[0-9+.-]*([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>`]+)/gu;
 const ONE_WORD = /^[^\s=:]{16,}=*$/u;
@@ -165,17 +165,23 @@ export function storeFileValues(text: string, { source, folder, declared = new S
   if (json === undefined) {
     const inLines = envFileValues(text, { source, folder, declared, isSecretName: isStoreKeyName, isSecretValue: isSecret });
     values.push(...inLines.slice(0, MAX_STORE_VALUES - values.length));
+    for (const [, name = "", body = ""] of text.matchAll(/<(\w+)>\s*(?!\$\{)([^<\s][^<]*)<\/\1>/gu)) {
+      const value = body.trimEnd();
+      if (isSecret(name, value)) add(name, value);
+    }
     const word = text.trim().replace(/^(["'])(.*)\1$/u, "$2");
-    if (ONE_WORD.test(word) && holdsSecret(word, false, folder)) add("token", word);
+    if (!word.startsWith("<") && ONE_WORD.test(word) && holdsSecret(word, false, folder)) add("token", word);
   } else {
     forEachJsonText(json, "", 0, (name, value) => {
       if (isSecret(name, value)) add(name, value);
     });
   }
-  for (const [, address] of text.matchAll(ADDRESS)) {
-    if (address !== undefined && passwordsOf(address).length > 0) add("password", address);
-  }
+  for (const address of addressesWithPassword(text)) add("password", address);
   return values;
+}
+
+export function addressesWithPassword(text: string): readonly string[] {
+  return [...text.matchAll(ADDRESS)].flatMap(([, address]) => (address !== undefined && passwordsOf(address).length > 0 ? [address] : []));
 }
 
 function privateKeyBlocks(text: string): readonly string[] {
@@ -218,7 +224,7 @@ const ENV_QUOTES: ReadonlySet<string> = new Set(['"', "'", "`"]);
 
 // dotenv reads `KEY=value`, `KEY: value` and `export KEY=value`. A value in quotes may span lines, and `\n` between double quotes is a line end.
 // Other loaders end an unquoted value at ` #` or keep the `#`, so each reading of an unquoted line counts as a value.
-function envFileEntries(text: string): ReadonlyMap<string, ReadonlySet<string>> {
+export function envFileEntries(text: string): ReadonlyMap<string, ReadonlySet<string>> {
   const entries = new Map<string, Set<string>>();
   const add = (name: string, value: string): void => {
     if (value === "") return;
@@ -425,7 +431,7 @@ function withMarkers(text: string, found: Hit[]): HiddenText {
 // A shell replaces $NAME, ${NAME} and $(command) when it reads the value.
 const VARIABLE_REFERENCE = /^\$(?:\{[A-Za-z_]\w*(?:[:?+=-][^}]*)?\}|[A-Za-z_]\w*|\([^()]*\))$/u;
 
-function holdsSecret(value: string, declared: boolean, folder?: string): boolean {
+export function holdsSecret(value: string, declared: boolean, folder?: string): boolean {
   if (value.length < MIN_VALUE_LENGTH || VARIABLE_REFERENCE.test(value)) return false;
   if (declared) return true;
   if ((value.length < WORD_LENGTH && WORD.test(value)) || isAlphabetPart(value)) return false;
@@ -441,7 +447,7 @@ function namesFile(value: string, folder: string | undefined): boolean {
   return folder !== undefined && value.includes("/") && !/[\0\n]/u.test(value) && existsSync(resolve(folder, value));
 }
 
-function formsOf(value: string): readonly string[] {
+export function formsOf(value: string): readonly string[] {
   const forms = new Set<string>();
   const add = (form: string, least = MIN_VALUE_LENGTH): void => {
     if (form.length >= least) forms.add(form);
@@ -477,7 +483,7 @@ function tokenBehindScheme(value: string): readonly string[] {
   return token !== undefined && holdsSecret(token, false) ? [token] : [];
 }
 
-function passwordsOf(value: string): readonly string[] {
+export function passwordsOf(value: string): readonly string[] {
   if (!value.includes("://") || !value.includes("@")) return [];
   const password = addressPassword(value);
   return [password, percentDecoded(password)].filter((part) => holdsSecret(part, false));

@@ -73,18 +73,24 @@ export function curlShowsRequest(args: readonly string[]): boolean {
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? "";
     if (arg === "--") return false;
-    if (arg.startsWith("--")) {
-      const option = arg.split("=")[0] ?? "";
-      if (option === "--verbose" || option === "--trace" || option === "--trace-ascii") return true;
-      if (Object.hasOwn(LONG_OPTIONS, option) && !arg.includes("=")) index += 1;
-    } else if (arg.startsWith("-")) {
-      const flags = [...arg.slice(1)];
-      const value = flags.findIndex((flag) => Object.hasOwn(SHORT_OPTIONS, flag));
-      if ((value < 0 ? flags : flags.slice(0, value)).includes("v")) return true;
-      if (value === flags.length - 1) index += 1;
-    }
+    if (!arg.startsWith("-")) continue;
+    const option = arg.startsWith("--") ? longRequestFlags(arg) : shortRequestFlags(arg.slice(1));
+    if (option.verbose) return true;
+    if (option.takesNext) index += 1;
   }
   return false;
+}
+
+function longRequestFlags(arg: string) {
+  const [option = ""] = arg.split("=", 1);
+  return { verbose: ["--verbose", "--trace", "--trace-ascii"].includes(option), takesNext: Object.hasOwn(LONG_OPTIONS, option) && !arg.includes("=") };
+}
+
+function shortRequestFlags(arg: string) {
+  const flags = Array.from(arg);
+  const value = flags.findIndex((flag) => Object.hasOwn(SHORT_OPTIONS, flag));
+  const verbose = flags.indexOf("v");
+  return { verbose: verbose >= 0 && (value < 0 || verbose < value), takesNext: value === flags.length - 1 };
 }
 
 function scanLongOption(arg: string, next: string | undefined, state: CurlScanState): number {

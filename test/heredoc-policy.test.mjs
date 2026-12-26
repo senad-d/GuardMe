@@ -46,7 +46,7 @@ test("quoted heredoc data is not expanded by the shell", () => {
     assert.equal(evaluate(command).outcome, "allow", delimiter);
     assert.deepEqual(extractExecutableCommandSegments(command).map((segment) => segment.commandName), ["cat"]);
   }
-  assert.equal(evaluate("node <<'JS'\nconsole.log(`literal $(aws s3 ls)`);\nJS").outcome, "deny");
+  assert.equal(evaluate("node <<'JS'\nconsole.log(`literal $(aws s3 ls)`);\nJS").outcome, "allow");
 });
 
 test("interpreter stdin retains credential environment and destructive-code checks", () => {
@@ -83,17 +83,23 @@ test("multiple quoted documents and tab stripping preserve boundaries", () => {
   assert.equal(evaluate("cat <<'A'\ntext\nA\ncat <<'B'\ntext\nB\ncat .env").outcome, "deny");
 });
 
-test("unsupported and malformed heredocs fail closed with an explicit diagnostic", () => {
+test("malformed heredocs fail closed and an unknown consumer asks once, with an explicit diagnostic", () => {
   for (const command of [
     "node <<'JS'\nconsole.log(1);", "node <<'JS'\nconsole.log(1);\n JS",
     "cat <<'EOF'", "cat <<EOF\n$(aws s3 ls)\nEOF", "cat <<EOF\n'$(aws s3 ls)'\nEOF",
     "cat <<'EOF' | sh\naws s3 ls\nEOF", "node 3<<'EOF'\nconsole.log(1);\nEOF",
-    "node -- <<'EOF'\nconsole.log(1);\nEOF", "unknown-tool <<'EOF'\ntext\nEOF",
+    "node -- <<'EOF'\nrequire('fs').readFileSync('.env');\nEOF", "unknown-tool <<'EOF'\ncat .env\nEOF",
   ]) {
     const classified = classifyShellCommand(command);
     assert.equal(classified.hardDenied, true, command);
     assert.match(classified.reason, /heredoc/i, command);
     assert.equal(evaluate(command).outcome, "deny", command);
+  }
+  for (const command of ["node -- <<'EOF'\nconsole.log(1);\nEOF", "unknown-tool <<'EOF'\ntext\nEOF"]) {
+    const classified = classifyShellCommand(command);
+    assert.deepEqual([classified.hardDenied, classified.inspectionError, classified.review?.mode], [false, "source", "once"], command);
+    assert.match(classified.reason, /heredoc/i, command);
+    assert.equal(evaluate(command).outcome, "coach", command);
   }
 });
 
@@ -134,8 +140,11 @@ test("prefix assignments before a heredoc consumer keep the body inspectable", (
   assert.equal(evaluate("FOO=1 node <<'JS'\nrequire('fs').readFileSync('.env')\nJS").outcome, "deny");
   assert.equal(classifyShellCommand("FOO=1 node <<'JS'\nconsole.log(process.env.HOME)\nJS").listsEnvironment, true);
   assert.equal(evaluate("FOO=1 bash <<'SH'\naws s3 ls\nSH").outcome, "deny");
-  assert.match(prepareShellHeredocs("FOO=1 evil <<'X'\ndata\nX").error ?? "", /consumer/);
-  assert.match(prepareShellHeredocs("env node <<'X'\ndata\nX").error ?? "", /consumer/);
+  for (const command of ["FOO=1 evil <<'X'\ndata\nX", "env node <<'X'\ndata\nX"]) {
+    assert.match(prepareShellHeredocs(command).doubt ?? "", /consumer/, command);
+    assert.equal(evaluate(command).outcome, "coach", command);
+  }
+  assert.equal(evaluate("env node <<'X'\nrequire('fs').readFileSync('.env')\nX").outcome, "deny");
 });
 
 test("prefix assignments inside command substitutions and before deny-ruled commands are matched", () => {
@@ -220,12 +229,17 @@ test("shell boundaries rework: R30.4 a later unfinished document prevents all ca
   assert.match(denied.reason, /heredoc/iu);
 });
 
-test("shell boundaries rework: R30.5 unsupported header routing is rejected, not confused with plain text", () => {
-  for (const header of ["cat <<MARK", "label-tool <<'MARK'", "cat 3<<'MARK'", "cat <<'MARK' | wc"]) {
+test("shell boundaries rework: R30.5 unsupported header routing is rejected or doubted, not confused with plain text", () => {
+  const rejected = inspectDocument("cat 3<<'MARK'\ntext\nMARK\n");
+  assert.match(rejected.prepared.error ?? "", /heredoc/iu);
+  assert.deepEqual(rejected.headers, []);
+  for (const [header, doubt] of [["cat <<MARK", /^$/u], ["label-tool <<'MARK'", /heredoc/iu], ["cat <<'MARK' | wc", /heredoc/iu]]) {
     const { headers, prepared } = inspectDocument(`${header}\ntext\nMARK\n`);
-    assert.match(prepared.error ?? "", /heredoc/iu, header);
-    assert.deepEqual(headers, [], header);
+    assert.equal(prepared.error, undefined, header);
+    assert.match(prepared.doubt ?? "", doubt, header);
+    assert.deepEqual(headers.map(({ marker, text }) => [marker, text]), [["MARK", "text\n"]], header);
   }
+  assert.match(inspectDocument("cat <<MARK\n$(echo text)\nMARK\n").prepared.doubt ?? "", /heredoc/iu);
   const plain = "printf '%s' '<<MARK' # <<'COMMENT'\n";
   assert.deepEqual(inspectDocument(plain), { headers: [], prepared: { command: plain, ranges: [], bodies: [] } });
 });

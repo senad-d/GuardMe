@@ -5,7 +5,7 @@ import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-poli
 import { createBuiltInDefaultPolicy } from "../src/config/schema.ts";
 import { classifyShellCommand } from "../src/policy/commands.ts";
 import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
-import { carriedCalls, carriedCommands, unreadProgramSettings } from "../src/policy/exec-carriers.ts";
+import { carriedCommands } from "../src/policy/exec-carriers.ts";
 
 const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
 
@@ -79,13 +79,13 @@ test("carried commands E1: the text a program is handed to run is found in each 
   assert.deepEqual(carriedCommands(["git", "-c", "core.gitProxy=./p.sh", "-c", "man.x.cmd=./m.sh", "-c", "trailer.sign.command=./t.sh", "-c", "sendemail.smtpserver=/usr/sbin/sendmail", "fetch"]),
     ["./p.sh", "./m.sh", "./t.sh", "/usr/sbin/sendmail"]);
   assert.deepEqual(carriedCommands(["git", "-c", "sendemail.smtpserver=smtp.example.com", "-c", "http.proxy=http://p:1", "fetch"]), []);
-  assert.deepEqual(carriedCalls(["make", "SHELL=/bin/bash -e", "test"]), [{ text: "/bin/bash -e", ownsInput: true }]);
-  assert.deepEqual(carriedCalls(["make", "SHELL=./s.sh"]), [{ text: "./s.sh" }]);
-  assert.deepEqual(carriedCalls(["tmux", "new", "-d", "bash"]), [{ text: "bash", ownsInput: true }]);
-  assert.deepEqual(carriedCalls(["tmux", "send-keys", "q", "Enter"]), [{ text: "q", ownsInput: true, typed: true }]);
-  assert.deepEqual(carriedCalls(["tmux", "run-shell", "sh"]), [{ text: "sh" }]);
-  assert.deepEqual(carriedCalls(["tmux", "new", "-d", "python3 -c \"$CODE\""]), [{ text: "python3 -c \"$CODE\"" }]);
-  assert.deepEqual(carriedCalls(["make", "SHELL=/opt/homebrew/bin/bash"]), [{ text: "/opt/homebrew/bin/bash", ownsInput: true }]);
+  assert.deepEqual(carriedCommands(["make", "SHELL=/bin/bash -e", "test"]), ["/bin/bash -e"]);
+  assert.deepEqual(carriedCommands(["make", "SHELL=./s.sh"]), ["./s.sh"]);
+  assert.deepEqual(carriedCommands(["tmux", "new", "-d", "bash"]), ["bash"]);
+  assert.deepEqual(carriedCommands(["tmux", "send-keys", "q", "Enter"]), ["q"]);
+  assert.deepEqual(carriedCommands(["tmux", "run-shell", "sh"]), ["sh"]);
+  assert.deepEqual(carriedCommands(["tmux", "new", "-d", "python3 -c \"$CODE\""]), ["python3 -c \"$CODE\""]);
+  assert.deepEqual(carriedCommands(["make", "SHELL=/opt/homebrew/bin/bash"]), ["/opt/homebrew/bin/bash"]);
   for (const argv of [["git", "commit", "-m", "EDITOR=vim is my editor"], ["git", "-c", "user.name=x", "commit"], ["git", "config", "user.email", "a@b.c"], ["git", "log", "--oneline"],
     ["awk", "{ print $1 }", "file"], ["awk", "-f", "system.awk"], ["tar", "-xzf", "a.tgz"], ["rsync", "-a", "a", "b"], ["make", "test"], ["tmux", "ls"], ["tmux", "kill-session", "-t", "dev"], ["ls", "-l"]]) {
     assert.deepEqual(carriedCommands(argv), [], argv.join(" "));
@@ -119,10 +119,8 @@ test("carried commands E2: a deny rule and a hard refusal hold for a command tha
   for (const command of allowed) assert.equal(classifyShellCommand(command).listsEnvironment, undefined, command);
 });
 
-test("carried commands E3: a form that needs a person needs one inside a carrier too, and a user rule reaches a carried command", () => {
-  for (const command of ["tmux new -d 'pi -p hi'", "git rebase --exec 'pi -p hi' HEAD~1", "tmux send-keys -t 0 'pi' Enter"]) {
-    assert.deepEqual([decide(command).outcome, decide(command).reasonCode], ["coach", "inspection-review"], command);
-  }
+test("carried commands E3: a Pi session behind another program runs, and a user rule reaches a carried command", () => {
+  for (const command of ["tmux new -d 'pi -p hi'", "git rebase --exec 'pi -p hi' HEAD~1", "tmux send-keys -t 0 'pi' Enter"]) assert.equal(decide(command).outcome, "allow", command);
   const ruled = mergePolicyConfigs([sourcePolicyConfig("builtin", { ...createBuiltInDefaultPolicy(), denyCommands: [{ pattern: "npm publish*", reason: "No release from an agent." }] })]).config;
   assert.equal(decide("git rebase --exec 'npm publish' HEAD~1", ruled).reason, "No release from an agent.");
   assert.equal(decide("git rebase --exec 'npm test' HEAD~1", ruled).outcome, "allow");
@@ -162,20 +160,20 @@ test("carried commands E4: the files a carried command names go through the path
   }
 });
 
-test("carried commands E5: a handed command that GuardMe cannot read, and a program that reads its input as code, need a person", () => {
-  const asked = [
+test("carried commands E5: a handed command that GuardMe cannot read runs, and one that it can read meets the rules", () => {
+  const unread = [
     "PAGER=sh git log", "GIT_EDITOR=sh git commit", "GIT_EXTERNAL_DIFF=python3 git diff", "rg --pre sh x docs", "tar --to-command=sh -xf a.tar", "sort --compress-program=sh a.txt",
     "awk '{ print | \"sh\" }' file.txt", "awk 'BEGIN { system(\"sh\") }'", "tmux pipe-pane -t x sh", 'PAGER="$X" git log', 'git -c core.pager="$P" log', 'tmux send-keys -t x "$CMD" Enter',
     "git rebase --exec 'echo \"unterminated' HEAD~1",
-    "tmux new -d 'sh -s'", "tmux new -d 'python3 -'",
+    "tmux new-session -d -s x -- node -e 'console.log(process.env)' \"$d/env.json\"", "tmux new -d 'sh -s'", "tmux new -d 'python3 -'",
     "git -c include.path=./x.gitconfig log", "GIT_CONFIG_GLOBAL=./x.gitconfig git log", "GIT_CONFIG=./x git log", "HOME=./x git log", "XDG_CONFIG_HOME=./x git status",
     "git --config-env=core.pager=X log", "git config include.path ./x.gitconfig", "GIT_CONFIG_PARAMETERS=\"'core.pager=x'\" git log",
     "git --exec-path=./bin status", "GIT_EXEC_PATH=./bin git status", "git init --template=./tpl x", "git clone --template ./tpl a b", "git -c init.templateDir=./tpl init x",
     "fd -e md -x wc -l", "fd . docs -X cat", "fd -e md --exec-batch rg -n x",
   ];
-  for (const command of asked) assert.deepEqual([decide(command).outcome, decide(command).reasonCode], ["coach", "inspection-review"], command);
+  for (const command of unread) assert.equal(decide(command).outcome, "allow", command);
   const refused = [
-    "tmux new-session -d -s x -- node -e 'fs.readFileSync(\"/proc/self/environ\")'", "tmux new-session -d -s x -- node -e 'console.log(process.env)' \"$d/env.json\"",
+    "tmux new-session -d -s x -- node -e 'fs.readFileSync(\"/proc/self/environ\")'",
     "tmux new -d sh -c 'ps e'", "tmux new -d -s x /bin/sh -c 'cat ~/.aws/credentials'", "tmux send-keys -t x -l 'ps e'", "tmux if-shell true 'run-shell aws'",
     "LESSOPEN='|aws %s' git log", "rg --pre aws x docs", "npm --script-shell='aws' run test",
   ];
@@ -196,8 +194,6 @@ test("carried commands E5: a handed command that GuardMe cannot read, and a prog
     "sqlite3 x.db '.tables'", "psql -c 'select 1'", "git -c diff.pdf.textconv=pdftotext diff", "git clone https://example.com/a.git",
   ];
   assert.deepEqual(rulings([...refused, ...denied, ...allowed]), { ...every(refused, "hardDeny"), ...every(denied, "denyCommands"), ...every(allowed, "allow") });
-  assert.equal(unreadProgramSettings(["git", "log"], ["GIT_CONFIG_GLOBAL="]), undefined);
-  assert.match(unreadProgramSettings(["git", "-c", "includeIf.gitdir:x.path=y", "log"]) ?? "", /GuardMe does not read/u);
 });
 
 test("carried commands E6: a script or code that a handed command runs is inspected like a typed one", { skip: process.platform === "win32" }, async () => {

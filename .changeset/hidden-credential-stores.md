@@ -1,5 +1,5 @@
 ---
-"@senad-d/guardme": patch
+"@senad-d/guardme": minor
 ---
 
 GuardMe hides the private keys and tokens of the home folder in what a tool returns.
@@ -13,7 +13,7 @@ The files:
 - Pi: `auth.json`, `mcp-auth.json`, `mcp.json`, `models.json` and `litellm.json` in `~/.pi/agent`, the same files in a folder that `PI_CODING_AGENT_DIR` names, and `.pi/mcp.json` of the project.
 - SSH: each file directly in `~/.ssh` that holds a private key.
 - Cloud: `~/.aws/credentials`, the `.json` files in `~/.aws/sso/cache` and `~/.aws/cli/cache`, the default credentials of Google Cloud, the token cache of Azure, and the settings of doctl, Fly, boto, s3cmd and rclone.
-- git and registries: `~/.config/gh/hosts.yml`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.docker/config.json`, the registry logins of Helm and Cargo, and `~/.gradle/gradle.properties`.
+- git and registries: `~/.config/gh/hosts.yml`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.docker/config.json`, the registry logins of Helm and Cargo, `~/.gradle/gradle.properties` and `~/.m2/settings.xml`.
 - Clusters and infrastructure: `~/.kube/config`, the Terraform and Pulumi credentials, `~/.vault-token` and `~/.my.cnf`.
 - Other assistants: `~/.codex/auth.json` and `~/.claude.json`.
 - A file that a policy file names in full under `zeroAccessPaths` or `protectedCredentialPaths`. An orchestrator that keeps the secrets of its agents in one protected file gets them hidden this way.
@@ -35,7 +35,7 @@ Two more changes come with it:
 Costs and limits:
 
 - GuardMe reads the private keys and tokens of the user who runs Pi into the memory of the Pi process. It writes them nowhere and sends them to no one.
-- Not read: a key file outside `~/.ssh` or in a folder inside it, a store that is no text (a keychain, a browser profile, `~/.gnupg`), a store in another format (`~/.pgpass`, `~/.m2/settings.xml`), a shell history, a file of more than 256 KB and more than 32 files of one folder.
+- Not read: a store that is no text (a keychain, a browser profile, `~/.gnupg`), a store in another format (`~/.pgpass`), a shell history, a file of more than 4 MB and more than 32 files of one folder.
 - A value that a program decodes or changes before it prints it is not found, such as the password inside the `auth` text of `~/.docker/config.json`.
 - A value that a program sends over the network without printing it is not stopped.
 

@@ -31,12 +31,12 @@ test("outside paths are testable and readable while writes and cd keep the proje
   }
   for (const command of [
     `[ -d ${sibling} ] && cp a ${sibling}/`,
-    `test -d ${sibling}; cd ${sibling}`,
     "test -f ~/.ssh/id_rsa",
     "[ -e ~/.aws/credentials ]",
   ]) {
     assert.equal((await evaluate(command, cwd)).outcome, "deny", command);
   }
+  assert.equal((await evaluate(`test -d ${sibling}; cd ${sibling}`, cwd)).outcome, "coach", "entering a folder outside the project asks once");
 });
 
 test("force pushes and hard resets need approval while ordinary git pushes and resets do not", async () => {

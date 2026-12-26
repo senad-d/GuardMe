@@ -73,45 +73,40 @@ export function beginGuardMeAgentTurn(): void {
   };
 }
 
-export function agentApprovalEligibility(fingerprint: string): AgentApprovalEligibility {
-  if (!currentSessionState) {
+export function agentApprovalEligibility(call: string, parts: readonly string[]): AgentApprovalEligibility {
+  if (!currentSessionState || parts.length === 0) {
     return "unseen";
   }
-  const blockedTurn = currentSessionState.agentApprovals.blockedTurnByFingerprint.get(fingerprint);
-  if (blockedTurn === undefined) {
+  const { blockedTurnByFingerprint, currentTurn } = currentSessionState.agentApprovals;
+  const blockedTurns = parts.map((part) => blockedTurnByFingerprint.get(blockedPartKey(call, part)));
+  if (blockedTurns.includes(undefined)) {
     return "unseen";
   }
-  return blockedTurn < currentSessionState.agentApprovals.currentTurn ? "later-turn" : "same-turn";
+  return blockedTurns.every((turn) => turn !== undefined && turn < currentTurn) ? "later-turn" : "same-turn";
 }
 
-export function recordAgentApprovalBlock(fingerprint: string): void {
-  if (!currentSessionState || currentSessionState.agentApprovals.blockedTurnByFingerprint.has(fingerprint)) {
+export function recordAgentApprovalBlock(call: string, parts: readonly string[]): void {
+  if (!currentSessionState) {
     return;
   }
-  const blockedTurnByFingerprint = new Map(currentSessionState.agentApprovals.blockedTurnByFingerprint);
-  blockedTurnByFingerprint.set(fingerprint, currentSessionState.agentApprovals.currentTurn);
+  const { agentApprovals } = currentSessionState;
+  const otherCalls = [...agentApprovals.blockedTurnByFingerprint].filter(([key]) => !key.startsWith(blockedPartKey(call, "")));
+  const blocked = parts.map((part) => [blockedPartKey(call, part), agentApprovals.currentTurn] as const);
   currentSessionState = {
     ...currentSessionState,
     agentApprovals: {
-      ...currentSessionState.agentApprovals,
-      blockedTurnByFingerprint,
+      ...agentApprovals,
+      blockedTurnByFingerprint: new Map([...otherCalls, ...blocked]),
     },
   };
 }
 
-export function deferAgentApproval(fingerprint: string): void {
-  if (!currentSessionState) {
-    return;
-  }
-  const blockedTurnByFingerprint = new Map(currentSessionState.agentApprovals.blockedTurnByFingerprint);
-  blockedTurnByFingerprint.set(fingerprint, currentSessionState.agentApprovals.currentTurn);
-  currentSessionState = {
-    ...currentSessionState,
-    agentApprovals: {
-      ...currentSessionState.agentApprovals,
-      blockedTurnByFingerprint,
-    },
-  };
+export function consumeAgentApproval(call: string): void {
+  recordAgentApprovalBlock(call, []);
+}
+
+function blockedPartKey(call: string, part: string): string {
+  return `${call} ${part}`;
 }
 
 export function recordSessionAgentAllow(fingerprint: string): void {
@@ -131,21 +126,6 @@ export function recordSessionAgentAllow(fingerprint: string): void {
 
 export function hasSessionAgentAllow(fingerprint: string): boolean {
   return currentSessionState?.agentApprovals.sessionAllowedFingerprints.has(fingerprint) ?? false;
-}
-
-export function consumeAgentApproval(fingerprint: string): void {
-  if (!currentSessionState?.agentApprovals.blockedTurnByFingerprint.has(fingerprint)) {
-    return;
-  }
-  const blockedTurnByFingerprint = new Map(currentSessionState.agentApprovals.blockedTurnByFingerprint);
-  blockedTurnByFingerprint.delete(fingerprint);
-  currentSessionState = {
-    ...currentSessionState,
-    agentApprovals: {
-      ...currentSessionState.agentApprovals,
-      blockedTurnByFingerprint,
-    },
-  };
 }
 
 export function recordGuardMeGuidance(guidance: Omit<GuardMeGuidanceEvent, "timestamp">): void {

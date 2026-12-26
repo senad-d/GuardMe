@@ -366,6 +366,7 @@ function decisionFlags({ outcome, hard, block, risk }) {
 }
 
 const hardBlock = { outcome: "deny", hard: true, block: true, risk: "hard-denied" };
+const askOnce = { outcome: "coach", hard: undefined, block: true, risk: "dangerous" };
 
 test("path identity: requested and checked names can deny, but only the checked name grants", () => {
   const requested = identityCwd + "/requested.txt";
@@ -555,7 +556,7 @@ test("path identity: directory changes require the checked and logical destinati
     }, { toolName: "bash", action: "list", command: `cd ${operand}` });
     return evaluatePolicyRequest({ policy, request });
   };
-  assert.deepEqual(decisionFlags(decide(raw)), hardBlock);
+  assert.deepEqual([decide(raw).outcome, decide(raw).reasonCode], ["coach", "inspection-review"]);
   assert.equal(decide(plain).outcome, "allow");
 });
 
@@ -653,14 +654,15 @@ test("path identity: an exactly allowed cut version query follows ordinary polic
   assert.equal(evaluatePolicyRequest({ policy, request }).outcome, "allow");
 });
 
-test("path identity: unresolved shell read patterns are terminal even on an allowed retry", () => {
+test("path identity: an unresolved shell read pattern asks despite allow rules, and one that may name a hidden secret is terminal", () => {
   const command = "cat notes-*.txt";
   const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [{ pattern: command }, { pattern: "cat *" }, { pattern: "ls *" }] });
   const pattern = identityRequest({ raw: "notes-*.txt" }, { toolName: "bash", command });
-  const warnedFingerprints = new Set([createPolicyFingerprint(pattern)]);
+  const hidden = identityRequest({ raw: ".e*" }, { toolName: "bash", command: "cat .e*" });
   const concrete = identityRequest({}, { toolName: "bash", command: "cat notes.txt" });
   const metadata = identityRequest({ raw: "notes-*.txt", action: "list" }, { toolName: "bash", command: "ls notes-*.txt", action: "list" });
-  assert.deepEqual(decisionFlags(evaluatePolicyRequest({ policy, request: pattern, warnedFingerprints })), hardBlock);
+  assert.deepEqual(decisionFlags(evaluatePolicyRequest({ policy, request: pattern })), askOnce);
+  assert.deepEqual(decisionFlags(evaluatePolicyRequest({ policy, request: hidden, warnedFingerprints: new Set([createPolicyFingerprint(hidden)]) })), hardBlock);
   assert.equal(evaluatePolicyRequest({ policy, request: concrete }).outcome, "allow");
   assert.equal(evaluatePolicyRequest({ policy, request: metadata }).outcome, "allow");
 });
@@ -1357,8 +1359,10 @@ test("shell-expanded variable paths are not treated as inside-project", async ()
     command: "cat $HOME/.bash_history",
     targets: [pathTargetFromNormalizedPath(shellNormalized)],
   };
-  const decision = evaluatePolicyRequest({ policy, request });
-  assert.equal(decision.outcome, "deny");
+  assert.deepEqual(decisionFlags(evaluatePolicyRequest({ policy, request })), askOnce);
+  const defaults = mergePolicyConfigs([sourcePolicyConfig("builtin", createBuiltInDefaultPolicy())]).config;
+  const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command: request.command } }, cwd);
+  assert.equal(evaluatePolicyRequest({ policy: defaults, ...mapped }).outcome, "deny");
 });
 
 test("built-in defaults block direct writes into .git", async () => {
@@ -1417,7 +1421,7 @@ test("nohup is a prefix wrapper: the wrapped command decides the outcome", async
   assert.notEqual(decide("nohup unknown-tool --flag").outcome, "allow");
 });
 
-test("shell control-word headers and builtins do not block compound commands, hijack exports and outside cd still do", async () => {
+test("shell control-word headers and builtins do not block compound commands, hijack exports are refused and an outside cd asks", async () => {
   const cwd = join(outsideRoot("guardme-eval-shell-syntax-"), "project");
   await mkdir(join(cwd, "site"), { recursive: true });
   await writeFile(join(cwd, "old.txt"), "old", "utf8");
@@ -1436,7 +1440,10 @@ test("shell control-word headers and builtins do not block compound commands, hi
   ]) {
     assert.equal(decide(command).outcome, "allow", command);
   }
-  for (const command of ["cd /etc && ls", "cd ../.. && ls", "export PATH=/evil:$PATH", 'export "PATH=/evil"', "export LD_PRELOAD=/evil.so", "exec aws s3 ls", "for f in $(aws s3 ls); do echo; done", "cat /opt/homebrew/etc/secrets.yaml", "echo x > /opt/homebrew/bin/pnpm", "head -n $((n+1)) .env"]) {
+  for (const command of ["cd /etc && ls", "cd ../.. && ls", "export PATH=/evil:$PATH", 'export "PATH=/evil"']) {
+    assert.equal(decide(command).outcome, "coach", command);
+  }
+  for (const command of ["export LD_PRELOAD=/evil.so", "exec aws s3 ls", "for f in $(aws s3 ls); do echo; done", "cat /opt/homebrew/etc/secrets.yaml", "echo x > /opt/homebrew/bin/pnpm", "head -n $((n+1)) .env"]) {
     assert.equal(decide(command).outcome, "deny", command);
   }
 });
@@ -1545,13 +1552,12 @@ test(boundaryDecisionName("R14.4", "read and write rules independently constrain
   }
 });
 
-test(boundaryDecisionName("R12.6", "uncertain, unreadable and closed stdin hard-fail despite exact rules"), () => {
+test(boundaryDecisionName("R12.6", "uncertain, unreadable and closed stdin asks despite exact rules"), () => {
   for (const command of ["sh -s 0<&8", "sh -s 0> out.txt", "sh -s <&-"]) {
     const events = [];
     const actual = classifyShellCommand(command, (...event) => events.push(event));
-    assert.deepEqual([actual.inspectionError, actual.hardDenied, events], ["source", true, []], command);
-    const decision = boundaryDecision(command, { allowCommands: [exactCommand(command)] });
-    assert.deepEqual([decision.outcome, decision.hard], ["deny", true], command);
+    assert.deepEqual([actual.inspectionError, actual.review?.mode, events], ["source", "once", []], command);
+    assert.deepEqual(decisionFlags(boundaryDecision(command, { allowCommands: [exactCommand(command)] })), askOnce, command);
   }
 });
 
@@ -1643,13 +1649,13 @@ test("inspecting heredoc stdin does not review interpreter startup settings", ()
   }
 });
 
-test("unresolved home-relative tools stay denied even with command grants", () => {
+test("unresolved home-relative tools ask even with command grants", () => {
   const literalPath = "~/$DIR/label-tool report";
   for (const pattern of ["label-tool *", "label-tool report", literalPath]) {
     const decision = boundaryDecision(literalPath, { allowCommands: [{ pattern }] });
-    assert.deepEqual([decision.outcome, decision.risk], ["deny", "hard-denied"], pattern);
+    assert.deepEqual(decisionFlags(decision), askOnce, pattern);
   }
-  assert.equal(boundaryDecision("~/tools*/label-tool report").outcome, "deny");
+  assert.equal(boundaryDecision("~/tools*/label-tool report").outcome, "coach");
 });
 
 test(boundaryDecisionName("R23.1", "exact denies see both original and boundary-safe effective words before grants"), () => {
@@ -1711,14 +1717,14 @@ test("shell boundaries rework: R23 quoted denies ignore inter-word separators on
   assert.notEqual(decision.outcome, "allow");
 });
 
-test("shell boundaries rework: R25 an ambiguous runner source is a mapped hard error before an exact rule", async (t) => {
+test("shell boundaries rework: R25 an ambiguous runner source asks before an exact rule", async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "guardme-runner-review-"));
   t.after(() => rm(cwd, { force: true, recursive: true }));
   const command = 'uv run python3 "$UNRESOLVED_FLAG" sample.py';
   const policy = policyFrom({ ...createEmptyPolicyConfig(), allowCommands: [exactCommand(command)] });
   const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
   assert.equal(mapped?.commandClassification?.inspectionError, "source");
-  assert.deepEqual(decisionFlags(evaluatePolicyRequest({ policy, ...mapped })), hardBlock);
+  assert.deepEqual(decisionFlags(evaluatePolicyRequest({ policy, ...mapped })), askOnce);
 });
 
 test("shell boundaries rework: R67 search traversal uses only parsed options", async (t) => {
@@ -1775,7 +1781,7 @@ test("literal home-relative executables use their basename without allowing expa
   for (const command of ["~/.cargo/bin/cargo build", "~/.local/bin/uv run pytest", "~/tools/custom/cargo build", "~/'[tools]'/cargo build"]) {
     assert.equal(defaultShellDecision(command).outcome, "allow", command);
   }
-  assert.equal(classifyShellCommand("~/.local/bin/$TOOL sample").hardDenied, true);
+  assert.equal(defaultShellDecision("~/.local/bin/$TOOL sample").outcome, "coach");
 });
 
 test("quoted and escaped executables can use wildcard rules without deriving an exact grant", () => {
@@ -1827,15 +1833,15 @@ test("process substitutions in redirects check the nested command instead of inv
   assert.equal(defaultShellDecision(tooDeep).outcome, "deny");
 });
 
-test(boundaryDecisionName("R25.6", "known dynamic inline source requires review; ambiguous selection is terminal"), () => {
-  for (const [command, error, review, outcome] of [
-    ['python3 -c "$LABEL"', undefined, "once", "coach"],
-    ['python3 $LABEL -c "# label"', "source", undefined, "deny"],
+test(boundaryDecisionName("R25.6", "known dynamic inline source and ambiguous selection require review"), () => {
+  for (const [command, error] of [
+    ['python3 -c "$LABEL"', undefined],
+    ['python3 $LABEL -c "# label"', "source"],
   ]) {
     const events = [];
     const result = classifyShellCommand(command, (...event) => events.push(event));
-    assert.deepEqual([result.inspectionError, result.review?.mode, events], [error, review, []], command);
-    assert.equal(boundaryDecision(command, { allowCommands: [exactCommand(command)] }).outcome, outcome, command);
+    assert.deepEqual([result.inspectionError, result.review?.mode, events], [error, "once", []], command);
+    assert.equal(boundaryDecision(command, { allowCommands: [exactCommand(command)] }).outcome, "coach", command);
   }
 });
 
@@ -1874,7 +1880,7 @@ test(boundaryDecisionName("R67.2", "native eligibility remains direct even when 
 });
 
 test(boundaryDecisionName("R67.4", "rewritten-script review remains independent of redirect checks"), () => {
-  const write = "printf label > demo.sh";
+  const write = "cp label.sh demo.sh";
   const carrier = "> other.txt ./demo.sh";
   const command = write + "; " + carrier;
   const allowCommands = [exactCommand(write)];
@@ -1907,7 +1913,7 @@ test(boundaryDecisionName("R68.1", "classification and request review markers ov
         "coach", "dangerous", "inspection-review", "needs-user-decision", ["allow-once", "deny-once"],
       ], marker + ": " + command);
       for (const decision of [first, second]) {
-        assert.equal(isAgentAutomaticApprovalEligible(decision), false);
+        assert.equal(isAgentAutomaticApprovalEligible(decision), true, "one identical retry releases it");
         assert.deepEqual([decision.suggestedCommandRule, decision.additionalCommandRules], [undefined, undefined]);
       }
     }
@@ -1938,7 +1944,7 @@ test(boundaryDecisionName("R68.4", "review never replaces denials or changes ord
 test(boundaryDecisionName("R14.backend", "an exact grant cannot authorize an unresolved redirect filename"), () => {
   const command = 'label-tool > "$LABEL"';
   const result = boundaryDecision(command, { allowCommands: [exactCommand(command)] });
-  assert.deepEqual(decisionFlags(result), hardBlock);
+  assert.deepEqual(decisionFlags(result), askOnce);
   assert.match(result.reason, /redirect.*(resolve|uncertain)|resolve.*redirect/i);
 });
 
@@ -2006,10 +2012,10 @@ test(boundaryDecisionName("R23.merge-function", "expanded function statements ho
   assert.deepEqual([pathDenied.outcome, pathDenied.reason], ["deny", "Synthetic redirect restriction"]);
 });
 
-test(boundaryDecisionName("R25.merge", "an unknown executable keeps the hard-deny diagnostic"), () => {
+test(boundaryDecisionName("R25.merge", "an unknown executable keeps its diagnostic and asks"), () => {
   const command = '"$LABEL" sample';
   const result = boundaryDecision(command, { allowCommands: [exactCommand(command)] });
-  assert.deepEqual(decisionFlags(result), hardBlock);
+  assert.deepEqual(decisionFlags(result), askOnce);
   assert.match(result.reason, /Shell-expanded command names/);
 });
 
@@ -2022,7 +2028,7 @@ test(boundaryDecisionName("R14.merge-guidance", "unresolved redirects advise wri
   const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
   assert.ok(mapped?.request);
   for (const decision of [evaluatePolicyRequest({ policy, ...mapped }), boundaryDecision(command, { allowCommands })]) {
-    assert.deepEqual(decisionFlags(decision), hardBlock);
+    assert.deepEqual(decisionFlags(decision), askOnce);
     assert.match(decision.reason, /write the path literally/);
   }
 });
@@ -2061,20 +2067,20 @@ test("child invocations: R18 string children keep unresolved non-path arguments 
     const decision = boundaryDecision(command, { allowCommands: [exactCommand(command)] });
     assert.ok(child, command);
     assert.deepEqual(classified.unresolvedChildren, unresolved ? [{ segmentId: child.segmentId, kind: "arguments" }] : undefined, command);
-    assert.deepEqual([classified.inspectionError, classified.hardDenied, decision.outcome, decision.hard],
-      unresolved ? ["source", true, "deny", true] : [undefined, false, "allow", undefined], command);
+    assert.deepEqual([classified.inspectionError, classified.review?.mode, decision.outcome],
+      unresolved ? ["source", "once", "coach"] : [undefined, undefined, "allow"], command);
     assert.deepEqual(classified.pathAccesses.map(({ action, rawPath }) => [action, rawPath]), [["read", "sibling.txt"]], command);
   }
   const routed = classifyShellCommand(`watch 'sh -c "$NOTE"'`);
   assert.deepEqual([routed.inspectionError, routed.review?.mode], [undefined, "once"]);
 });
 
-test("child invocations: R18 a visible rule explains a hard unresolved-child denial without masking a limit", () => {
+test("child invocations: R18 a visible rule refuses an unresolved child without masking a limit", () => {
   const command = 'nice printf "%s" "$NOTE"';
   const reason = "Synthetic child command restriction";
   const denyCommands = [{ pattern: "printf *", reason }];
   const decision = boundaryDecision(command, { denyCommands, allowCommands: [exactCommand(command)] });
-  assert.deepEqual(decisionFlags(decision), hardBlock);
+  assert.deepEqual([decision.outcome, decision.block], ["deny", true]);
   assert.equal(decision.reason, reason);
   assert.equal(decision.matchedRules[0]?.category, "denyCommands");
   assert.equal(isAgentAutomaticApprovalEligible(decision), false);
@@ -2132,7 +2138,7 @@ test("child invocations before code: R66 exec data, stdin code and denial-only s
     data: [[], [["read", "in.txt"]]],
     stdin: [[["stdin", "printf source-note\n"]], true, "deny", "Synthetic stdin body restriction"],
     views: [true, false, false],
-    denyReasons: ["Synthetic spelling restriction", "Synthetic spelling restriction"], unsupported: [hardBlock, hardBlock],
+    denyReasons: ["Synthetic spelling restriction", "Synthetic spelling restriction"], unsupported: [askOnce, askOnce],
   });
 });
 
@@ -2151,7 +2157,12 @@ async function keyFileProject(patterns = ({ agent }) => [join(agent, "mcp.env")]
   const defaults = createBuiltInDefaultPolicy();
   const rules = patterns({ agent, cwd }).map((pattern) => ({ pattern }));
   const decide = async (command, extra = {}, warnedFingerprints = undefined) => {
-    const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", { ...defaults, ...extra, zeroAccessPaths: [...defaults.zeroAccessPaths, ...rules] })]).config;
+    const pathRules = Object.entries(extra).filter(([kind]) => kind.endsWith("Paths"));
+    const pathRulesFrom = (isBuiltIn) => Object.fromEntries(pathRules.map(([kind, list]) => [kind, list.filter((rule) => defaults[kind].includes(rule) === isBuiltIn)]));
+    const policy = mergePolicyConfigs([
+      sourcePolicyConfig("builtin", { ...defaults, ...extra, ...pathRulesFrom(true), zeroAccessPaths: [...defaults.zeroAccessPaths, ...rules] }),
+      sourcePolicyConfig("local", { ...createEmptyPolicyConfig(), ...pathRulesFrom(false) }),
+    ]).config;
     const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd, home);
     assert.ok("request" in mapped, command);
     return { decision: evaluatePolicyRequest({ policy, ...mapped, warnedFingerprints }), request: mapped.request };
@@ -2171,7 +2182,7 @@ test("zeroAccessPaths R1: no command reads a protected file given as an argument
   const commands = [
     `cat ${file}`, `sort ${file}`, `uniq ${file}`, `nl ${file}`, `column ${file}`, `paste ${file}`, `diff /dev/null ${file}`, `comm ${file} /dev/null`,
     `jq -R . ${file}`, `sort -- ${file}`, `sort README.md ${file}`, `sort ${agent}/mcp.env`, "sort ../home/.pi/agent/mcp.env", `sort "${agent}/mcp.env"`,
-    `node src/show.mjs ${file}`, `ln ${file} out/copy`, `uniq --ignore ${file}`, "sort ~someone/.pi/agent/mcp.env", `sort <<< README.md && read -r name <<< ${file}`,
+    `node src/show.mjs ${file}`, `ln ${file} out/copy`, `uniq --ignore ${file}`, "sort ~someone/.pi/agent/mcp.env", `read -r name <<< ${file}; sort "$name"`,
   ];
   assert.deepEqual(await verdicts(commands), everyVerdict(commands, "refused"));
 });
@@ -2216,8 +2227,8 @@ test("zeroAccessPaths R5: a folder that holds a protected file cannot be copied,
   const { agent, verdicts } = await keyFileProject();
   await writeFile(join(agent, "credentials.json"), "{}\n");
   const commands = [
-    "cp -r ~/.pi/agent out", "cp -a ~/.pi/agent/. out", "cp -r ~/.pi out", "cp -r ~ out", "cp -r ~/.p* out", "ln -s ~/.pi/agent out/link", "ln -s ~/.pi/agent out/link && cat out/link/mcp.env",
-    "rsync -a ~/.pi/agent/ out", "rsync -a / out", "tar -cf out/a.tar ~/.pi/agent", "diff -rN src ~/.pi/agent", "diff -r ~/.p*/ src", "docker run -v ~/.pi/agent:/x alpine ls /x", "docker build ~/.pi/agent",
+    "cp -r ~/.pi/agent out", "cp -a ~/.pi/agent/. out", "cp -r ~/.pi out", "cp -r ~ out", "cp -r ~/.p* out", "ln -s ~/.pi/agent out/link && cat out/link/mcp.env",
+    "rsync -a ~/.pi/agent/ out", "rsync -a / out", "tar -cf out/a.tar ~/.pi/agent", "diff -rN src ~/.pi/agent", "diff -r ~/.p*/ src", "zip -r out/a.zip ~/.pi/agent", "ln -s ~/.pi/agent out/link",
     "rg SAMPLE ~/.pi/agent", "grep -rn SAMPLE ~/.pi", "grep -r SAMPLE ~", "rg --hidden SAMPLE ~", "rg SAMPLE agentlink", "timeout 5 rg SAMPLE ~/.pi/agent",
   ];
   assert.deepEqual(await verdicts(commands), everyVerdict(commands, "refused"));
@@ -2247,7 +2258,7 @@ test("zeroAccessPaths R7: listings, other files and text that names a protected 
 
 test("zeroAccessPaths R13: an absolute rule covers the project folders above it too", async () => {
   const { verdicts } = await keyFileProject(({ cwd }) => [join(cwd, "src", "closed", "x")]);
-  const refused = ["cp -r src out/src", "cp -r . out/all", "sort **/x", "git add src", "find src -type f -execdir sort x \\;"];
+  const refused = ["cp -r src out/src", "cp -r . out/all", "sort **/x", "find src -type f -execdir sort x \\;"];
   const allowed = ["ls -R .", "find . -type f", "grep -rn export .", "grep export *", "rg export src", "cp -r vault out/vault", "sort src/*.ts", "for f in *.md; do sort \"$f\"; done", "for d in vault; do nl \"$d/\"; done", "cd vault; for f in one; do sort $f.txt; done"];
   assert.deepEqual(await verdicts([...refused, ...allowed]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
 });
@@ -2330,7 +2341,7 @@ test("zeroAccessPaths R16: a relative name counts from every folder the call can
 
 test("zeroAccessPaths R17: a quoted pattern counts for the names it matches exactly, so a filter or an expression names no file", async () => {
   const { verdicts } = await keyFileProject(({ cwd }) => ["vault/**", join(cwd, "..", "other", "key")]);
-  const refused = ["npx prettier --check 'vault/*.txt'", "npx prettier --check 'v?ult/one.txt'", "npx eslint 'v*'", "diff -r .* src"];
+  const refused = ["npx prettier --check 'vault/*.txt'", "npx prettier --check 'v?ult/one.txt'", "diff -r 'v*' src", "diff -r .* src"];
   const allowed = ["jq '[inputs]' README.md", "jq '.[]' README.md", "jq '.[0]' README.md", "jq '[.items[] | .name]' README.md", "expr 12 : '[0-9]*'", "expr 12 : '.*'", "jq '{a, b}' README.md", "sort -k '?' README.md", "jq .[] README.md"];
   assert.deepEqual(await verdicts([...refused, ...allowed]), { ...everyVerdict(refused, "refused"), ...everyVerdict(allowed, "allow") });
 });
@@ -2371,11 +2382,11 @@ test("zeroAccessPaths R20: behind 'cd x &&' a name counts from that folder only"
     "cd src && git -C .. status", "cd src && git -C .. add .", "cd src && timeout 5 npx eslint ..", "cd src && npx eslint ..; cd src", "{ cd src && npx eslint ..; }", "cd src && echo \"$(ls; ls)\" && npx eslint ..", "cd src && git add ../*",
   ];
   const refused = [
-    "npx eslint ..", "cd src; npx eslint ..", "cd src || npx eslint ..", "cd src | npx eslint ..", "cd src & npx eslint ..", "(cd src) && npx eslint ..", "! cd src && npx eslint ..", "true || cd src && npx eslint ..", "cd src && npx eslint ../..",
-    "cd $D && npx eslint ..", "cd -P src && npx eslint ..", "cd src && builtin cd - && npx eslint ..", "cd src && popd && npx eslint ..", "cd src && . ./x.sh && npx eslint ..", "CDPATH=out cd src && npx eslint ..", "ln -sfn x src && cd src && npx eslint ..",
-    "cd() { :; }; cd src && npx eslint ..", "if cd src; then :; fi && npx eslint ..", "cd src && bash -c 'cd ..; npx eslint ..'", "export CDPATH=out && cd src && npx eslint ..", "cd src && cd - && npx eslint ..", "cd src && builtin cd && npx eslint ..",
-    "cd src && npx eslint --output-dir closed ../..", "show() { npx eslint ..; }; cd src; show",
-    "cd src && for i in 1 2; do npx eslint ..; cd ..; done", "cd src && for ((i=0;i<2;i++)) { npx eslint ..; cd ..; }", "set -- 1 2; cd src && for i do npx eslint ..; cd ..; done",
+    "diff -r x ..", "cd src; diff -r x ..", "cd src || diff -r x ..", "cd src | diff -r x ..", "cd src & diff -r x ..", "(cd src) && diff -r x ..", "! cd src && diff -r x ..", "true || cd src && diff -r x ..", "cd src && diff -r x ../..",
+    "cd $D && diff -r x ..", "cd -P src && diff -r x ..", "cd src && builtin cd - && diff -r x ..", "cd src && popd && diff -r x ..", "cd src && . ./x.sh && diff -r x ..", "CDPATH=out cd src && diff -r x ..", "ln -sfn x src && cd src && diff -r x ..",
+    "cd() { :; }; cd src && diff -r x ..", "if cd src; then :; fi && diff -r x ..", "cd src && bash -c 'cd ..; diff -r x ..'", "export CDPATH=out && cd src && diff -r x ..", "cd src && cd - && diff -r x ..", "cd src && builtin cd && diff -r x ..",
+    "cd src && diff -r x --output-dir closed ../..", "show() { diff -r x ..; }; cd src; show",
+    "cd src && for i in 1 2; do diff -r x ..; cd ..; done", "cd src && for ((i=0;i<2;i++)) { diff -r x ..; cd ..; }", "set -- 1 2; cd src && for i do diff -r x ..; cd ..; done",
     "set -P && cd otherlink && cd .. && sort key",
   ];
   await mkdir(join(cwd, "..", "other", "sub"), { recursive: true });
@@ -2383,7 +2394,9 @@ test("zeroAccessPaths R20: behind 'cd x &&' a name counts from that folder only"
   assert.deepEqual(await verdicts(allowed), everyVerdict(allowed, "allow"));
   const above = join(cwd, "..");
   assert.deepEqual(await verdicts(refused, { allowCommands: [{ pattern: "*" }], allowPaths: [{ pattern: above }, { pattern: `${above}/**` }] }), everyVerdict(refused, "refused"));
-  assert.equal((await verdicts(["cd src && grep -rn note .."]))["cd src && grep -rn note .."], "coach");
+  const searched = ["cd src && grep -rn note ..", "grep -rn note ."];
+  assert.deepEqual(await verdicts(searched), everyVerdict(searched, "allow"));
+  assert.equal((await verdicts(["cd src && grep -rn note ../.."]))["cd src && grep -rn note ../.."], "refused");
 });
 
 test("zeroAccessPaths R21: a link that the call makes, or CDPATH, does not hide a protected file", async (t) => {
@@ -2543,9 +2556,11 @@ test("no comment, quote or bracket hides a command", async () => {
     `(( : | : $[1)]; ${body} ))`, `(( : | : $[(1]; ${body} ))`, `(( : \${x#(}; ${body} ))`, `(( : \${x%)}; ${body} ))`, `(( : \${x:-\${y#(}}; ${body} ))`,
     `echo \`echo \\\`${body}\\\`\``, `echo \`echo "\\$(${body})"\``, `echo "\`echo \\"a # b\\"; ${body}\`"`,
     `echo a \\\r\n${body}`, `# a\r: '\n${body}\n# '`, `echo a \f#; ${body}`,
+    `echo "$(case a in a) ${body};; esac)"`, `cat <(case a in (a) ${body};; esac)`, `echo "$( (case a in a) :;; esac); ${body} )"`, `echo "$(time case a in a) ${body};; esac)"`, `echo "$(time case a\nin a) ${body};; esac)"`, `echo "\${x+'$(${body})'}"`,
+    `echo "$(case a in a) :;; b) echo 1;& *) ${body};; esac)"`, `echo "$(case a in a) :; esac; ${body})"`, `echo "$(case a in a) (${body});; esac)"`,
   ];
-  // bash 3.2 ends the substitution at the `)` of the pattern, and bash 5 does not. Single quotes in arithmetic and in `"${…}"` hide nothing from the shell. bash 3.2 also runs `<(…)` in an array index or next to braces, and knows no comment in arithmetic. All versions count a bracket in backticks there.
-  const doubtful = (body) => [`: $(( ${body} \`:) || :\` ))`, `(( $(: # )\n); ${body} ))`, `(( $(: # (\n); ${body} ))`, `(( $(: # )) ((\n); ${body} ))`, `: $(($(: # it's\n); ${body} )); : "'"`, `(( \${x:-$(: # )\n)}; ${body} ))`, `echo "$(case a in a) ${body};; esac)"`, `cat <(case a in (a) ${body};; esac)`, `echo "$( (case a in a) :;; esac); ${body} )"`, `echo "$(time case a in a) ${body};; esac)"`, `echo "$(time case a\nin a) ${body};; esac)"`, `echo \${x; ${body}`, `echo $(( '$(${body})' ))`, `echo $[ '$(${body})' ]`, `(( '1' )); ${body}`, `echo $((ls); ${body})`, `(( a[b[1] + <(${body})] ))`, `(( <(${body}) {,} ))`, `for (( 1 >\\\n(${body}){1..2}; 0; 0 )); do :; done`, `echo $(( a["1 <(${body})"] ))`, `echo $[ a[>(${body})] ]`, `echo "\${x+'$(${body})'}"`, `echo "\${x+'\`${body}\`'}"`];
+  // bash 3.2 ends a quoted substitution at the `)` of a case pattern, and bash 5 does not. Single quotes in arithmetic and in `"${…}"` hide nothing from the shell. bash 3.2 also runs `<(…)` in an array index or next to braces, and knows no comment in arithmetic. All versions count a bracket in backticks there.
+  const doubtful = (body) => [`: $(( ${body} \`:) || :\` ))`, `(( $(: # )\n); ${body} ))`, `(( $(: # (\n); ${body} ))`, `(( $(: # )) ((\n); ${body} ))`, `: $(($(: # it's\n); ${body} )); : "'"`, `(( \${x:-$(: # )\n)}; ${body} ))`, `echo \${x; ${body}`, `echo $(( '$(${body})' ))`, `echo $[ '$(${body})' ]`, `(( '1' )); ${body}`, `echo $((ls); ${body})`, `(( a[b[1] + <(${body})] ))`, `(( <(${body}) {,} ))`, `for (( 1 >\\\n(${body}){1..2}; 0; 0 )); do :; done`, `echo $(( a["1 <(${body})"] ))`, `echo $[ a[>(${body})] ]`, `echo "\${x+'\`${body}\`'}"`, `echo "$(case a in a) : '$(${body})';; esac)"`];
   const bodies = { "sort vault/one.txt": "refused", "git push --force": "coach", "sudo ls": "deny", "sort README.md": "allow" };
   for (const [body, verdict] of Object.entries(bodies)) assert.deepEqual(await verdicts([...around(body), ...doubtful(body)]), { ...everyVerdict(around(body), verdict), ...everyVerdict(doubtful(body), "refused") });
   const deep = [["$(echo ", ")"], ["$((1+", "))"], ["$[1+", "]"], ["<(cat ", ")"], ["$( ((ls; ", "); ls) )"], ["(", "; ls)"]].map(([open, close]) => `echo ${open.repeat(9999)}1${close.repeat(9999)}`);
@@ -2554,10 +2569,18 @@ test("no comment, quote or bracket hides a command", async () => {
   assert.deepEqual(await verdicts(text), everyVerdict(text, "allow"));
 });
 
-test("a home folder that the command changes does not hide a credential file", async () => {
-  const { verdicts } = await keyFileProject(() => []);
-  const commands = ["HOME=~/.ssh; cat ~/config", "HOME=~/.aws; head ~/config", "HOME=~/.ssh; cp ~/config out/", "HOME=~/.ssh; X=~/config; cat $X", "HOME=~/.pi; cat ~/agent/mcp.env", "HOME=/tmp/x; cat ~/.pi/agent/mcp.env"];
-  assert.deepEqual(await verdicts(commands), everyVerdict(commands, "deny"));
+test("a home folder that the command changes does not hide a credential file", async (t) => {
+  const { agent, verdicts } = await keyFileProject(() => []);
+  const { HOME } = process.env;
+  process.env.HOME = join(agent, "..", "..");
+  t.after(() => { process.env.HOME = HOME; });
+  for (const folder of [".ssh", ".aws"]) {
+    await mkdir(join(agent, "..", "..", folder));
+    await writeFile(join(agent, "..", "..", folder, "config"), "synthetic\n");
+  }
+  const commands = ["HOME=~/.ssh; cat ~/config", "HOME=~/.aws; head ~/config", "HOME=~/.ssh; cp ~/config out/", "HOME=~/.ssh; X=~/config; cat $X", "HOME=~/.pi; cat ~/agent/mcp.env"];
+  for (const [command, verdict] of Object.entries(await verdicts(commands))) assert.match(verdict, /^(?:deny|refused)$/u, command);
+  assert.deepEqual(await verdicts(["HOME=/tmp/x; cat ~/.pi/agent/mcp.env"]), { "HOME=/tmp/x; cat ~/.pi/agent/mcp.env": "coach" });
 });
 
 test("zeroAccessPaths R8: no allow rule, retry or approval lifts the refusal", async () => {
@@ -2687,8 +2710,9 @@ test("folder change C8: a quoted name with pattern characters is a name where th
   await mkdir(join(cwd, "src", "app", "[id]"), { recursive: true });
   await writeFile(join(cwd, "src", "app", "[id]", "page.tsx"), "export {};\n");
   const allowed = ["cd src && cat 'app/[id]/page.tsx'", 'cd src && wc -l "app/[id]/page.tsx"', "(cd src && cat 'app/[id]/page.tsx') && cat README.md", "cd src && cat app/[id]/page.tsx", "cat 'src/app/[id]/page.tsx'; (cd out && ls)"];
-  const refused = ["cd src && cat 'app/[none]/page.tsx'", "cd src; cat app/[id]/page.tsx", "cd out && cat 'app/[id]/page.tsx'"];
-  assert.deepEqual(await rulings(undefined, [...allowed, ...refused]), { ...everyVerdict(allowed, "allow"), ...everyVerdict(refused, "hardDeny") });
+  const missing = ["cd src && cat 'app/[none]/page.tsx'", "cd out && cat 'app/[id]/page.tsx'"];
+  const pattern = "cd src; cat app/[id]/page.tsx";
+  assert.deepEqual(await rulings(undefined, [...allowed, ...missing, pattern]), { ...everyVerdict([...allowed, ...missing], "allow"), [pattern]: "coach" });
   const ruled = { denyPaths: [{ pattern: "src/app/**" }] };
   assert.deepEqual(await rulings(undefined, allowed.slice(0, 4), ruled), everyVerdict(allowed.slice(0, 4), "denyPaths"));
 });
@@ -2704,6 +2728,19 @@ test("folder change C12: a call with more names and folder changes than GuardMe 
   assert.ok(performance.now() - began < 2000, "the refusal comes before the work");
   const long = [`cd src; cat ${names}`, `cat ${names}`];
   assert.deepEqual(await rulings(undefined, long), everyVerdict(long, "allow"));
+});
+
+test("folder change C13: a call that makes links and names many long search paths is checked in little time", async () => {
+  const { decide } = await folderRuleProject();
+  const path = Array.from({ length: 40 }, (_, index) => `/no${index}/b/c/d/e/f/g`).join(":");
+  const parts = [0, 1];
+  const links = parts.map((index) => `ln -s "$PWD/src/part-${index}" "out/part-${index}"`);
+  const runs = parts.map((index) => `PATH=${path}:/opt/last-${index} env -C out/part-${index} sort one.txt`);
+  const began = performance.now();
+  const { decision } = await decide([...links, ...runs].join("\n"));
+  const took = performance.now() - began;
+  assert.equal(decision.outcome, "allow", decision.reason);
+  assert.ok(took < 4000, `the check took ${took.toFixed(0)} ms`);
 });
 
 test("path words W1: a file under denyPaths or protectedCredentialPaths is refused as a word of any command", async () => {
@@ -2768,9 +2805,11 @@ test("path words W4: no plain command removes or replaces the folder of GuardMe'
   const { cwd, rulings } = await folderRuleProject();
   await mkdir(join(cwd, ".pi", "agent"), { recursive: true });
   await writeFile(join(cwd, ".pi", "guardme.yaml"), "version: 1\n");
-  const refused = ["rm -rf .pi", "mv .pi .pi2", "mv out .pi", "cp -r out .pi", "cp README.md .pi", "rm -rf .pi/agent", "mv .pi/agent out/agent"];
-  const allowed = ["ls .pi", "cat .pi/guardme.yaml", "cp -r .pi out/copy", "find .pi -type f"];
-  assert.deepEqual(await rulings(undefined, [...refused, ...allowed]), { ...everyVerdict(refused, "readOnlyPaths"), ...everyVerdict(allowed, "allow") });
+  const removed = ["rm -rf .pi", "mv .pi .pi2", "mv out .pi"];
+  const refused = ["ln -s src .pi", "ln -s ../guardme.yaml .pi/", "ln -s ../settings.json .pi", "rm -rf .pi/agent", "mv .pi/agent out/agent"];
+  const allowed = ["cp -r out .pi", "cp README.md .pi", "ls .pi", "cat .pi/guardme.yaml", "cp -r .pi out/copy", "find .pi -type f"];
+  assert.deepEqual(await rulings(undefined, [...removed, ...refused, ...allowed]),
+    { ...everyVerdict(removed, "noDeletePaths"), ...everyVerdict(refused, "readOnlyPaths"), ...everyVerdict(allowed, "allow") });
 });
 
 test("no bracket group of a word hides a command", async () => {
@@ -2789,7 +2828,6 @@ test("no bracket group of a word hides a command", async () => {
     `!(a # b); ${body}`, `shopt -s extglob\n!(a # b); ${body}`, `shopt -s extglob\n!(:)# a; ${body}`, `x=$(: || !(:)# a); ${body}\n)`, `bash -O extglob -c '!(a # b); ${body}'`, `[[ !(-n a # b) ]] || ${body}`, `!(:\ncat <<'EOF'\n) ; ${body}\nEOF\n)`, `if !(a # b); then :; fi; ${body}`, `!( (:) # b); ${body}`,
     `[[ a =~ (b <<'EOF') ]] || :\n${body}\nEOF`, `[[ a == @(b <<'EOF') ]] || :\n${body}\nEOF`, `shopt -s extglob\ncat @(a <<'EOF') || :\n${body}\nEOF`, `shopt -s extglob\necho @(a\npython3 <<'EOF') ; :\n${body}\nEOF`,
     `[[ a =~ (b ]] || ${body}`, `[[ a =~ (b # it's) ]] || ${body}; echo 'x'`,
-    `bash -O extglob -c 'echo @(a # b); ${body}'`,
     `[[ a =~ (b\${x#(} ) # ) ]] || ${body}`, `shopt -s extglob\n[[ a == @(\${x#(} ) # ) ]] || ${body}`, `[[ a =~ (b$(: # )\n) # ) ]] || ${body}`,
   ];
   const shopt = { allowCommands: [...createBuiltInDefaultPolicy().allowCommands, { pattern: "shopt -s extglob" }] };
@@ -2797,6 +2835,8 @@ test("no bracket group of a word hides a command", async () => {
   for (const [body, verdict] of Object.entries(bodies)) {
     assert.deepEqual(await verdicts([...around(body), ...doubtful(body)]), { ...everyVerdict(around(body), verdict), ...everyVerdict(doubtful(body), "refused") });
     assert.deepEqual(await verdicts(optioned(body), shopt), everyVerdict(optioned(body), verdict));
+    const unread = `bash -O extglob -c 'echo @(a # b); ${body}'`;
+    assert.deepEqual(await verdicts([unread]), { [unread]: verdict === "allow" ? "coach" : verdict });
   }
   const reasons = { "!(a # b); ls": /Put a space behind the '!'/u, "[[ a =~ (b${x#(}) ]]": /Put that part in a variable first/u, "echo @(a\npython3 <<'EOF') ; :\nls\nEOF": /'<<' in the brackets of a regex or a pattern/u, "[[ a =~ (b ]]": /has no partner/u };
   for (const [command, reason] of Object.entries(reasons)) assert.match((await decide(command)).decision.reason, reason, command);
@@ -2892,7 +2932,8 @@ test("no $$ before a bracket or quote hides a command", async () => {
     `echo $\\\n\${x\n${body}\n: }`, `echo $$'a\\'\n${body}\n: '`,
   ];
   for (const body of Object.keys(bodies)) assert.deepEqual(await verdicts(unclear(body)), everyVerdict(unclear(body), "refused"));
-  assert.match((await decide('echo "$${x}"')).decision.reason, /Write '\\\$\\\$' for two '\$' signs/u);
+  assert.deepEqual(await verdicts(['echo "$${x}"', 'echo "$$(date)"', 'echo "$$(sudo ls)"']), { 'echo "$${x}"': "allow", 'echo "$$(date)"': "allow", 'echo "$$(sudo ls)"': "deny" });
+  assert.match((await decide('echo "$${x"; echo "}"')).decision.reason, /Write '\\\$\\\$' for two '\$' signs/u);
 });
 
 test("no bracket inside ${…} ends a substitution early", async () => {

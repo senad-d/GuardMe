@@ -1,5 +1,5 @@
 ---
-"@senad-d/guardme": patch
+"@senad-d/guardme": minor
 ---
 
 GuardMe judges a path behind a link that the same call makes at the place the link leads to.
@@ -17,20 +17,19 @@ Symbolic links:
 A target the call does not give:
 
 - GuardMe reads a target that the call spells in another way: a name the call sets once to a plain text (`T=docs; ln -s $T d`), `$(pwd)`, and a pattern or braces that match files (`ln -s doc* d`).
-- For a target from another variable or from `$(…)`, the link is made and a read through it runs. A command of the same call that changes a file behind it is refused: `ln -s "$DIR" out && echo x > out/file`. The reason says to make the link in a call of its own, or to write its target in full. No person is asked.
+- For a target from another variable or from `$(…)`, the names count as typed: `ln -s "$DIR" out && echo x > out/file` runs, as before.
 - A program that GuardMe does not read (a script, a package script, `make`, `git stash`) can remove or make a folder before the link is made. Then GuardMe counts the name as the link and as a folder that holds it, and a refusal names the two ways out: end the folder name with `/`, or name the link in full.
 - Code that changes GuardMe's own files or a git hook through a link is refused like the same code with the full name: `ln -s .pi out && python3 -c "open('out/guardme.yaml','w')"`.
 
 Hard links:
 
 - `ln FILE NAME` and `cp -l FILE NAME` need the right to write the file they name. `ln docs/a.md copy.md` and `ln .pi/guardme.yaml x.yaml` are refused, `ln one.txt two.txt` runs.
-- `rsync --link-dest=FOLDER` needs the right to write the files of that folder.
+- `rsync --link-dest=FOLDER` needs the right to write the files of that folder. rsync reads a relative FOLDER from the folder it copies to.
 
 Changed for existing commands:
 
-- A copy or an archive that lands behind a link of the same call is judged where the link leads, and runs when nothing there is protected: `ln -s src out && tar -xf a.tar -C out`, `ln -s src out && cp -r lib out/`. 0.7.5 asked a person for each of these calls. When it cannot read the link (`ln -s "$dir" out && …`), the call is refused, where it asked a person before.
+- A copy or an archive that lands behind a link of the same call is judged where the link leads, and runs when nothing there is protected: `ln -s src out && tar -xf a.tar -C out`, `ln -s src out && cp -r lib out/`.
 - A link to a place the call may use changes nothing: `ln -s src s && echo x > s/new.ts`, `ln -s docs d && cat d/a.md` and `ln -s .pi out` run as before.
+- A link to a folder under `denyPaths` or `zeroAccessPaths` is refused, because a later call could read through it.
 
-Not followed: a read behind a link GuardMe cannot read, a link that code makes, a copy of a link whose source only a variable names, and a link from an archive GuardMe cannot read.
-
-On 12,952 recorded commands no outcome changes. Six of them make a link, and none makes a hard link.
+Not followed: a link with a target GuardMe cannot read, a link that code makes, a copy of a link whose source only a variable names, and a link from an archive GuardMe cannot read.

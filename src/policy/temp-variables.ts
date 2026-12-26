@@ -28,6 +28,8 @@ const SUBSTITUTION_ASSIGNMENT_TOKEN = /^([A-Za-z_]\w*)=\$\((.*)\)$/su;
 const LITERAL_ASSIGNMENT_TOKEN = /^([A-Za-z_]\w*)=(\/.*)$/su;
 const MKTEMP_VALUE_START = String.raw`"?\$\(\s*mktemp\b`;
 const LITERAL_VALUE_START = `["']?/`;
+const FOLDER_ASSIGNMENT_TOKEN = /^([A-Za-z_]\w*)=((?:\$PWD|\$\{PWD\}|[\w.][\w@%+,.-]*)(?:\/[\w@%+=:,.-]+)*)$/u;
+const FOLDER_VALUE_START = String.raw`["']?[$\w.]`;
 const MAX_PASSES = 3;
 const TMPDIR_PREFIX = /^(?:\$\{TMPDIR(?::-([^}]*))?\}|\$TMPDIR(?!\w))/u;
 const PWD_PREFIX = /^(?:\$\{PWD\}|\$PWD(?!\w))/u;
@@ -54,8 +56,9 @@ export function expandAssignedPathVariables(command: string, environment: Mktemp
 export function mktempFolders(command: string, environment: MktempVariableEnvironment, cwd: string): readonly string[] {
   if (!command.includes("mktemp")) return [];
   const tokens = tokenizeShellCommand(prepareShellHeredocs(command).command);
-  const changesDirectory = tokens.some((token, index) => DIRECTORY_CHANGE_COMMANDS.has(token) && isCommandPosition(tokens, index));
+  const changed = firstDirectoryChange(tokens);
   return tokens.flatMap((_token, index) => {
+    const changesDirectory = changed < index;
     const made = readMktempAssignment(tokens, index);
     const isFolder = made?.args.some((arg) => arg === "--directory" || /^-[a-z]*d/u.test(arg)) === true;
     const value = made && isFolder ? mktempValue(made.args, environment, cwd, changesDirectory) : undefined;
@@ -79,7 +82,7 @@ export function assignedTexts(command: string): ReadonlyMap<string, PathAssignme
     const [, name = "", value = ""] = TEXT_ASSIGNMENT_TOKEN.exec(tokens[index] ?? "") ?? [];
     const declared = DECLARING_WORDS.has(tokens[index - 1] ?? "") && isUnconditionalStart(tokens, index - 1);
     if (name === "" || depth !== 0 || !(isUnconditionalStart(tokens, index) || declared) || !followsWithSeparator(tokens, index + 1) || !isSingleAssignment(tokens, name)) continue;
-    const position = assignmentPosition(visible, name, `["']?[\\w@%+:,./-]`);
+    const position = assignmentPosition(visible, name, String.raw`["']?[\w@%+:,./-]`);
     if (position !== undefined) found.set(name, { value, position });
   }
   return found;
@@ -115,7 +118,7 @@ function findPathAssignments(
   cwd: string,
 ): Map<string, PathAssignment> {
   const tokens = tokenizeShellCommand(analysisCommand);
-  const changesDirectory = tokens.some((token, index) => DIRECTORY_CHANGE_COMMANDS.has(token) && isCommandPosition(tokens, index));
+  const changed = firstDirectoryChange(tokens);
   const candidates = new Map<string, { readonly value: string; readonly valueStart: string }>();
   let depth = 0;
   for (let index = 0; index < tokens.length; index += 1) {
@@ -123,15 +126,7 @@ function findPathAssignments(
     if (depth !== 0 || !isUnconditionalStart(tokens, index)) {
       continue;
     }
-    const candidate = readMktempAssignment(tokens, index);
-    const value = candidate ? mktempValue(candidate.args, environment, cwd, changesDirectory) : undefined;
-    if (candidate && value) {
-      candidates.set(candidate.name, { value, valueStart: MKTEMP_VALUE_START });
-    }
-    const literal = readLiteralAssignment(tokens, index);
-    if (literal) {
-      candidates.set(literal.name, { value: literal.value, valueStart: LITERAL_VALUE_START });
-    }
+    addPathCandidates(candidates, tokens, index, environment, cwd, changed < index);
   }
 
   const assignments = new Map<string, PathAssignment>();
@@ -142,6 +137,23 @@ function findPathAssignments(
     }
   }
   return assignments;
+}
+
+function addPathCandidates(
+  candidates: Map<string, { readonly value: string; readonly valueStart: string }>, tokens: readonly string[], index: number,
+  environment: MktempVariableEnvironment, cwd: string, changesDirectory: boolean,
+): void {
+  const candidate = readMktempAssignment(tokens, index);
+  const value = candidate ? mktempValue(candidate.args, environment, cwd, changesDirectory) : undefined;
+  if (candidate && value) candidates.set(candidate.name, { value, valueStart: MKTEMP_VALUE_START });
+  const literal = readLiteralAssignment(tokens, index);
+  if (literal) {
+    candidates.set(literal.name, { value: literal.value, valueStart: LITERAL_VALUE_START });
+    return;
+  }
+  if (changesDirectory) return;
+  const folder = readFolderAssignment(tokens, index, cwd);
+  if (folder) candidates.set(folder.name, { value: folder.value, valueStart: FOLDER_VALUE_START });
 }
 
 function isCommandPosition(tokens: readonly string[], index: number): boolean {
@@ -189,6 +201,20 @@ function readLiteralAssignment(tokens: readonly string[], index: number): { read
     return undefined;
   }
   return { name: match[1] ?? "", value };
+}
+
+function firstDirectoryChange(tokens: readonly string[]): number {
+  const index = tokens.findIndex((token, at) => DIRECTORY_CHANGE_COMMANDS.has(token) && isCommandPosition(tokens, at));
+  return index < 0 ? Infinity : index;
+}
+
+function readFolderAssignment(tokens: readonly string[], index: number, cwd: string): { readonly name: string; readonly value: string } | undefined {
+  const [, name = "", text = ""] = FOLDER_ASSIGNMENT_TOKEN.exec(tokens[index] ?? "") ?? [];
+  if (name === "" || text.split("/").includes("..") || !followsWithSeparator(tokens, index + 1)) return undefined;
+  const isEntered = tokens.some((token, at) => (token === `$${name}` || token === `\${${name}}` || token.startsWith(`$${name}/`) || token.startsWith(`\${${name}}/`)) && tokens[at - 1] === "cd");
+  if (!isEntered) return undefined;
+  const value = PWD_PREFIX.test(text) ? safePath(text.replace(PWD_PREFIX, cwd)) : text;
+  return value === undefined ? undefined : { name, value };
 }
 
 function followsWithSeparator(tokens: readonly string[], index: number): boolean {

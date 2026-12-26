@@ -114,9 +114,10 @@ test("reads and listings work across the system while writes stay in the project
     assert.equal((await shell(command, cwd)).outcome, "allow", command);
   }
   assert.equal((await evaluate("read", { path: join(other, "notes.txt") }, cwd)).outcome, "allow");
-  for (const command of [`echo x > ${other}/notes.txt`, `cp notes.txt ${other}/`, `rm ${other}/notes.txt`, `cd ${other} && echo x > notes.txt`, "cat $UNKNOWN/notes.txt"]) {
+  for (const command of [`echo x > ${other}/notes.txt`, `cp notes.txt ${other}/`, `rm ${other}/notes.txt`, `cd ${other} && echo x > notes.txt`]) {
     assert.equal((await shell(command, cwd)).outcome, "deny", command);
   }
+  assert.equal((await shell("cat $UNKNOWN/notes.txt", cwd)).outcome, "coach");
   assert.equal((await evaluate("write", { path: join(other, "x.txt"), content: "x" }, cwd)).outcome, "deny");
 });
 

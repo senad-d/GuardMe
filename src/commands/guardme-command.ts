@@ -11,7 +11,7 @@ import { appendPolicyConfigRules, validatePolicyWriteTarget, writePolicyConfigFi
 import { COMMAND_RULE_SECTIONS, PATH_RULE_SECTIONS, type GuardMePolicyConfig, createBuiltInDefaultPolicy } from "../config/schema.ts";
 import { redactSensitiveText } from "../policy/redact.ts";
 import { resolveStatePaths } from "../state/warnings.ts";
-import { formatDiagnostics } from "../ui/detail-formatters.ts";
+import { formatDiagnostics, formatUnguardedTools } from "../ui/detail-formatters.ts";
 import { stripAnsiEscapes } from "../ui/text.ts";
 import { getGuardMeSessionState } from "../events/session-store.ts";
 import { startGuardMeSession } from "../events/register-lifecycle.ts";
@@ -84,7 +84,10 @@ export interface GuardMeCommandContext {
 
 type GuardMeStatusContext = Pick<GuardMeCommandContext, "cwd" | "homeDir" | "isProjectTrusted">;
 
+let toolLists: Partial<Pick<ExtensionAPI, "getActiveTools" | "getAllTools">> | undefined;
+
 export function registerGuardMeCommand(pi: ExtensionAPI): void {
+  toolLists = pi;
   pi.registerCommand(GUARDME_COMMAND_NAME, {
     description: "Open GuardMe configuration, general settings, policies, rules, and setup",
     getArgumentCompletions: getGuardMeArgumentCompletions,
@@ -144,6 +147,7 @@ export function renderDiagnostics(ctx: GuardMeStatusContext): string {
     "- Unknown tools are unguarded until explicitly mapped.",
     "",
     ...formatDiagnostics(snapshot.diagnostics),
+    ...formatUnguardedTools(snapshot.unguardedTools),
   ].join("\n");
 }
 
@@ -630,6 +634,16 @@ function snapshotGuardMeStatus(state: NonNullable<ReturnType<typeof getGuardMeSe
   return "active";
 }
 
+function unguardedToolNames(guardedTools: Readonly<Record<string, unknown>>): readonly string[] | undefined {
+  const active = toolLists?.getActiveTools?.();
+  if (!active) return undefined;
+  const fromScripts = (toolLists?.getAllTools?.() ?? []).filter(({ exposure }) => exposure === "codemode" || exposure === "deferred").map(({ name }) => name);
+  return [...new Set([...active, ...fromScripts])]
+    .filter((name) => !Object.hasOwn(guardedTools, name))
+    .map((name) => stripAnsiEscapes(name))
+    .sort((left, right) => left.localeCompare(right));
+}
+
 function createConfigSnapshot(ctx: GuardMeStatusContext): ConfigSnapshot {
   const currentState = getGuardMeSessionState();
   const state = currentState && resolve(currentState.cwd) === resolve(ctx.cwd) ? currentState : undefined;
@@ -640,6 +654,8 @@ function createConfigSnapshot(ctx: GuardMeStatusContext): ConfigSnapshot {
   const config = state?.config.config ?? createBuiltInDefaultPolicy();
   const localPolicyFile = state?.config.files.find((file) => file.sourceKind === "local" && file.found);
   const localPolicyRules = localPolicyFile ? countPolicyRules(localPolicyFile.config) : 0;
+  const guardedTools = { ...BUILT_IN_GUARDED_TOOLS, ...config.guardedTools };
+  const unguardedTools = unguardedToolNames(guardedTools);
 
   return {
     cwd: ctx.cwd,
@@ -647,7 +663,8 @@ function createConfigSnapshot(ctx: GuardMeStatusContext): ConfigSnapshot {
     guardMe: snapshotGuardMeStatus(state),
     insecureEdits: state?.insecureEdits ?? DEFAULT_RUNTIME_SETTINGS.insecureEdits,
     approvalMode: config.approvalMode ?? "auto",
-    guardedTools: { ...BUILT_IN_GUARDED_TOOLS, ...config.guardedTools },
+    guardedTools,
+    ...(unguardedTools ? { unguardedTools } : {}),
     policyRules: countPolicyRules(config),
     warnedFingerprints: state?.warnings.warnedFingerprints.size ?? 0,
     warningRecords: state?.warnings.records ?? [],

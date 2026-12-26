@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { basename, dirname, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 
 import type { MergedGuardMePolicyConfig, SourcedGuardMePathRule, SourcedGuardMeRule } from "../config/merge-policy.ts";
 import {
@@ -8,12 +8,15 @@ import {
   type PathPolicyAction,
   type PathTarget,
   type PolicyAction,
+  type CoachPolicyDecision,
+  type NeedsUserDecisionPolicyDecision,
   type PolicyDecision,
   type PolicyReasonCode,
   type PolicyRequest,
   type RiskLevel,
   type ShellArgument,
   type TrackedPath,
+  type UnapprovedSegment,
   USER_DECISIONS,
 } from "./action.ts";
 import {
@@ -35,13 +38,16 @@ import {
   tokenizeShellCommand,
   withoutOutputRedirections,
 } from "./commands.ts";
-import { type NormalizedPolicyPath, anyChildOfPolicyPath, holdsRulePath, isAnchoredPolicyPathPattern, isPathInside, policyPatternMatcher, isProcessEnvironmentPath, isProcessEnvironmentSearchRoot, matchPolicyPathPattern, mayBeProcessEnvironmentPath, namesRulePath, stripPiPathPrefix, toPosixPath } from "./paths.ts";
+import { commandArguments } from "./global-options.ts";
+import { type NormalizedPolicyPath, anyChildOfPolicyPath, holdsRulePath, isAnchoredPolicyPathPattern, isPathInside, policyPatternMatcher, isProcessEnvironmentPath, isProcessEnvironmentSearchRoot, matchPolicyPathPattern, namedPart, mayBeProcessEnvironmentPath, namesRulePath, stripPiPathPrefix, toPosixPath } from "./paths.ts";
 import { isHarmlessShellSegment } from "./harmless-segments.ts";
 import { GLOB_START, protectedRuleUnderRoot, ruleBase } from "./recursive-search.ts";
 import { redactSensitiveText } from "./redact.ts";
-import { containsCredentialKeyword, isProtectedEnvFileSegment } from "./sensitive-paths.ts";
+import { SHARED_TEMP_ROOTS } from "./shell-target-facts.ts";
+import { type SecretNaming, credentialFolder, isProtectedEnvFileSegment, mayNameHiddenSecret, secretNaming } from "./sensitive-paths.ts";
 import type { ShellWord } from "./shell-words.ts";
 import { stripTrailingSlashes } from "./text-utils.ts";
+import { changesContent, fileWrites } from "./written-files.ts";
 
 export interface EvaluatePolicyRequestOptions {
   readonly policy: MergedGuardMePolicyConfig;
@@ -49,6 +55,7 @@ export interface EvaluatePolicyRequestOptions {
   readonly commandClassification?: CommandClassification;
   readonly warnedFingerprints?: ReadonlySet<string>;
   readonly packageDefaultsAfterInputReview?: boolean;
+  readonly afterReview?: boolean;
 }
 
 const PATH_MUTATION_ACTIONS = new Set<PolicyAction>(["write", "edit", "delete", "move", "rename"]);
@@ -65,11 +72,14 @@ const AGENT_AUTO_APPROVAL_DENIED_RULE_CATEGORIES: ReadonlySet<MatchedRule["categ
   "hardDeny",
 ]);
 const AGENT_AUTO_APPROVAL_DENIED_REASON_CODES: ReadonlySet<string> = new Set([
-  "inspection-review",
   "hard-denied-command",
   "path-protected",
   "outside-project-path",
 ]);
+
+const OWN_REMOVAL_RULE: MatchedRule = {
+  category: "hardDeny", source: { kind: "builtin", label: "GuardMe package" }, reason: "Only a person can take GuardMe out of Pi.",
+};
 
 export const ASK_BY_RETRY =
   "To ask the user, retry this exact call unchanged: GuardMe then opens its approval prompt where one can be shown. Only when the retry is refused, ask the user for a narrow allowCommands rule.";
@@ -80,30 +90,27 @@ export function evaluatePolicyRequest(options: EvaluatePolicyRequestOptions): Po
   const submitted = command?.inspectionError !== "limit" && request.originalCommand && request.originalCommand !== request.command
     ? classifyShellCommand(request.originalCommand) : undefined;
   const ordinary = evaluateOrdinaryPolicyRequest(options, submitted?.inspectionError === "limit" ? submitted : command);
-  if (ordinary.outcome === "deny") return ordinary;
-  if (!command?.review && request.reviewMode !== "once") {
-    if (command?.uncheckedRuntimeOperands || (submitted?.uncheckedRuntimeOperands && !request.runtimeFilesListed)) {
-      return denyDecision(request, "hard-denied", "GuardMe cannot check which files this command gets at run time (`xargs`, `find -exec`), so no approval releases it. List the files first and name them in the command, or search with `rg` or `grep -r`.", [], true, "path-protected");
-    }
-    return ordinary;
+  if (ordinary.outcome === "deny" || options.afterReview) return ordinary;
+  if (command?.review || request.reviewMode === "once") {
+    const review = inspectionReviewDecision(request, command?.review?.reason ?? request.policyMissingReason, options.warnedFingerprints);
+    return command?.review?.needsPerson ? { ...review, matchedRules: [OWN_REMOVAL_RULE] } : review;
   }
-  if (command?.review?.checksVisibleCode && ordinary.outcome !== "allow" && ordinary.matchedRules.some(({ category }) => category === "dangerousCommands")) {
-    return denyDecision(request, ordinary.risk, `${ordinary.reason} Provide literal, inspectable program input for this command.`, ordinary.matchedRules, true);
+  if (command?.uncheckedRuntimeOperands || (submitted?.uncheckedRuntimeOperands && !request.runtimeFilesListed)) {
+    return inspectionReviewDecision(request, UNCHECKED_FILES_REASON, options.warnedFingerprints);
   }
-  return inspectionReviewDecision(request, command?.review?.reason, options.warnedFingerprints);
+  return ordinary;
 }
+
+const UNCHECKED_FILES_REASON =
+  "GuardMe cannot check which files this command gets at run time (`xargs`, `find -exec`). List the files first and name them in the command, or search with `rg` or `grep -r`.";
 
 function evaluateOrdinaryPolicyRequest(options: EvaluatePolicyRequestOptions, command: CommandClassification | undefined): PolicyDecision {
   const { policy, request } = options;
-  if (command?.hardDenied || command?.inspectionError) {
+  if (command?.hardDenied || command?.inspectionError === "limit") {
     const namedByRule = (command.inspectionError === "source" && command.unresolvedChildren?.length) || command.matchedPatterns.some((pattern) => pattern.endsWith(" capability"));
     const visibleDeny = namedByRule ? firstMatchingCommandRuleForCandidates(policy.denyCommands, requestCommandDenyCandidates(request)) : undefined;
     const rule = visibleDeny ? matchedRule(visibleDeny) : hardDenyMatchedRule(command);
     return denyDecision(request, "hard-denied", visibleDeny?.reason ?? command.reason, [rule], true, request.reasonCode ?? "hard-denied-command");
-  }
-
-  if (command?.pathAccesses.some(({ unresolvedRedirect }) => unresolvedRedirect)) {
-    return denyDecision(request, "hard-denied", UNRESOLVED_REDIRECT_REASON, [], true, "path-protected");
   }
 
   const commandCandidates = requestCommandDenyCandidates(request);
@@ -120,7 +127,12 @@ function evaluateOrdinaryPolicyRequest(options: EvaluatePolicyRequestOptions, co
     return denyDecision(request, "medium", commandDeny.reason ?? `Command denied by ${commandDeny.source.kind} policy.`, [matchedRule(commandDeny)], false);
   }
 
-  return evaluatePathsAndSegments(options, command, normalizedPaths);
+  return evaluatePathsAndSegments(options, command, [...normalizedPaths, ...unresolvedRedirects(request, command)]);
+}
+
+function unresolvedRedirects({ cwd }: PolicyRequest, command: CommandClassification | undefined): readonly NormalizedPolicyPath[] {
+  return (command?.pathAccesses ?? []).flatMap(({ unresolvedRedirect, rawPath, action, byVariable }) =>
+    unresolvedRedirect ? [{ ...normalizedPathFromTarget({ kind: "path", raw: rawPath, isInsideProject: false, ...(byVariable ? { byVariable } : {}) }, cwd), action, fileRedirect: true as const, unresolvedRedirect: true as const }] : []);
 }
 
 function requestCommandDenyCandidates(request: PolicyRequest): readonly string[] {
@@ -140,6 +152,7 @@ function evaluatePathsAndSegments(options: EvaluatePolicyRequestOptions, command
     ?? zeroAccessArgumentDenial(policy, request)
     ?? withLinkDoubt(namedPathDenial(policy, request, entered, entered), entered)
     ?? unclassifiedArgumentDenial(policy, request)
+    ?? unverifiedPatternDenial(policy, request, normalizedPaths, command)
     ?? reachedPathDenial(policy, request)
     ?? partialTreeDenial(policy, request);
   if (denial) {
@@ -149,6 +162,11 @@ function evaluatePathsAndSegments(options: EvaluatePolicyRequestOptions, command
   const discoveryDecision = discoveryTraversalDecision(policy, request, discoveryPaths, options.warnedFingerprints);
   if (discoveryDecision) {
     return discoveryDecision;
+  }
+
+  const doubt = options.afterReview ? undefined : pathDoubt(policy, request, normalizedPaths, command);
+  if (doubt) {
+    return inspectionReviewDecision(request, doubt, options.warnedFingerprints);
   }
 
   const searchDecision = recursiveSearchDecision(policy, request, directPaths, options.warnedFingerprints);
@@ -173,7 +191,7 @@ function withLinkDoubt(denial: PolicyDecision | undefined, paths: readonly Norma
 }
 
 function namedPathDenial(policy: MergedGuardMePolicyConfig, request: PolicyRequest, directPaths: readonly NormalizedPolicyPath[], gatedPaths: readonly NormalizedPolicyPath[]): PolicyDecision | undefined {
-  const credentialPathDenial = firstCredentialLikePathDenial(policy, directPaths, request.action);
+  const credentialPathDenial = firstCredentialLikePathDenial(policy, directPaths, request.action, request.command !== undefined);
   if (credentialPathDenial) {
     return denyDecision(request, "hard-denied", credentialPathDenial.reason + reachedFile(request, credentialPathDenial.path), [credentialPathDenial.matchedRule], true);
   }
@@ -195,11 +213,11 @@ function namedPathDenial(policy: MergedGuardMePolicyConfig, request: PolicyReque
 function folderContentsDenial(policy: MergedGuardMePolicyConfig, request: PolicyRequest, paths: readonly NormalizedPolicyPath[]): PolicyDecision | undefined {
   for (const path of paths) {
     const action = path.action ?? request.action;
-    if (action === "list" || action === "shell" || path.existenceCheck || path.directoryChange) continue;
+    if (action === "list" || action === "shell" || path.existenceCheck || path.directoryChange || path.fileRedirect) continue;
     const entry = anyChildOfPolicyPath(path);
     const hard = firstHardPathDenial({ ...policy, zeroAccessPaths: [] }, [entry], request.action);
     const rule = hard?.rule ?? firstMatchingPathRule(policy.denyPaths, [entry], request.action);
-    if (rule) {
+    if (rule && !(rule.source.kind === "builtin" && changesOnlyItself(request, path.rawPath))) {
       const reason = `${rule.reason ?? "Path is protected by GuardMe policy."} '${redactSensitiveText(shownPath(path))}' holds what '${rule.pattern}' protects.`;
       return denyDecision(request, hard ? "hard-denied" : "medium", reason, [matchedRule(rule)], hard !== undefined);
     }
@@ -207,42 +225,68 @@ function folderContentsDenial(policy: MergedGuardMePolicyConfig, request: Policy
   return undefined;
 }
 
+const CHANGE_NO_CONTENT: ReadonlySet<string> = new Set(["chgrp", "chmod", "chown", "mkdir", "touch"]);
+
+function changesOnlyItself({ command = "" }: PolicyRequest, rawPath: string): boolean {
+  const users = extractExecutableCommandSegments(command).filter(({ argv }) => argv.includes(rawPath));
+  return users.length > 0 && users.every(({ commandName = "" }) => CHANGE_NO_CONTENT.has(commandName));
+}
+
 function unclassifiedArgumentDenial(policy: MergedGuardMePolicyConfig, request: PolicyRequest): PolicyDecision | undefined {
   if (policy.denyPaths.length === 0 && policy.protectedCredentialPaths.length === 0) return undefined;
-  for (const argument of unjudgedArguments(request)) {
+  for (const argument of differentPlaces(unjudgedArguments(request))) {
     const path: NormalizedPolicyPath = { ...normalizedPathFromTarget(argument, request.cwd), inputPath: "", action: "read" };
-    const paths = argument.folderAllowed ? [path] : [path, anyChildOfPolicyPath(path)];
+    const paths = argument.folderAllowed || argument.folderNamed ? [path] : [path, anyChildOfPolicyPath(path)];
     const named = (rules: readonly SourcedGuardMePathRule[], anyAction: boolean) =>
       firstMatchingPathRule(rules.filter(({ pattern }) => path.exists || isAnchoredPolicyPathPattern(pattern)), paths, "read", anyAction);
     const credential = named(policy.protectedCredentialPaths, true);
     const rule = credential ?? named(policy.denyPaths, false);
-    if (rule) {
-      const file = GLOB_START.test(argument.raw) ? argument.absolutePath : argument.raw;
-      const reason = (rule.reason ?? (credential ? "Credential-like path is protected." : `Path denied by ${rule.source.kind} policy.`)) + reachedFile(request, file);
-      return denyDecision(request, credential ? "hard-denied" : "medium", reason, [matchedRule(rule)], credential !== undefined);
-    }
+    if (rule) return unclassifiedArgumentDecision(request, argument, rule, credential !== undefined);
   }
   return undefined;
+}
+
+function unclassifiedArgumentDecision(request: PolicyRequest, argument: ShellArgument, rule: SourcedGuardMePathRule, credential: boolean): PolicyDecision {
+  const file = GLOB_START.test(argument.raw) ? argument.absolutePath : argument.raw;
+  const fallback = credential ? "Credential-like path is protected." : `Path denied by ${rule.source.kind} policy.`;
+  return denyDecision(request, credential ? "hard-denied" : "medium", (rule.reason ?? fallback) + reachedFile(request, file), [matchedRule(rule)], credential);
+}
+
+function unverifiedPatternDenial(policy: MergedGuardMePolicyConfig, request: PolicyRequest, paths: readonly NormalizedPolicyPath[], command: CommandClassification | undefined): PolicyDecision | undefined {
+  const patterns = new Set(command ? unverifiedReadPatterns(request, paths, command).map(({ rawPath }) => rawPath) : []);
+  const isUnread = ({ raw, folderAllowed }: ShellArgument) => patterns.has(raw) || (command?.unresolvedChildren !== undefined && !folderAllowed && GLOB_START.test(raw));
+  const files = (request.shellArguments ?? []).filter((file) => file.exists && isUnread(file))
+    .map((file): NormalizedPolicyPath => ({ ...normalizedPathFromTarget(file, request.cwd), rawPath: file.absolutePath ?? file.raw, inputPath: "", action: "read" }));
+  return namedPathDenial(policy, request, files, []);
 }
 
 function reachedPathDenial(policy: MergedGuardMePolicyConfig, request: PolicyRequest): PolicyDecision | undefined {
   const reached = request.reached ?? [];
   if (reached.length === 0) return undefined;
   const projectRoot = reached[0]?.projectRoot ?? resolve(request.cwd);
-  const placed = <Rule extends SourcedGuardMePathRule>(rules: readonly Rule[]) => rules.filter(({ pattern }) => ruleBase(pattern, projectRoot) !== undefined);
-  const placedPolicy: MergedGuardMePolicyConfig = {
-    ...policy, zeroAccessPaths: placed(policy.zeroAccessPaths), protectedCredentialPaths: placed(policy.protectedCredentialPaths),
-    readOnlyPaths: placed(policy.readOnlyPaths), noDeletePaths: placed(policy.noDeletePaths), denyPaths: placed(policy.denyPaths),
+  const judge = reachedPathJudge(policy, request, projectRoot);
+  for (const target of reached) {
+    const denial = judge(target);
+    if (denial) return denial;
+  }
+  return undefined;
+}
+
+function filteredPathPolicy(policy: MergedGuardMePolicyConfig, includes: (pattern: string) => boolean): MergedGuardMePolicyConfig {
+  const keep = <Rule extends SourcedGuardMePathRule>(rules: readonly Rule[]) => rules.filter(({ pattern }) => includes(pattern));
+  return {
+    ...policy, zeroAccessPaths: keep(policy.zeroAccessPaths), protectedCredentialPaths: keep(policy.protectedCredentialPaths),
+    readOnlyPaths: keep(policy.readOnlyPaths), noDeletePaths: keep(policy.noDeletePaths), denyPaths: keep(policy.denyPaths),
   };
+}
+
+function reachedPathJudge(policy: MergedGuardMePolicyConfig, request: PolicyRequest, projectRoot: string): (target: PathTarget) => PolicyDecision | undefined {
+  const placedPolicy = filteredPathPolicy(policy, (pattern) => ruleBase(pattern, projectRoot) !== undefined);
+  const fixedPolicy = filteredPathPolicy(policy, (pattern) => /^[/~]/u.test(pattern.trim()));
   const patternsOf = (rules: MergedGuardMePolicyConfig) =>
     [...rules.zeroAccessPaths, ...rules.protectedCredentialPaths, ...rules.readOnlyPaths, ...rules.noDeletePaths, ...rules.denyPaths].map(({ pattern }) => pattern);
   const protects = policyPatternMatcher(patternsOf(policy), projectRoot);
   const protectsPlace = policyPatternMatcher(patternsOf(placedPolicy), projectRoot);
-  const fixed = <Rule extends SourcedGuardMePathRule>(rules: readonly Rule[]) => rules.filter(({ pattern }) => /^[/~]/u.test(pattern.trim()));
-  const fixedPolicy: MergedGuardMePolicyConfig = {
-    ...policy, zeroAccessPaths: fixed(policy.zeroAccessPaths), protectedCredentialPaths: fixed(policy.protectedCredentialPaths),
-    readOnlyPaths: fixed(policy.readOnlyPaths), noDeletePaths: fixed(policy.noDeletePaths), denyPaths: fixed(policy.denyPaths),
-  };
   const protectsFixedPlace = policyPatternMatcher(patternsOf(fixedPolicy), projectRoot);
   let byName: readonly ((candidates: readonly string[]) => boolean)[] | undefined;
   const keepsItsRules = (canonical: string, candidates: readonly string[], landings: readonly string[]) => {
@@ -271,26 +315,37 @@ function reachedPathDenial(policy: MergedGuardMePolicyConfig, request: PolicyReq
     newTrees.set(root, plain);
     return plain;
   };
-  for (const target of reached) {
+  return (target) => {
     const canonical = toPosixPath(target.canonicalPath ?? target.absolutePath ?? "");
     const isInside = target.isInsideProject === true && canonical.startsWith(inside);
     const candidates = isInside ? candidatesOf(canonical) : [canonical];
     const action = target.action ?? request.action;
-    const waived = isNewTree(target.fresh);
+    const changesOwnFolder = PATH_MUTATION_ACTIONS.has(action) && canonical.startsWith(`${inside}.pi/`);
+    const waived = !changesOwnFolder && (target.byPlace === true || isNewTree(target.fresh));
     const gated = !isInside && PATH_MUTATION_ACTIONS.has(action) && !allows(action, candidates);
-    if (target.wholeProject && action === "read") {
-      if (!protectsFixedPlace(candidates)) continue;
-    } else {
-      const named = !waived && (SECRET_NAME.test(canonical) || (target.bulk !== true && SECRET_WORD.test(canonical)));
-      if (!gated && !named && !(waived ? protectsPlace : protects)(candidates)) continue;
-      if (!waived && action === "read" && target.landsAt?.length && keepsItsRules(canonical, candidates, target.landsAt)) continue;
-    }
+    const wholeProjectRead = target.wholeProject === true && action === "read";
+    if (wholeProjectRead && !protectsFixedPlace(candidates)) return undefined;
+    if (!wholeProjectRead && !shouldJudgeReached(target, action, { canonical, candidates, waived, gated }, { protects, protectsPlace, keepsItsRules })) return undefined;
+    if (isInside && DELETE_LIKE_ACTIONS.has(action) && canonical.split("/").includes("node_modules")) return undefined;
     const { fresh: _fresh, ...judged } = normalizedPathFromTarget(target, request.cwd);
-    const path: NormalizedPolicyPath = { ...judged, inputPath: "", ...(waived && target.fresh ? { fresh: target.fresh } : {}) };
-    const denial = namedPathDenial(target.wholeProject && action === "read" ? fixedPolicy : waived ? placedPolicy : policy, request, [path], [path]);
-    if (denial) return denial;
-  }
-  return undefined;
+    const path: NormalizedPolicyPath = { ...judged, inputPath: "", ...(waived ? { fresh: target.fresh ?? canonical } : {}) };
+    const pathPolicy = waived ? placedPolicy : policy;
+    return namedPathDenial(wholeProjectRead ? fixedPolicy : pathPolicy, request, [path], [path]);
+  };
+}
+
+function shouldJudgeReached(
+  target: PathTarget, action: PolicyAction,
+  { canonical, candidates, waived, gated }: { canonical: string; candidates: readonly string[]; waived: boolean; gated: boolean },
+  { protects, protectsPlace, keepsItsRules }: {
+    protects: (candidates: readonly string[]) => boolean;
+    protectsPlace: (candidates: readonly string[]) => boolean;
+    keepsItsRules: (canonical: string, candidates: readonly string[], landings: readonly string[]) => boolean;
+  },
+): boolean {
+  const named = !waived && (SECRET_NAME.test(canonical) || (target.bulk !== true && SECRET_WORD.test(canonical)));
+  if (!gated && !named && !(waived ? protectsPlace : protects)(candidates)) return false;
+  return waived || action !== "read" || !target.landsAt?.length || !keepsItsRules(canonical, candidates, target.landsAt);
 }
 
 const SECRET_NAME = /(?:^|\/)\.(?:env|npmrc|pypirc|netrc|ssh|gnupg|1password|aws|azure)|\.config\/gcloud|\.docker\/config\.json/iu;
@@ -308,7 +363,7 @@ function partialTreeDenial(policy: MergedGuardMePolicyConfig, request: PolicyReq
     const soft = policy.denyPaths.filter(({ actions }) => !actions?.length || (isPathRuleAction(action) && actions.includes(action)));
     const holds = ({ pattern }: SourcedGuardMePathRule) => {
       const base = ruleBase(pattern, path.projectRoot);
-      return base !== undefined && isPathInside(path.canonicalPath, base);
+      return base !== undefined && (isPathInside(path.canonicalPath, base) || isPathInside(path.absolutePath, base));
     };
     const rule = hard.find(holds) ?? soft.find(holds);
     if (rule) {
@@ -338,6 +393,17 @@ function unjudgedArguments(request: PolicyRequest): readonly ShellArgument[] {
   return found;
 }
 
+function differentPlaces(shellArguments: readonly ShellArgument[]): readonly ShellArgument[] {
+  const places = new Map<string, ShellArgument>();
+  for (const argument of shellArguments) {
+    const { raw, absolutePath, canonicalPath, exists, isInsideProject, folderAllowed, folderNamed, recursiveSearch, searchIncludesHidden } = argument;
+    const place = absolutePath === undefined ? raw : `${absolutePath}\0${canonicalPath}`;
+    const key = [place, exists, isInsideProject, folderAllowed, folderNamed, recursiveSearch, searchIncludesHidden, /\s/u.test(raw)].join("\0");
+    if (!places.has(key)) places.set(key, argument);
+  }
+  return [...places.values()];
+}
+
 const unjudgedByRequest = new WeakMap<PolicyRequest, readonly ShellArgument[]>();
 
 function shownPath(path: NormalizedPolicyPath): string {
@@ -351,17 +417,17 @@ function reachedFile({ command, originalCommand = command }: PolicyRequest, file
 export function scriptFindingDecision(
   policy: MergedGuardMePolicyConfig,
   request: PolicyRequest,
-  severity: "hard" | "dangerous",
+  severity: "hard" | "dangerous" | "unclear",
   reason: string,
   marker: string,
   warnedFingerprints?: ReadonlySet<string>,
 ): PolicyDecision {
-  const signOff = severity === "dangerous" && request.command ? firstMatchingExactWholeCommandAllowRule(policy.allowCommands, request.command) : undefined;
+  const signOff = severity !== "hard" && request.command ? firstMatchingExactWholeCommandAllowRule(policy.allowCommands, request.command) : undefined;
   if (signOff) {
     return allowDecision(request, "Interpreter script approved by an exact allowCommands rule.", [matchedRule(signOff)]);
   }
   const rule: MatchedRule = {
-    category: "hardDeny",
+    category: severity === "unclear" ? "dangerousCommands" : "hardDeny",
     source: { kind: "builtin", label: "interpreter script inspection" },
     pattern: marker,
     actions: [request.action],
@@ -374,11 +440,16 @@ export function scriptFindingDecision(
 
 export function isAgentAutomaticApprovalEligible(decision: PolicyDecision): boolean {
   return (
-    decision.outcome === "needs-user-decision" &&
+    (decision.outcome === "needs-user-decision" || decision.outcome === "coach") &&
     decision.risk !== "hard-denied" &&
     !decision.matchedRules.some((rule) => AGENT_AUTO_APPROVAL_DENIED_RULE_CATEGORIES.has(rule.category)) &&
     !(decision.reasonCode && AGENT_AUTO_APPROVAL_DENIED_REASON_CODES.has(decision.reasonCode))
   );
+}
+
+export function askInsteadOfCoaching(decision: CoachPolicyDecision): NeedsUserDecisionPolicyDecision {
+  const { block: _block, guidance: _guidance, ...rest } = decision;
+  return { ...rest, outcome: "needs-user-decision", prompt: true, choices: decision.reasonCode === "inspection-review" ? ["allow-once", "deny-once"] : USER_DECISIONS };
 }
 
 export function createPolicyFingerprint(request: PolicyRequest): string {
@@ -422,12 +493,19 @@ function evaluateCommandSegments(options: EvaluatePolicyRequestOptions, command:
   }
 
   const result = collectCommandSegmentEvaluations(options, request, command, segments);
-  const failures = packageDefaultsAfterInputReview ? result.failures.filter(({ kind }) => kind !== "policy-missing") : result.failures;
+  const open = options.afterReview ? result.failures.filter((failure) => !isCoveredByReview(failure)) : result.failures;
+  const failures = packageDefaultsAfterInputReview ? open.filter(({ kind }) => kind !== "policy-missing") : open;
   if (failures.length === 0) {
     return allowDecision(request, commandSegmentsAllowedReason(segments, commandText), dedupeMatchedRules(result.matchedAllows));
   }
 
   return commandSegmentFailureDecision(request, failures, warnedFingerprints);
+}
+
+function isCoveredByReview({ segment: { classification }, matchedRules }: CommandSegmentFailure): boolean {
+  const isUnread = classification.inspectionError === "source" ||
+    classification.pathAccesses.some(({ rawPath, unresolvedRedirect }) => unresolvedRedirect || hasUnresolvedShellReference(rawPath));
+  return isUnread && !matchedRules.some(({ category, source }) => category === "dangerousCommands" && source.label !== CLASSIFIER_LABEL);
 }
 
 interface CommandSegmentEvaluationResult {
@@ -481,16 +559,19 @@ function evaluateCommandSegment(
   if (!exactAllow && builtinReason) {
     return { failure: builtinApprovalFailure(request, segment, builtinReason, failureIndex) };
   }
-  const projectScopedDelete = isUnattendedPathMutation(segment, request, policy);
-  const dangerousRule = firstMatchingCommandRuleForCandidates(policy.dangerousCommands, segment.matchCandidates);
+  const isHarmlessGit = isHarmlessGitCall(segment, request);
+  const projectScopedDelete = isHarmlessGit || isUnattendedPathMutation(segment, request, policy);
+  const matchedDanger = firstMatchingCommandRuleForCandidates(policy.dangerousCommands, segment.matchCandidates);
+  const dangerousRule = matchedDanger?.source.kind === "builtin" && isHarmlessGit ? undefined : matchedDanger;
   const segmentRequiresExact = commandSegmentRequiresExactAllow(segment, Boolean(request.requiresExactCommandAllow), projectScopedDelete);
 
-  if (!exactAllow && !dangerousRule && (isHarmlessReadOnlySegment(segment, command, request) || isInspectedShellCarrier(segment, request))) {
+  const hasNoExactOrDangerousRule = !exactAllow && !dangerousRule;
+  if (hasNoExactOrDangerousRule && (isHarmlessReadOnlySegment(segment, command, request) || isInspectedShellCarrier(segment, request))) {
     const wildcardAllow = request.requiresExactCommandAllow ? undefined : wildcardOrExactAllow;
     return { matchedAllow: wildcardAllow ? matchedRule(wildcardAllow) : HARMLESS_SHELL_SEGMENT_RULE, allowedSegment: segmentLabel(segment) };
   }
 
-  if (request.requiresExactCommandAllow && !exactAllow && !dangerousRule && isUnresolvedMetadataTest(segment)) {
+  if (request.requiresExactCommandAllow && hasNoExactOrDangerousRule && isUnresolvedMetadataTest(segment)) {
     return { failure: lowRiskSegmentFailure(request, segment, failureIndex) };
   }
 
@@ -498,17 +579,36 @@ function evaluateCommandSegment(
     return { failure: dangerousSegmentFailure(request, segment, dangerousRule, command, segmentRequiresExact, failureIndex) };
   }
 
-  const compatibleAllow = request.requiresExactCommandAllow ? exactAllow : wildcardOrExactAllow;
-  if (compatibleAllow) {
-    return { matchedAllow: matchedRule(compatibleAllow), allowedSegment: segmentLabel(segment) };
-  }
-
-  if (!request.requiresExactCommandAllow && isNativeExecutableSegment(segment, request.nativeExecutables)) {
-    return { matchedAllow: NATIVE_EXECUTABLE_RULE, allowedSegment: segmentLabel(segment) };
-  }
-
-  return { failure: policyMissingSegmentFailure(request, segment, allowedSegments) };
+  const allow = compatibleSegmentRule(request, segment, exactAllow, wildcardOrExactAllow);
+  return allow ? { matchedAllow: allow, allowedSegment: segmentLabel(segment) } : { failure: policyMissingSegmentFailure(request, segment, allowedSegments) };
 }
+
+function compatibleSegmentRule(
+  request: PolicyRequest, segment: ExecutableCommandSegment,
+  exact: ReturnType<typeof firstMatchingExactSegmentCommandRule>, wildcardOrExact: ReturnType<typeof firstSegmentAllow>,
+): MatchedRule | undefined {
+  const compatible = request.requiresExactCommandAllow ? exact : wildcardOrExact;
+  if (compatible) return matchedRule(compatible);
+  if (!request.requiresExactCommandAllow && isNativeExecutableSegment(segment, request.nativeExecutables)) return NATIVE_EXECUTABLE_RULE;
+  return undefined;
+}
+
+function isHarmlessGitCall({ commandName, argv }: ExecutableCommandSegment, request: PolicyRequest): boolean {
+  if (commandName !== "git") return false;
+  const args = argv.slice(1);
+  const [command, ...rest] = commandArguments("git", args);
+  if (command === "apply" && rest.some((arg) => APPLY_REPORTS.has(arg)) && !rest.includes("--apply")) return true;
+  const folder = args[0] === "-C" ? args[1] ?? "" : "";
+  const isTemporary = isAbsolute(folder) && [...SHARED_TEMP_ROOTS, ...request.scratchRoots ?? []].some((root) => isPathInside(root, resolve(folder)));
+  return isTemporary && (WORKTREE_CHANGES.has(command ?? "") || (command === "push" && makesOwnRemotes(request.command ?? "")));
+}
+
+function makesOwnRemotes(command: string): boolean {
+  return /\bgit\b[^;&|\n]*\sinit\b/u.test(command) && !/(?<!\bfile):\/\/|[\w.-]@[\w.-]+:/u.test(command);
+}
+
+const APPLY_REPORTS: ReadonlySet<string> = new Set(["--check", "--stat", "--numstat", "--summary"]);
+const WORKTREE_CHANGES: ReadonlySet<string> = new Set(["apply", "clean", "reset"]);
 
 function segmentReviewReason(
   segment: ExecutableCommandSegment,
@@ -566,15 +666,16 @@ function builtinApprovalReason(trackedRemoval: string | undefined, runnerVariabl
 }
 
 function rewrittenScriptReason(segment: ExecutableCommandSegment, command: CommandClassification | undefined, request: PolicyRequest): string | undefined {
-  const base = request.shellDirectory ?? request.cwd;
-  const written = new Set((command?.pathAccesses ?? [])
-    .filter((access) => access.action !== "read" && access.action !== "list")
-    .map((access) => resolve(base, access.rawPath)));
-  if (written.size === 0) {
+  const script = localScriptExecutionFromSegment(segment);
+  const changed = (command?.pathAccesses ?? []).filter(({ action }) => changesContent(action));
+  if (!script || changed.length === 0) {
     return undefined;
   }
-  const script = localScriptExecutionFromSegment(segment);
-  return script && written.has(resolve(base, script.rawPath)) ? `This command also writes '${redactSensitiveText(script.rawPath)}', so GuardMe cannot inspect what the script will run.` : undefined;
+  const base = request.shellDirectory ?? request.cwd;
+  const text = request.command ?? "";
+  const { writes, seen } = fileWrites(text, extractExecutableCommandSegments(text));
+  const unread = [...changed.filter(({ rawPath }) => !seen.has(rawPath)), ...writes.filter((write) => write.text === undefined)];
+  return unread.some(({ rawPath }) => resolve(base, rawPath) === resolve(base, script.rawPath)) ? `This command also writes '${redactSensitiveText(script.rawPath)}', so GuardMe cannot inspect what the script will run.` : undefined;
 }
 
 const HARMLESS_SHELL_SEGMENT_RULE: MatchedRule = {
@@ -855,7 +956,16 @@ function commandSegmentFailureDecision(
       .map((failure) => segmentFailureDecision(request, failure, failure.reason, undefined).suggestedCommandRule)
       .filter((rule): rule is string => rule !== undefined && rule !== decision.suggestedCommandRule),
   );
-  return additionalCommandRules.length > 0 ? { ...decision, additionalCommandRules } : decision;
+  const otherSegments = failures.filter((failure) => failure !== selectedFailure).map(unapprovedSegment);
+  return {
+    ...decision,
+    ...(additionalCommandRules.length > 0 ? { additionalCommandRules } : {}),
+    ...(otherSegments.length > 0 ? { otherSegments } : {}),
+  };
+}
+
+function unapprovedSegment({ request, segment, risk, reason, matchedRules }: CommandSegmentFailure): UnapprovedSegment {
+  return { fingerprint: createPolicyFingerprint(request), action: segment.action, risk, command: segmentLabel(segment), reason, matchedRules };
 }
 
 const MAX_LISTED_ADDITIONAL_FAILURES = 3;
@@ -976,7 +1086,7 @@ function discoveryTraversalDecision(
     return undefined;
   }
 
-  const zero = firstMatchingPathRule(policy.zeroAccessPaths, discoveryPaths, request.action, true);
+  const zero = firstMatchingPathRule(policy.zeroAccessPaths, discoveryPaths.filter(({ nameSearch }) => !nameSearch), request.action, true);
   if (zero) {
     return denyDecision(request, "hard-denied", zero.reason ?? "Path is blocked by zeroAccessPaths.", [matchedRule(zero)], true);
   }
@@ -986,7 +1096,7 @@ function discoveryTraversalDecision(
   }
 
   const unallowedPaths = discoveryPaths.filter((path) => !firstPathAllow(policy, path, request.action));
-  const protection = firstDiscoveryPathProtection(policy, unallowedPaths, request.action);
+  const protection = firstDiscoveryPathProtection(policy, unallowedPaths, request.action, request.command !== undefined);
   if (!protection) {
     return undefined;
   }
@@ -995,9 +1105,9 @@ function discoveryTraversalDecision(
   return dangerousDecision(
     request,
     `Broad ${request.action} discovery would traverse protected path '${targetLabel}'. Narrow the search to specific files or directories, or ask the user for approval. ${protection.reason}`,
-    [protection.matchedRule],
+    [protection.path.nameSearch ? { ...protection.matchedRule, category: "dangerousCommands" } : protection.matchedRule],
     warnedFingerprints,
-    "path-protected",
+    protection.path.nameSearch ? "dangerous-command" : "path-protected",
   );
 }
 
@@ -1014,7 +1124,7 @@ function recursiveSearchDecision(
     if (!path.recursiveSearch || path.isInsideProject) {
       continue;
     }
-    const found = protectedRuleUnderRoot(policy, path.canonicalPath, path.searchIncludesHidden ?? true);
+    const found = protectedRuleUnderRoot(policy, path.canonicalPath, path.searchIncludesHidden ?? true, undefined, path.reads);
     if (found) {
       const rootLabel = redactSensitiveText(path.rawPath);
       return dangerousDecision(
@@ -1033,9 +1143,14 @@ function firstDiscoveryPathProtection(
   policy: MergedGuardMePolicyConfig,
   paths: readonly NormalizedPolicyPath[],
   action: PolicyAction,
+  inCommand: boolean,
 ): DiscoveryPathProtection | undefined {
   for (const path of paths) {
-    const credential = firstCredentialLikePathDenial(policy, [path], action);
+    if (!inCommand && pathNaming(path, action, true) === "doubt") {
+      const rule: MatchedRule = { category: "hardDeny", source: { kind: "builtin", label: "credential path classifier" }, pattern: path.rawPath };
+      return { matchedRule: rule, reason: "The names that this search reads suggest that they hold secrets.", path };
+    }
+    const credential = firstCredentialLikePathDenial(policy, [path], action, true);
     if (credential) {
       return { matchedRule: credential.matchedRule, reason: credential.reason, path };
     }
@@ -1060,7 +1175,7 @@ function firstOutsidePathDefaultDenial(
     return undefined;
   }
 
-  const outsideWithoutAllow = normalizedPaths.filter((path) => isGatedOutsidePath(policy, path, request.action));
+  const outsideWithoutAllow = normalizedPaths.filter((path) => isGatedOutsidePath(policy, path, request.action) && !isOnlyDoubted(request, path));
   if (outsideWithoutAllow.length === 0) {
     return undefined;
   }
@@ -1076,6 +1191,39 @@ function firstOutsidePathDefaultDenial(
   }
 
   return denyDecision(request, "medium", `Outside-project shell path access requires an explicit path allow rule.${blockedPath}`, [], false);
+}
+
+function pathDoubt(
+  policy: MergedGuardMePolicyConfig,
+  request: PolicyRequest,
+  paths: readonly NormalizedPolicyPath[],
+  command: CommandClassification | undefined,
+): string | undefined {
+  if (hasUnverifiedReadPattern(request, paths, command)) return "A shell read pattern has unverified file targets.";
+  if (command && paths.some(isUnprovenDirectoryChange)) return DIRECTORY_CHANGE_REASON;
+  const named = paths.find((path) => !path.discovery && pathReadsContent(path, request.action, command) && pathNaming(path, request.action, command !== undefined) === "doubt");
+  if (named) return `The name of '${redactSensitiveText(named.contents?.file ?? shownPath(named))}' suggests that it holds a secret.`;
+  const doubted = paths.filter((path) => isGatedOutsidePath(policy, path, request.action) && isOnlyDoubted(request, path));
+  const [first] = doubted;
+  if (!first) return undefined;
+  if (first.unresolvedRedirect) return UNRESOLVED_REDIRECT_REASON;
+  return hasUnresolvedShellReference(first.rawPath)
+    ? `GuardMe cannot tell which path this command uses.${outsidePathLabel(doubted)}`
+    : `This call enters a folder outside the project, and GuardMe cannot check what a program changes there.${outsidePathLabel(doubted)}`;
+}
+
+function isOnlyDoubted({ command, action: requestAction }: PolicyRequest, path: NormalizedPolicyPath): boolean {
+  if (command === undefined) return false;
+  const action = path.action ?? requestAction;
+  if (!hasUnresolvedShellReference(path.rawPath) && !path.unresolvedRedirect) return path.directoryChange === true && action === "list";
+  return !PATH_MUTATION_ACTIONS.has(action) || !startsOutside(path);
+}
+
+function startsOutside({ rawPath, projectRoot }: NormalizedPolicyPath): boolean {
+  const [known = ""] = /^[^$`]*/u.exec(rawPath) ?? [];
+  const folder = known.slice(0, known.lastIndexOf("/") + 1);
+  if (folder.startsWith("~")) return true;
+  return folder !== "" && !isPathInside(projectRoot, resolve(projectRoot, folder));
 }
 
 function isGatedOutsidePath(policy: MergedGuardMePolicyConfig, path: NormalizedPolicyPath, requestAction: PolicyAction): boolean {
@@ -1100,7 +1248,7 @@ function withCommandAccessFlags(path: NormalizedPolicyPath, command: CommandClas
   }
   const directoryChange = path.directoryChange || accesses.some((access) => access.directoryChange);
   const existenceCheck = (path.existenceCheck ?? true) && accesses.every((access) => access.existenceOnly);
-  return { ...path, directoryChange, existenceCheck };
+  return { ...path, directoryChange, existenceCheck, ...(accesses.every((access) => access.fileRedirect) ? { fileRedirect: true as const } : {}) };
 }
 
 function outsidePathLabel(paths: readonly NormalizedPolicyPath[]): string {
@@ -1117,13 +1265,15 @@ function outsidePathLabel(paths: readonly NormalizedPolicyPath[]): string {
   return ` Blocked path: '${label}'${action}${more}.${unresolved}`;
 }
 
+const DIRECTORY_CHANGE_REASON = "The logical directory change destination cannot be verified against the checked path.";
+
 function directoryChangeDenial(
   request: PolicyRequest,
   paths: readonly NormalizedPolicyPath[],
   command: CommandClassification | undefined,
 ): PolicyDecision | undefined {
-  if (command && paths.some(isUnprovenDirectoryChange)) {
-    return hardPathIdentityDenial(request, "directory change path", "The logical directory change destination cannot be verified against the checked path.");
+  if (command && paths.some((path) => isUnprovenDirectoryChange(path) && mayNameHiddenSecret(path.rawPath))) {
+    return hardPathIdentityDenial(request, "directory change path", DIRECTORY_CHANGE_REASON);
   }
   return undefined;
 }
@@ -1148,11 +1298,19 @@ function processEnvironmentReadDenial(
   if (paths.some((path) => canReadProcessEnvironment(path) && readsContent(path)) || namesProcessEnvironment(request)) {
     return hardPathIdentityDenial(request, "process environment path", "Reading Linux process or thread environment files is not permitted.");
   }
-  const patterns = command ? paths.filter((path) => GLOB_START.test(path.rawPath.replace(/\$\{\w+\}/gu, "")) && readsContent(path)) : [];
-  if (command && patterns.length > 0 && !areQuotedNames(patterns, command)) {
+  if (command && unverifiedReadPatterns(request, paths, command).some(({ rawPath }) => mayNameHiddenSecret(rawPath))) {
     return hardPathIdentityDenial(request, "unresolved read pattern", "A shell read pattern has unverified file targets. Use concrete paths instead.");
   }
   return undefined;
+}
+
+function unverifiedReadPatterns(request: PolicyRequest, paths: readonly NormalizedPolicyPath[], command: CommandClassification): readonly NormalizedPolicyPath[] {
+  const patterns = paths.filter((path) => GLOB_START.test(path.rawPath.replace(/\$\{\w+\}/gu, "")) && pathReadsContent(path, request.action, command));
+  return patterns.length > 0 && !areQuotedNames(patterns, command) ? patterns : [];
+}
+
+function hasUnverifiedReadPattern(request: PolicyRequest, paths: readonly NormalizedPolicyPath[], command: CommandClassification | undefined): boolean {
+  return command !== undefined && unverifiedReadPatterns(request, paths, command).length > 0;
 }
 
 function namesProcessEnvironment(request: PolicyRequest): boolean {
@@ -1165,13 +1323,13 @@ function areQuotedNames(paths: readonly NormalizedPolicyPath[], command: Command
     .flatMap(({ invocation }) => [...invocation.words, ...invocation.redirects.map(({ target }) => target)]);
   return paths.every(({ rawPath }) => {
     const spelled = words.filter(({ value }) => value === rawPath);
-    return paths.some((path) => path.rawPath === rawPath && path.exists) && spelled.length > 0 && spelled.every(({ dynamic }) => !dynamic);
+    return spelled.length > 0 && spelled.every(({ dynamic }) => !dynamic);
   });
 }
 
 function canReadProcessEnvironment(path: NormalizedPolicyPath): boolean {
   const names = [path.rawPath, path.absolutePath, path.canonicalPath];
-  return names.some(isProcessEnvironmentPath) || (path.recursiveSearch === true && names.some(isProcessEnvironmentSearchRoot));
+  return names.some((name) => isProcessEnvironmentPath(name) || (GLOB_START.test(name) && mayBeProcessEnvironmentPath(name))) || (path.recursiveSearch === true && names.some(isProcessEnvironmentSearchRoot));
 }
 
 function hardPathIdentityDenial(request: PolicyRequest, label: string, reason: string): PolicyDecision {
@@ -1201,13 +1359,17 @@ function hasShellContentEdit(command: CommandClassification, rawPath: string): b
     segment.classification.pathAccesses.some((access) => access.rawPath === rawPath && access.action === "edit"));
 }
 
+const REMOVES_ENTRY: ReadonlySet<PolicyAction> = new Set(["delete", "move", "rename"]);
+
 function firstCredentialLikePathDenial(
   policy: MergedGuardMePolicyConfig,
   paths: readonly NormalizedPolicyPath[],
   action: PolicyAction,
+  inCommand: boolean,
 ): { readonly matchedRule: MatchedRule; readonly reason: string; readonly path: string } | undefined {
   for (const path of paths) {
-    const pattern = credentialLikePathPattern(path);
+    if (path.bulk && path.isInsideProject && REMOVES_ENTRY.has(path.action ?? action) && path.canonicalPath.split(/[\\/]/u).includes("node_modules")) continue;
+    const pattern = credentialLikePathPattern(path, action, inCommand);
     if (!pattern) {
       continue;
     }
@@ -1220,7 +1382,7 @@ function firstCredentialLikePathDenial(
       return {
         reason: formatProtectedRuleReason(rule, policyRule.reason ?? "Credential-like path is protected by GuardMe."),
         matchedRule: rule,
-        path: shownPath(path),
+        path: path.contents?.file ?? shownPath(path),
       };
     }
 
@@ -1234,7 +1396,7 @@ function firstCredentialLikePathDenial(
     return {
       reason: formatProtectedRuleReason(matchedRuleFallback, "Credential-like files and directories are unavailable to LLM tool calls."),
       matchedRule: matchedRuleFallback,
-      path: shownPath(path),
+      path: path.contents?.file ?? shownPath(path),
     };
   }
   return undefined;
@@ -1247,7 +1409,7 @@ function formatProtectedRuleReason(rule: MatchedRule, reason: string): string {
 
 function zeroAccessArgumentDenial(policy: MergedGuardMePolicyConfig, request: PolicyRequest): PolicyDecision | undefined {
   const searched = request.targets.filter((target): target is ShellArgument => target.kind === "path" && target.recursiveSearch === true);
-  for (const argument of request.shellArguments ?? searched) {
+  for (const argument of differentPlaces(request.shellArguments ?? searched)) {
     const path = { ...normalizedPathFromTarget(argument, request.cwd), inputPath: "" };
     const paths = argument.recursiveSearch ? [path, anyChildOfPolicyPath(path)] : [path];
     const named = policy.zeroAccessPaths.find((rule) => paths.some((candidate) => namesRulePath(rule.pattern, candidate)));
@@ -1255,8 +1417,8 @@ function zeroAccessArgumentDenial(policy: MergedGuardMePolicyConfig, request: Po
       const file = GLOB_START.test(argument.raw) ? argument.absolutePath : argument.raw;
       return denyDecision(request, "hard-denied", (named.reason ?? "Path is blocked by zeroAccessPaths.") + reachedFile(request, file), [matchedRule(named)], true);
     }
-    const folderAllowed = argument.folderAllowed || (argument.recursiveSearch && path.isInsideProject);
-    const held = folderAllowed ? undefined : policy.zeroAccessPaths.find((rule) => holdsRulePath(rule.pattern, path));
+    const folderAllowed = argument.folderAllowed || (argument.recursiveSearch ? path.isInsideProject : argument.folderNamed);
+    const held = folderAllowed ? undefined : policy.zeroAccessPaths.find((rule) => holdsRulePath(rule.pattern, path, argument.reads));
     if (held) {
       return denyDecision(request, "hard-denied", `'${redactSensitiveText(argument.raw)}' holds '${held.pattern}', which zeroAccessPaths protects. Name only the files or folders you need, or list the folder without passing its names to another command.`, [matchedRule(held)], true);
     }
@@ -1689,27 +1851,35 @@ export function suggestCommandRule(segment: string): string {
   return subcommand && /^[a-z][\w:-]*$/u.test(subcommand) ? `${name} ${subcommand} *` : text;
 }
 
-function credentialLikePathPattern(path: NormalizedPolicyPath): string | undefined {
+function credentialLikePathPattern(path: NormalizedPolicyPath, action: PolicyAction, inCommand: boolean): string | undefined {
   if (path.fresh) return undefined;
   for (const candidate of credentialPathCandidates(path)) {
-    const pattern = credentialCandidatePattern(candidate, path.bulk !== true);
+    const pattern = credentialCandidatePattern(candidate);
     if (pattern) {
       return pattern;
     }
   }
-  return undefined;
+  return pathNaming(path, action, inCommand) === "secret" ? "credential-like filename" : undefined;
 }
 
-const CREDENTIAL_BASENAME_PREFIXES = [".npmrc", ".pypirc", ".netrc"] as const;
-const CREDENTIAL_SEGMENT_PREFIXES = [".ssh", ".gnupg", ".1password", ".aws", ".azure"] as const;
+function pathNaming(path: NormalizedPolicyPath, action: PolicyAction, inCommand: boolean): SecretNaming | undefined {
+  if (path.bulk || path.byVariable || path.fresh || path.directoryChange || path.existenceCheck) return undefined;
+  if (path.contents !== undefined) return (path.action ?? action) === "list" ? undefined : path.contents.naming;
+  if (!path.exists && GLOB_START.test(path.rawPath)) return pathNaming({ ...path, exists: true }, action, inCommand) === undefined ? undefined : "doubt";
+  const names = credentialPathCandidates(path).map((candidate) => secretNaming(candidate.split("/").pop() ?? candidate, path.discovery));
+  const namings = [...names, inCommand ? secretNaming(namedPart(path.rawPath, path), path.discovery) : undefined];
+  return namings.includes("secret") ? "secret" : namings.find((naming) => naming !== undefined);
+}
 
-function credentialCandidatePattern(candidate: string, byKeyword: boolean): string | undefined {
+
+const CREDENTIAL_BASENAME_PREFIXES = [".npmrc", ".pypirc", ".netrc"] as const;
+
+function credentialCandidatePattern(candidate: string): string | undefined {
   const basename = candidate.split("/").pop() ?? candidate;
   return envCredentialPattern(candidate, basename)
     ?? basenameCredentialPattern(basename)
-    ?? segmentCredentialPattern(candidate)
-    ?? cloudConfigCredentialPattern(candidate)
-    ?? (byKeyword ? keywordCredentialPattern(basename) : undefined);
+    ?? credentialFolder(candidate)
+    ?? cloudConfigCredentialPattern(candidate);
 }
 
 function envCredentialPattern(candidate: string, basename: string): string | undefined {
@@ -1723,10 +1893,6 @@ function basenameCredentialPattern(basename: string): string | undefined {
   return CREDENTIAL_BASENAME_PREFIXES.some((prefix) => basename.startsWith(prefix)) ? basename : undefined;
 }
 
-function segmentCredentialPattern(candidate: string): string | undefined {
-  return CREDENTIAL_SEGMENT_PREFIXES.find((prefix) => hasPathSegmentPrefix(candidate, prefix));
-}
-
 function cloudConfigCredentialPattern(candidate: string): string | undefined {
   if (candidate.includes("/.config/gcloud") || candidate.startsWith(".config/gcloud")) {
     return ".config/gcloud";
@@ -1734,18 +1900,10 @@ function cloudConfigCredentialPattern(candidate: string): string | undefined {
   return candidate.endsWith("/.docker/config.json") || candidate === ".docker/config.json" ? ".docker/config.json" : undefined;
 }
 
-function keywordCredentialPattern(basename: string): string | undefined {
-  return containsCredentialKeyword(basename) ? "credential-like filename" : undefined;
-}
-
 function credentialPathCandidates(path: NormalizedPolicyPath): readonly string[] {
   return [path.rawPath, path.inputPath, path.projectRelativePath, path.absolutePath, path.canonicalPath]
     .filter((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "")
     .map((candidate) => toPosixPath(candidate).toLowerCase());
-}
-
-function hasPathSegmentPrefix(path: string, segmentPrefix: string): boolean {
-  return path.split("/").some((segment) => segment.startsWith(segmentPrefix));
 }
 
 function isProtectedEnvPathCandidate(path: string): boolean {
@@ -1762,10 +1920,21 @@ function matchedRule(rule: SourcedGuardMeRule | SourcedGuardMePathRule): Matched
   };
 }
 
+function targetReadFlags(target: PathTarget) {
+  return {
+    ...(target.discovery ? { discovery: true as const } : {}),
+    ...(target.existenceCheck ? { existenceCheck: true as const } : {}),
+    ...(target.directoryChange ? { directoryChange: true as const } : {}),
+    ...(target.recursiveSearch ? { recursiveSearch: true as const, searchIncludesHidden: target.searchIncludesHidden ?? true } : {}),
+  };
+}
+
+const CLASSIFIER_LABEL = "command classifier";
+
 function hardDenyMatchedRule(command: CommandClassification, category: MatchedRule["category"] = "hardDeny"): MatchedRule {
   return {
     category,
-    source: { kind: "builtin", label: "command classifier" },
+    source: { kind: "builtin", label: CLASSIFIER_LABEL },
     pattern: command.matchedPatterns.join(" ") || command.commandName,
     actions: command.actions,
     reason: command.reason,
@@ -1774,7 +1943,7 @@ function hardDenyMatchedRule(command: CommandClassification, category: MatchedRu
 
 function normalizedPathFromTarget(target: PathTarget, cwd: string): NormalizedPolicyPath {
   const projectRoot = target.projectRoot ?? resolve(cwd);
-  const inputPath = stripPiPathPrefix(target.raw);
+  const inputPath = target.fresh === undefined ? stripPiPathPrefix(target.raw) : "";
   const absolutePath = target.absolutePath ?? target.canonicalPath ?? resolve(projectRoot, inputPath);
   const canonicalPath = target.canonicalPath ?? absolutePath;
   const isInsideProject = target.isInsideProject !== false && isPathInside(projectRoot, canonicalPath);
@@ -1790,16 +1959,17 @@ function normalizedPathFromTarget(target: PathTarget, cwd: string): NormalizedPo
     exists: target.exists ?? false,
     isInsideProject,
     hadTraversal: target.hadTraversal ?? false,
-    ...(target.discovery ? { discovery: true } : {}),
-    ...(target.existenceCheck ? { existenceCheck: true } : {}),
-    ...(target.directoryChange ? { directoryChange: true } : {}),
-    ...(target.recursiveSearch ? { recursiveSearch: true, searchIncludesHidden: target.searchIncludesHidden ?? true } : {}),
+    ...targetReadFlags(target),
     ...(target.action ? { action: target.action } : {}),
     ...(target.fromEnteredFolder ? { fromEnteredFolder: true as const } : {}),
     ...(target.linkDoubt ? { linkDoubt: target.linkDoubt } : {}),
     ...(target.loopValue ? { loopValue: true as const } : {}),
     ...(target.bulk ? { bulk: true as const } : {}),
+    ...(target.byVariable ? { byVariable: true as const } : {}),
     ...(target.fresh ? { fresh: target.fresh } : {}),
+    ...(target.contents ? { contents: target.contents } : {}),
+    ...(target.nameSearch ? { nameSearch: true as const } : {}),
+    ...(target.reads ? { reads: target.reads } : {}),
   };
 }
 

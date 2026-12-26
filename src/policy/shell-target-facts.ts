@@ -1,18 +1,21 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { glob, open, realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve } from "node:path";
+import { basename, isAbsolute, relative, resolve } from "node:path";
 
-import type { PathTarget, PolicyAction, ShellArgument, TrackedPath } from "./action.ts";
+import type { PathTarget, PolicyAction, PolicyTarget, ShellArgument, TrackedPath } from "./action.ts";
 import { type CommandClassification, type CommandPathAccess, type CommandWords, type ExecutableCommandSegment, type RuntimeFileInvocation, callWords, extractExecutableCommandSegments, nativeExecutableCandidate } from "./commands.ts";
 import { credentialScanArgs } from "./grep-args.ts";
-import { type NormalizePolicyPathOptions, expandHome, isPathInside, normalizePolicyPath, pathTargetFromNormalizedPath, toPosixPath } from "./paths.ts";
-import { GLOB_START, type RecursiveSearchRoot, recursiveSearchRoots } from "./recursive-search.ts";
-import { braceChoices, changesPatterns, wildcardFiles } from "./shell-patterns.ts";
-import type { ShellWord } from "./shell-words.ts";
+import { findNames, findOnlyLists, namesOnly } from "./name-words.ts";
+import { type NormalizePolicyPathOptions, type PathLookups, expandHome, isPathInside, normalizePolicyPath, pathTargetFromNormalizedPath, toPosixPath } from "./paths.ts";
+import { GLOB_START, type RecursiveSearchRoot, type SearchedNames, recursiveSearchRoots, searchedNames } from "./recursive-search.ts";
+import { searchTexts } from "./search-texts.ts";
+import { braceChoices, changesPatterns, ENTERING_COMMANDS, wildcardFiles } from "./shell-patterns.ts";
+import type { Redirect, ShellWord } from "./shell-words.ts";
 
 const REMOVAL_ACTIONS: ReadonlySet<PolicyAction> = new Set(["delete", "move", "rename"]);
 const UNRESOLVED_PATH = /[$`*?[\]{}]/u;
+const CLIMBS = /^\.\.(?:\/|$)/u;
 const GIT_EXECUTABLE = process.platform === "win32" ? String.raw`C:\Program Files\Git\cmd\git.exe` : "/usr/bin/git";
 const FILE_PROBE_TIMEOUT_MS = 3000;
 const MAX_RUNTIME_FILE_OUTPUT = 32 * 1024;
@@ -20,17 +23,27 @@ const MAX_RUNTIME_FILES = 512;
 const MAX_TRACKED_LOOKUPS = 16;
 const NATIVE_MAGIC: ReadonlySet<string> = new Set(["7f454c46", "feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe"]);
 
-export async function trackedRemovalTargets(classification: CommandClassification, cwd: string): Promise<readonly TrackedPath[]> {
+export async function trackedRemovalTargets(classification: CommandClassification, cwd: string, targets: readonly PolicyTarget[] = []): Promise<readonly TrackedPath[]> {
   const raws = [...new Set(classification.pathAccesses.filter((access) => REMOVAL_ACTIONS.has(access.action)).map((access) => access.rawPath))];
-  const facts = await Promise.all(raws.slice(0, MAX_TRACKED_LOOKUPS).map((raw) => trackedPathFact(raw, cwd)));
+  const climbed = (raw: string) => CLIMBS.test(raw) ? targets.flatMap((target) => target.kind === "path" && target.raw === raw && target.startFolder !== undefined && target.absolutePath !== undefined ? [target.absolutePath] : []) : [];
+  const facts = await Promise.all(raws.slice(0, MAX_TRACKED_LOOKUPS).flatMap((raw) => [raw, ...new Set(climbed(raw))].map((path) => trackedPathFact(raw, path, cwd))));
   return facts.filter((fact): fact is TrackedPath => fact !== undefined);
 }
 
-async function trackedPathFact(raw: string, cwd: string): Promise<TrackedPath | undefined> {
+// `env HOME="$HOME"` hands a variable on with the value it has.
+const KEEPS_VALUE = /^(\w+)=\$(?:\1|\{\1\})$/u;
+
+function foundNames(args: readonly string[]): SearchedNames | undefined {
+  const branches = args.join("\0").split(/\0(?:-o|-or|,)\0/u).map((branch) => branch.split("\0"));
+  const names = branches.map((branch) => findNames(branch).wanted.filter((index) => /^-i?name$/u.test(branch[index - 1] ?? "")).map((index) => branch[index] ?? ""));
+  return names.every((branch) => branch.length > 0) ? searchedNames({ wanted: names.flat(), skipped: [] }) : undefined;
+}
+
+async function trackedPathFact(raw: string, path: string, cwd: string): Promise<TrackedPath | undefined> {
   if (raw === "" || raw.startsWith("~") || UNRESOLVED_PATH.test(raw)) {
     return undefined;
   }
-  const absolute = resolve(cwd, raw);
+  const absolute = resolve(cwd, path);
   if (!isPathInside(cwd, absolute) || absolute === resolve(cwd)) {
     return undefined;
   }
@@ -49,6 +62,20 @@ export async function gitLsFiles(cwd: string, relativePath: string): Promise<rea
     });
   });
   return output.split("\0").filter(Boolean);
+}
+
+const MAX_IGNORE_CHECKS = 200;
+
+export async function gitIgnoredPaths(folder: string, paths: readonly string[]): Promise<ReadonlySet<string>> {
+  if (paths.length > MAX_IGNORE_CHECKS) return new Set();
+  const output = await new Promise<string>((resolveOutput) => {
+    execFile(GIT_EXECUTABLE, ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "check-ignore", "--", folder, ...paths], { cwd: folder, timeout: FILE_PROBE_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (error, stdout) => {
+      resolveOutput(error ? "" : String(stdout));
+    });
+  });
+  const ignored = new Set(output.split("\n").filter(Boolean));
+  // rg also reads an ignored folder when the command names that folder itself.
+  return ignored.has(folder) ? new Set() : ignored;
 }
 
 export async function runtimeFileOperands(source: RuntimeFileInvocation["source"], cwd: string): Promise<readonly string[] | undefined> {
@@ -91,10 +118,35 @@ const MAX_FOLDER_CHECKS = 20_000;
 const TEXT_COMMANDS: ReadonlySet<string> = new Set(["basename", "dirname", "echo", "printf"]);
 const LISTING_COMMANDS: ReadonlySet<string> = new Set(["[", "[[", "awk", "df", "du", "fd", "file", "find", "ggrep", "grep", "ls", "readlink", "realpath", "rg", "stat", "test", "tree"]);
 
+const DECLARING_COMMANDS: ReadonlySet<string> = new Set(["declare", "export", "local", "readonly", "typeset"]);
+
+const COMPARISONS: ReadonlySet<string> = new Set(["=", "==", "!=", "=~", "<", ">"]);
+
+function isCompared(words: readonly ShellWord[], index: number): boolean {
+  return /^(?:\[\[?|test)$/u.test(words[0]?.value ?? "") && [index - 1, index + 1].some((at) => COMPARISONS.has(words[at]?.value ?? ""));
+}
+
+const FOLDER_VARIABLES: ReadonlySet<string> = new Set(["CDPATH", "HOME", "OLDPWD", "PWD"]);
+
+function isHereString(redirects: readonly Redirect[], word: ShellWord): boolean {
+  return redirects.some(({ operator, target }) => target === word && /^\d*<<<$/u.test(operator));
+}
+
+const FOLDER_READERS: ReadonlySet<string> = new Set([
+  "7z", "7za", "7zz", "bsdtar", "code2prompt", "cp", "cpio", "diff", "ditto", "files-to-prompt", "gcp", "gln", "gtar", "jar", "ln", "pax", "repomix", "rsync", "scp", "tar", "zip",
+]);
+
+function readsFolders({ commandName = "", argv }: ExecutableCommandSegment): boolean {
+  return FOLDER_READERS.has(commandName) || (commandName === "git" && argv.includes("--no-index")) || (commandName === "docker" && argv.includes("cp")) ||
+    (commandName === "find" && argv.some((arg) => EXECDIR.test(arg))) || (commandName === "fd" && argv.some((arg) => /^(?:-[A-Za-z]*[xX]|--exec)/u.test(arg)));
+}
+
 interface WordUse {
   readonly folderAllowed: boolean;
+  readonly folderNamed?: boolean;
   readonly starts: readonly string[];
   readonly search?: RecursiveSearchRoot;
+  readonly reads?: SearchedNames;
 }
 
 export async function shellArguments(command: CommandWords, options: NormalizePolicyPathOptions): Promise<readonly ShellArgument[] | undefined> {
@@ -109,36 +161,121 @@ export async function shellArguments(command: CommandWords, options: NormalizePo
     words.set(word, { folderAllowed: false, starts: all });
     addParts(words, word, all);
   }
-  for (const segment of segments) {
-    const { commandName = "", argv, effectiveWords, invocation, sourceKind, targetPaths } = segment;
-    const written = invocation.redirects.some(({ operator, target }) => /^(?:1?>[>|]?|&>>?)$/u.test(operator) && target.value !== "/dev/null");
-    const isPrinted = !/^(?:\[\[?|test)$/u.test(commandName) && (piped || written || (substituted && sourceKind !== "top-level"));
-    const passedOn = takesNames && (reread || isPrinted);
-    const printsWords = TEXT_COMMANDS.has(commandName) && !passedOn && !argv[1]?.startsWith("-v");
-    const operands = new Set(credentialScanArgs(commandName, argv.slice(1), /^(?:g?grep|rg)$/u.test(commandName)));
-    const searches = recursiveSearchRoots([segment]);
-    for (const word of [...invocation.words, ...invocation.redirects.map(({ target }) => target)]) {
-      const isKept = !invocation.words.includes(word) || ASSIGNMENT.test(word.value);
-      if (takesNames && (TEXT_COMMANDS.has(commandName) ? !printsWords : isKept)) addParts(words, word, all);
-      if (word === effectiveWords[0]) {
-        words.set(word, { folderAllowed: isBareName(word.value), starts: known.get(word) ?? all });
-        continue;
-      }
-      const isText = printsWords || (effectiveWords.includes(word) && !operands.has(word.value)) ||
-        (word.value === "/" && !targetPaths.includes("/"));
-      const folderAllowed = /^[A-Z_]\w*=/u.test(word.value) ? !takesNames : isListing(segment) && !passedOn;
-      const isPattern = word.dynamic && GLOB_START.test(word.value);
-      const search = searches.find(({ raw }) => raw === word.value);
-      if (isText && !(isPattern && !printsWords)) words.delete(word);
-      else words.set(word, { folderAllowed: folderAllowed && !isText && !search && !(isPattern && readsNames(segment)), starts: known.get(word) ?? all, search });
-    }
-    const here = searches.find(({ raw }) => !invocation.words.some(({ value }) => value === raw));
-    const last = invocation.words.at(-1);
-    if (here && last) words.set({ ...last, value: here.raw, dynamic: false }, { folderAllowed: false, starts: known.get(last) ?? all, search: here });
-  }
+  const isNamedElsewhere = (name: string, word?: ShellWord) => {
+    const reference = new RegExp(String.raw`\b${name}\b`, "u");
+    return callWords(command).some((other) => other !== word && reference.test(other.value));
+  };
+  const isHandedOn = (word: ShellWord) => {
+    const name = ASSIGNMENT.exec(word.value)?.[1];
+    return name !== undefined && !isNamedElsewhere(name, word);
+  };
+  const isKeptFor = ({ commandName = "", effectiveWords }: ExecutableCommandSegment) => /^(?:read|mapfile|readarray)$/u.test(commandName) &&
+    effectiveWords.slice(1).some((word) => /^[A-Za-z_]\w*$/u.test(word.value) && (FOLDER_VARIABLES.has(word.value) || isNamedElsewhere(word.value, word)));
+  const context = { all, known, takesNames, piped, reread, substituted, isHandedOn, isKeptFor };
+  for (const segment of segments) addSegmentWords(words, segment, context);
   if ([...words.values()].reduce((count, { starts }) => count + starts.length, 0) > MAX_FOLDER_CHECKS) return undefined;
-  const hidden = changesPatterns(command);
-  const named = await Promise.all([...words].map(async ([word, { folderAllowed, starts, search }]) => {
+  return placeShellWords(words, linked, changesPatterns(command, undefined, true), options);
+}
+
+interface SegmentWordContext {
+  readonly all: readonly string[];
+  readonly known: ReadonlyMap<ShellWord, readonly string[]>;
+  readonly takesNames: boolean;
+  readonly piped: boolean;
+  readonly reread: boolean;
+  readonly substituted: boolean;
+  readonly isHandedOn: (word: ShellWord) => boolean;
+  readonly isKeptFor: (segment: ExecutableCommandSegment) => boolean;
+}
+
+function addSegmentWords(words: Map<ShellWord, WordUse>, segment: ExecutableCommandSegment, context: SegmentWordContext): void {
+  const { all, known, takesNames, piped, reread, substituted, isHandedOn, isKeptFor } = context;
+  const { argv, effectiveWords, invocation, sourceKind } = segment;
+  const commandName = basename(argv[0] ?? "").toLowerCase();
+  const written = invocation.redirects.some(({ operator, target }) => /^(?:1?>[>|]?|&>>?)$/u.test(operator) && target.value !== "/dev/null");
+  const isPrinted = !/^(?:\[\[?|test)$/u.test(commandName) && (piped || written || (substituted && sourceKind !== "top-level"));
+  const passedOn = takesNames && (reread || isPrinted);
+  const printsWords = TEXT_COMMANDS.has(commandName) && !passedOn && !argv[1]?.startsWith("-v");
+  const operands = new Set(credentialScanArgs(commandName, argv.slice(1), /^(?:g?grep|rg)$/u.test(commandName)));
+  const searches = recursiveSearchRoots([segment]);
+  const texts = searchTexts(commandName, effectiveWords);
+  const printsMatches = argv.some((arg) => /^(?:-[a-zA-Z]*o|--only-matching)/u.test(arg));
+  const onlyNames = namesOnly(commandName, argv.slice(1), segment.namesStay === true);
+  const reads = commandName === "find" ? foundNames(argv.slice(1)) : undefined;
+  const handsFilesOn = commandName === "find" && !findOnlyLists(argv.slice(1)) && !onlyShowsNames(segment);
+  const isPlainText = (word: ShellWord) => {
+    if (onlyNames.has(word.value) || KEEPS_VALUE.test(word.value)) return true;
+    if (texts.has(word)) return !(takesNames && printsMatches);
+    if (takesNames) return false;
+    const isBeforeProgram = effectiveWords.length > 0 && !effectiveWords.includes(word);
+    return (isBeforeProgram && isHandedOn(word)) || (isHereString(invocation.redirects, word) && !isKeptFor(segment)) || isCompared(effectiveWords, effectiveWords.indexOf(word));
+  };
+  for (const word of [...invocation.words, ...invocation.redirects.map(({ target }) => target)]) {
+    const search = searches.find(({ raw }) => raw === word.value);
+    classifySegmentWord(words, word, segment, context, { commandName, printsWords, isPlainText, operands, passedOn, handsFilesOn, search, reads });
+  }
+  const here = searches.find(({ raw }) => !invocation.words.some(({ value }) => value === raw));
+  const last = invocation.words.at(-1);
+  if (here && last) words.set({ ...last, value: here.raw, dynamic: false }, { folderAllowed: false, starts: known.get(last) ?? all, search: here, reads: here.reads });
+}
+
+interface SegmentWordUse {
+  readonly commandName: string;
+  readonly printsWords: boolean;
+  readonly isPlainText: (word: ShellWord) => boolean;
+  readonly operands: ReadonlySet<string>;
+  readonly passedOn: boolean;
+  readonly handsFilesOn: boolean;
+  readonly search: RecursiveSearchRoot | undefined;
+  readonly reads: SearchedNames | undefined;
+}
+
+function classifySegmentWord(words: Map<ShellWord, WordUse>, word: ShellWord, segment: ExecutableCommandSegment, context: SegmentWordContext, use: SegmentWordUse): void {
+  const { effectiveWords, invocation, targetPaths } = segment;
+  const { all, known, takesNames } = context;
+  const { commandName, printsWords, isPlainText, operands, search, reads } = use;
+  const isKept = !invocation.words.includes(word) || ASSIGNMENT.test(word.value);
+  const partsUseful = TEXT_COMMANDS.has(commandName) ? !printsWords : isKept;
+  if (takesNames && partsUseful) addParts(words, word, all);
+  const starts = known.get(word) ?? all;
+  if (word === effectiveWords[0]) {
+    words.set(word, { folderAllowed: isBareName(word.value), starts });
+    return;
+  }
+  const isPattern = word.dynamic && GLOB_START.test(word.value);
+  const isOperand = effectiveWords.includes(word);
+  const isText = printsWords || (isOperand && !operands.has(word.value)) || (word.value === "/" && !targetPaths.includes("/"));
+  if (ignoreArgument(word, isPattern, printsWords, isText, isPlainText)) {
+    words.delete(word);
+    return;
+  }
+  const isAssigned = ASSIGNMENT.test(word.value) && (DECLARING_COMMANDS.has(commandName) || !isOperand);
+  const folderUse = argumentFolderUse(segment, { isAssigned, isOperand, isText, isPattern }, context, use);
+  words.set(word, { ...folderUse, folderNamed: folderUse.folderNamed && !/[$`]/u.test(withEnvironment(word)), starts, search, reads: search?.reads ?? reads });
+}
+
+function ignoreArgument(word: ShellWord, isPattern: boolean, printsWords: boolean, isText: boolean, isPlainText: SegmentWordUse["isPlainText"]): boolean {
+  return (isPlainText(word) && !isPattern) || (isText && !(isPattern && !printsWords));
+}
+
+function argumentFolderUse(segment: ExecutableCommandSegment, { isAssigned, isOperand, isText, isPattern }: { isAssigned: boolean; isOperand: boolean; isText: boolean; isPattern: boolean }, context: SegmentWordContext, use: SegmentWordUse) {
+  const listing = isListing(segment);
+  const allowed = isAssigned ? !context.takesNames : listing && !use.passedOn && !use.handsFilesOn;
+  const named = !isAssigned && isOperand && !listing && !TEXT_COMMANDS.has(use.commandName) && !readsFolders(segment);
+  return { folderAllowed: allowed && !isText && !use.search && !(isPattern && readsNames(segment)), folderNamed: named && !isPattern };
+}
+
+async function placeShellWords(words: ReadonlyMap<ShellWord, WordUse>, linked: ReadonlySet<string>, hidden: boolean, options: NormalizePolicyPathOptions): Promise<readonly ShellArgument[]> {
+  const lookups: PathLookups = { roots: new Map(), entries: new Map() };
+  const placed = new Map<string, Promise<PathTarget | undefined>>();
+  const placeOf = (path: string) => {
+    const known = placed.get(path);
+    if (known) return known;
+    const place = normalizePolicyPath(path, { ...options, lookups }).then(pathTargetFromNormalizedPath, () => undefined);
+    placed.set(path, place);
+    return place;
+  };
+  const named = await Promise.all([...words].map(async ([word, { folderAllowed, folderNamed, starts, search, reads }]) => {
     const names = wordNames(word, options.homeDir).flatMap((name) => [
       ...starts.flatMap((folder) => namesFrom(folder, name, linked).map((part) => ({ folder, name: part }))),
       ...climbingNames(name, starts, options.homeDir),
@@ -147,8 +284,8 @@ export async function shellArguments(command: CommandWords, options: NormalizePo
       const files = folderAllowed ? [] : await expandedNames(name, folder, word.dynamic, hidden || word.groupPattern === true);
       return [name, ...files].flatMap((file) => isAbsolute(file) ? [file] : [`${folder}/${file}`, resolve(folder, file)]);
     }));
-    const targets = await Promise.all([...new Set(paths.flat())].map((path) => normalizePolicyPath(path, options).then(pathTargetFromNormalizedPath, () => undefined)));
-    const use = { raw: word.value, ...(folderAllowed ? { folderAllowed: true as const } : {}), ...(search ? { recursiveSearch: true, searchIncludesHidden: search.includesHidden } : {}) };
+    const targets = await Promise.all([...new Set(paths.flat())].map(placeOf));
+    const use = { raw: word.value, ...(folderAllowed ? { folderAllowed: true as const } : {}), ...(folderNamed ? { folderNamed: true as const } : {}), ...(search ? { recursiveSearch: true, searchIncludesHidden: search.includesHidden } : {}), ...(reads ? { reads } : {}) };
     return targets.flatMap((target) => target ? [{ ...target, ...use }] : []);
   }));
   return named.flat();
@@ -160,17 +297,39 @@ export async function namesInEnteredFolders(command: CommandWords, accesses: rea
   const { all, known, before } = startFolders(command, options, false);
   const base = resolve(options.baseDirectory ?? options.cwd);
   const isEntered = (folder: string) => resolve(folder) !== base && !/[$`]/u.test(folder) && (isPathInside(options.cwd, folder) || existsSync(folder));
-  const paths = new Map(named.flatMap(({ rawPath, segmentId }) => {
+  const paths = new Map(named.flatMap(({ rawPath, segmentId, byVariable }) => {
     const { words = [], redirects = [] } = command.segments.find((segment) => segment.segmentId === segmentId)?.invocation ?? {};
     const own = [...words, ...redirects.map(({ target }) => target)];
     const typed = own.filter(({ value }) => value === rawPath);
     const anchors = typed.length > 0 ? typed : own;
-    const starts = anchors.length > 0 ? anchors.flatMap((word) => known.get(word) ?? before.get(word) ?? all) : all;
-    return starts.filter(isEntered).flatMap((folder) => [`${folder}/${rawPath}`, resolve(folder, rawPath)]).map((path) => [`${rawPath}\0${path}`, { raw: rawPath, path }] as const);
+    const anywhere = byVariable ? [] : all;
+    const starts = anchors.length > 0 ? anchors.flatMap((word) => known.get(word) ?? before.get(word) ?? anywhere) : anywhere;
+    return starts.filter(isEntered).flatMap((folder) => [`${folder}/${rawPath}`, resolve(folder, rawPath)].map((path) => [`${rawPath}\0${path}`, { raw: rawPath, path, startFolder: resolve(folder) }] as const));
   }));
-  const targets = await Promise.all([...paths.values()].map(({ raw, path }) =>
-    normalizePolicyPath(path, options).then((found) => ({ ...pathTargetFromNormalizedPath(found), raw, fromEnteredFolder: true as const }), () => undefined)));
+  const targets = await Promise.all([...paths.values()].map(({ raw, path, startFolder }) =>
+    normalizePolicyPath(path, options).then((found) => ({ ...pathTargetFromNormalizedPath(found), raw, fromEnteredFolder: true as const, startFolder }), () => undefined)));
   return targets.filter((target) => target !== undefined);
+}
+
+export function namesOnlyInEnteredFolders(command: CommandWords, accesses: readonly CommandPathAccess[], options: NormalizePolicyPathOptions): ReadonlySet<string> {
+  const climbs = ({ rawPath, tree }: CommandPathAccess): boolean => [rawPath, tree?.kind === "copy" ? tree.destination : ""].some((path) => CLIMBS.test(path));
+  if (!accesses.some((access) => access.directoryChange || climbs(access))) return new Set();
+  const { known, returns } = startFolders(command, options, false);
+  const base = resolve(options.baseDirectory ?? options.cwd);
+  const isElsewhere = (access: CommandPathAccess): boolean => {
+    const { rawPath, segmentId, directoryChange } = access;
+    if (!directoryChange && !climbs(access)) return false;
+    if (directoryChange && returns.has(segmentId)) return true;
+    const { words = [], redirects = [] } = command.segments.find((segment) => segment.segmentId === segmentId)?.invocation ?? {};
+    const typed = [...words, ...redirects.map(({ target }) => target)].filter(({ value }) => value === rawPath);
+    if (isAbsolute(rawPath) || rawPath.startsWith("~") || typed.length === 0) return false;
+    return typed.every((word) => {
+      const starts = word.dynamic ? [] : known.get(word) ?? [];
+      return starts.length > 0 && starts.every((folder) => resolve(folder) !== base && isPathInside(options.cwd, folder));
+    });
+  };
+  const fromHere = new Set(accesses.filter((access) => !isElsewhere(access)).map(({ rawPath }) => rawPath));
+  return new Set(accesses.map(({ rawPath }) => rawPath).filter((rawPath) => !fromHere.has(rawPath)));
 }
 
 export function scriptStartFolders(command: CommandWords, segmentId: number, rawPath: string, options: NormalizePolicyPathOptions, upward = false): readonly (string | undefined)[] {
@@ -179,11 +338,14 @@ export function scriptStartFolders(command: CommandWords, segmentId: number, raw
   const base = options.baseDirectory ?? options.cwd;
   const name = expandHome(rawPath, options.homeDir);
   const holders = new Map<string, string | undefined>();
-  for (const folder of words.flatMap((word) => known.get(word) ?? before.get(word) ?? all)) {
+  const starts = [...new Set(words.flatMap((word) => known.get(word) ?? before.get(word) ?? all))];
+  for (const folder of starts) {
     const holder = holderOf(folder, name, upward ? options.cwd : folder);
     if (holder !== undefined) holders.set(realFolder(holder), realFolder(holder) === realFolder(base) ? undefined : holder);
   }
-  return holders.size > 0 ? [...holders.values()] : [undefined];
+  if (holders.size > 0) return [...holders.values()];
+  const [only = base, ...others] = starts;
+  return [upward || others.length > 0 || realFolder(only) === realFolder(base) ? undefined : only];
 }
 
 export function segmentFolders(command: CommandWords, segmentId: number, options: NormalizePolicyPathOptions, tracksPastLinks = false): readonly string[] {
@@ -216,7 +378,7 @@ function realFolder(folder: string): string {
   }
 }
 
-const ASSIGNMENT = /^\w+(?:\[[^\]]*\])?\+?=/u;
+const ASSIGNMENT = /^(\w+)(?:\[[^\]]*\])?\+?=/u;
 
 function addParts(words: Map<ShellWord, WordUse>, text: ShellWord, starts: readonly string[]): void {
   const values = defaultValues(text.value).split(/[\0\s,;:|=]+/u);
@@ -244,9 +406,19 @@ function isListing({ commandName = "", argv }: ExecutableCommandSegment): boolea
   return LISTING_COMMANDS.has(commandName) && !runsCommand;
 }
 
+const SHOWS_NO_CONTENT: ReadonlySet<string> = new Set(["basename", "dirname", "du", "echo", "ls", "printf", "readlink", "realpath", "stat", "test"]);
+
+function onlyShowsNames({ commandName = "", argv }: ExecutableCommandSegment): boolean {
+  if (commandName !== "find") return false;
+  const started = argv.flatMap((arg, index) => /^-(?:exec|ok)$/u.test(arg) ? [basename(argv[index + 1] ?? "")] : []);
+  return started.length > 0 && started.every((name) => SHOWS_NO_CONTENT.has(name)) && !argv.some((arg) => EXECDIR.test(arg));
+}
+
 function takesRuntimeNames(segment: ExecutableCommandSegment): boolean {
+  if (onlyShowsNames(segment)) return false;
   if (segment.classification.uncheckedRuntimeOperands) return true;
-  if (TEXT_COMMANDS.has(segment.commandName ?? "") || isListing(segment)) return false;
+  if (ENTERING_COMMANDS.has(segment.commandName) && segment.effectiveWords.slice(1).some(usesRuntimeOperand)) return true;
+  if (/^(?:\[\[?|test)$/u.test(segment.commandName ?? "") || TEXT_COMMANDS.has(segment.commandName ?? "") || DECLARING_COMMANDS.has(segment.commandName ?? "") || isListing(segment)) return false;
   if (/ (?:-T|--files0?-from)[ =]?<\(/u.test(segment.effectiveWords.map(({ value }) => value).join(" "))) return true;
   return segment.effectiveWords.slice(1).some(usesRuntimeOperand) ||
     segment.invocation.words.some((_word, index, words) => /[$`]/u.test(optionFolder(words, index) ?? ""));
@@ -264,7 +436,7 @@ function folderOptionValue(word = ""): string | undefined {
 
   const delimiter = word.indexOf("=");
   const option = delimiter < 0 ? word : word.slice(0, delimiter);
-  if (!/^-[\w-]+$/u.test(option) || !/(?:cd|cwd|dir|directory|prefix)$/u.test(option)) return undefined;
+  if (!/^-[\w-]+$/u.test(option) || /^--(?:ex|in)clude/u.test(option) || !/(?:cd|cwd|dir|directory|prefix)$/u.test(option)) return undefined;
   return delimiter < 0 ? "" : word.slice(delimiter + 1);
 }
 
@@ -286,6 +458,7 @@ interface StartFolders {
   readonly linked: ReadonlySet<string>;
   readonly known: ReadonlyMap<ShellWord, readonly string[]>;
   readonly before: ReadonlyMap<ShellWord, readonly string[]>;
+  readonly returns: ReadonlySet<number>;
 }
 
 function startFolders(command: CommandWords, { cwd, baseDirectory = cwd, homeDir }: NormalizePolicyPathOptions, wide = true, tracksPastLinks = false): StartFolders {
@@ -300,54 +473,134 @@ function startFolders(command: CommandWords, { cwd, baseDirectory = cwd, homeDir
   const known = new Map<ShellWord, readonly string[]>();
   const before = new Map<ShellWord, readonly string[]>();
   const repeated: (readonly [readonly ShellWord[], ReadonlySet<string>])[] = [];
-  let current = entered.size > 1 || (!tracksPastLinks && segments.some(({ commandName }) => commandName === "ln")) ? undefined : baseDirectory;
-  for (const segment of segments) {
-    const { commandName = "", argv, chained, inOrder, sourceKind, invocation: { words, redirects } } = segment;
-    const enters = commandName === "cd" || commandName === "pushd";
-    const links = wide && commandName === "ln";
-    const targets = enters || links ? argv.slice(1).filter((arg) => !arg.startsWith("-")) : words.flatMap((_word, index) => optionFolder(words, index) ?? []);
-    const goesHome = commandName === "cd" && targets.length === 0 && !argv.includes("-");
-    const names = (goesHome ? ["~", ...valuesOf("HOME")] : targets).map((name) => expandHome(name, homeDir));
-    const roots = execdirFolders(segment);
-    const searchedNames = roots.map((name) => expandHome(name, homeDir));
-    const earlier = [...outer];
-    const own = new Set<string>();
-    const startsBeforeSegment = [...entered];
-    for (const start of startsBeforeSegment) {
-      const found = links ? linkTargets(start, names) : foldersBehind(start, names, linked);
-      const searched = searchedNames.flatMap((name) => [start, ...found].flatMap((from) => foldersFrom(from, name, linked)));
-      for (const folder of [...found, ...searched]) {
-        if (all.size >= 64 && !existsSync(folder)) continue;
-        all.add(folder);
-        own.add(folder);
-        if (!sourceKind.endsWith("substitution")) outer.add(folder);
-        if (enters || links || searched.includes(folder)) entered.add(folder);
-        if (links) linked.add(folder);
-      }
-    }
-    const isOwn = sourceKind === "top-level" || sourceKind === "pipeline";
-    const named = [...words, ...redirects.map(({ target }) => target)];
-    const moved = enters || links ? named : words.slice(0, Math.max(0, words.findIndex(({ value }) => EXECDIR.test(value)))).filter(({ value }) => roots.includes(value));
-    const reached = [...outer];
-    for (const word of isOwn && inOrder ? named : []) before.set(word, moved.includes(word) ? earlier : reached);
-    if (moved.length > 0 && !(isOwn && inOrder)) repeated.push([moved, own]);
-    if (isOwn && !chained) current = undefined;
-    const target = words[0]?.value === "cd" && !words[1]?.dynamic ? words[1] : undefined;
-    const starts = current === undefined ? [] : [current];
-    for (const [index, word] of isOwn && current !== undefined && searchedNames.length === 0 ? words.entries() : []) {
-      const folder = optionFolder(words, index);
-      known.set(word, folder ? [...starts] : starts);
-      if (folder) starts.push(...foldersFrom(starts.at(-1) ?? "", expandHome(folder, homeDir), linked));
-    }
-    if (isOwn && current !== undefined && target && !target.value.startsWith("-")) {
-      const [typed, real = typed] = foldersFrom(current, expandHome(target.value, homeDir), linked);
-      current = real === typed ? typed : undefined;
-    } else if (changesPatterns({ segments: [segment], idleWords: [] })) {
-      current = undefined;
+  const returns = new Set<number>();
+  let current = initialKnownFolder(baseDirectory, entered.size, segments, tracksPastLinks);
+  let previous: string | undefined;
+  const tracking = { all, entered, outer, linked, known, before, returns, repeated };
+  for (const [at, segment] of segments.entries()) {
+    const input = segmentFolderInput(segment, wide, homeDir, valuesOf);
+    const ownShell = visitSegmentFolders(segment, input, tracking);
+    if (ownShell && !segment.chained) current = undefined;
+    rememberFolderIfKnown(segment, current, ownShell, input, homeDir, tracking);
+    ({ current, previous } = nextSegmentFolder(segment, { current, previous, ownShell }, { cwd, homeDir, oldPwdSet: valuesOf("OLDPWD").length > 0 }, tracking));
+    // Each part of a pipe runs in its own shell. zsh runs the last one in the shell itself.
+    if (foldersForPipeline(input.enters, segment, segments[at + 1])) current = undefined;
+  }
+  for (const [words, own] of repeated) {
+    const folders = [...all].filter((folder) => !own.has(folder));
+    words.forEach((word) => before.set(word, folders));
+  }
+  return { all: [...all], linked, known, before, returns };
+}
+
+function initialKnownFolder(base: string, alternatives: number, segments: readonly ExecutableCommandSegment[], tracksPastLinks: boolean): string | undefined {
+  const uncertainLinks = !tracksPastLinks && segments.some(({ commandName }) => commandName === "ln");
+  return alternatives > 1 || uncertainLinks ? undefined : base;
+}
+
+function segmentFolderInput(segment: ExecutableCommandSegment, wide: boolean, homeDir: string | undefined, valuesOf: (name: string) => readonly string[]) {
+  const { commandName = "", argv, invocation: { words } } = segment;
+  const enters = commandName === "cd" || commandName === "pushd";
+  const links = wide && commandName === "ln";
+  const targets = enters || links ? argv.slice(1).filter((arg) => !arg.startsWith("-")) : words.flatMap((_word, index) => optionFolder(words, index) ?? []);
+  const goesHome = commandName === "cd" && targets.length === 0 && !argv.includes("-");
+  const names = (goesHome ? ["~", ...valuesOf("HOME")] : targets).map((name) => expandHome(name, homeDir));
+  const roots = execdirFolders(segment);
+  return { enters, links, names, roots, searchedNames: roots.map((name) => expandHome(name, homeDir)) };
+}
+
+function rememberFolderIfKnown(segment: ExecutableCommandSegment, current: string | undefined, ownShell: boolean, input: ReturnType<typeof segmentFolderInput>, homeDir: string | undefined, tracking: FolderTracking): void {
+  if (ownShell && current !== undefined) trackKnownFolders(segment.invocation, current, input.searchedNames.length === 0, homeDir, tracking);
+}
+
+function foldersForPipeline(enters: boolean, segment: ExecutableCommandSegment, next: ExecutableCommandSegment | undefined): boolean {
+  return enters && (segment.piped === true || next?.piped === true);
+}
+
+interface FolderTracking {
+  readonly all: Set<string>;
+  readonly entered: Set<string>;
+  readonly outer: Set<string>;
+  readonly linked: Set<string>;
+  readonly known: Map<ShellWord, readonly string[]>;
+  readonly before: Map<ShellWord, readonly string[]>;
+  readonly returns: Set<number>;
+  readonly repeated: (readonly [readonly ShellWord[], ReadonlySet<string>])[];
+}
+
+function visitSegmentFolders(
+  segment: ExecutableCommandSegment,
+  input: ReturnType<typeof segmentFolderInput>,
+  tracking: FolderTracking,
+): boolean {
+  const { enters, links, names, searchedNames } = input;
+  const { sourceKind, inOrder, invocation: { words, redirects } } = segment;
+  const { outer, entered, linked } = tracking;
+  const earlier = [...outer];
+  const own = new Set<string>();
+  const outsideSubstitution = !sourceKind.endsWith("substitution");
+  // New folders are recorded for later segments, not revisited within this segment.
+  const snapshot = [...entered];
+  for (const start of snapshot) {
+    const found = links ? linkTargets(start, names) : foldersBehind(start, names, linked);
+    const searched = searchedNames.flatMap((name) => [start, ...found].flatMap((from) => foldersFrom(from, name, linked)));
+    for (const folder of [...found, ...searched]) {
+      if (noteSegmentFolder(folder, { enters: enters || searched.includes(folder), links, outsideSubstitution }, tracking)) own.add(folder);
     }
   }
-  for (const [words, own] of repeated) for (const word of words) before.set(word, [...all].filter((folder) => !own.has(folder)));
-  return { all: [...all], linked, known, before };
+  const ownShell = sourceKind === "top-level" || sourceKind === "pipeline";
+  const named = [...words, ...redirects.map(({ target }) => target)];
+  rememberSegmentFolders(words, named, input, { ordered: ownShell && inOrder === true, own, earlier }, tracking);
+  return ownShell;
+}
+
+function rememberSegmentFolders(
+  words: readonly ShellWord[], named: readonly ShellWord[], { enters, links, roots }: ReturnType<typeof segmentFolderInput>,
+  { ordered, own, earlier }: { ordered: boolean; own: ReadonlySet<string>; earlier: readonly string[] }, { outer, before, repeated }: FolderTracking,
+): void {
+  const moved = enters || links ? named : words.slice(0, Math.max(0, words.findIndex(({ value }) => EXECDIR.test(value)))).filter(({ value }) => roots.includes(value));
+  if (ordered) {
+    const reached = [...outer];
+    for (const word of named) before.set(word, moved.includes(word) ? earlier : reached);
+  } else if (moved.length > 0) repeated.push([moved, own]);
+}
+
+function noteSegmentFolder(folder: string, place: { enters: boolean; links: boolean; outsideSubstitution: boolean }, { all, outer, entered, linked }: FolderTracking): boolean {
+  if (all.size >= 64 && !existsSync(folder)) return false;
+  all.add(folder);
+  if (place.outsideSubstitution) outer.add(folder);
+  if (place.enters || place.links) entered.add(folder);
+  if (place.links) linked.add(folder);
+  return true;
+}
+
+function trackKnownFolders({ words, redirects }: ExecutableCommandSegment["invocation"], current: string, tracksWords: boolean, homeDir: string | undefined, { known, linked }: FolderTracking): void {
+  const starts = [current];
+  for (const [index, word] of tracksWords ? words.entries() : []) {
+    const folder = optionFolder(words, index);
+    known.set(word, folder ? [...starts] : starts);
+    if (folder) starts.push(...foldersFrom(starts.at(-1) ?? "", expandHome(folder, homeDir), linked));
+  }
+  for (const { target } of redirects) known.set(target, [current]);
+}
+
+function nextSegmentFolder(
+  segment: ExecutableCommandSegment, { current, previous, ownShell }: { current: string | undefined; previous: string | undefined; ownShell: boolean },
+  { cwd, homeDir, oldPwdSet }: { cwd: string; homeDir: string | undefined; oldPwdSet: boolean }, { linked, returns }: FolderTracking,
+) {
+  const { invocation: { words }, segmentId } = segment;
+  const target = words[0]?.value === "cd" && !words[1]?.dynamic ? words[1]?.value : undefined;
+  if (ownShell && current !== undefined && target !== undefined) {
+    if (target === "-" && words.length === 2 && previous !== undefined && isPathInside(cwd, previous) && !oldPwdSet) {
+      returns.add(segmentId);
+      return { current: previous, previous: current };
+    }
+    if (!target.startsWith("-")) {
+      const [typed, real = typed] = foldersFrom(current, expandHome(target, homeDir), linked);
+      return { current: real === typed ? typed : undefined, previous: current };
+    }
+  }
+  return { current: changesPatterns({ segments: [segment], idleWords: [] }) ? undefined : current, previous };
 }
 
 function foldersBehind(start: string, names: readonly string[], linked: ReadonlySet<string>): readonly string[] {
@@ -416,10 +669,37 @@ function wordNames(word: ShellWord, homeDir: string | undefined): readonly strin
 const PWD_VARIABLE = /^(?:\$(?:OLD)?PWD\b|\$\{(?:OLD)?PWD\})(?=\/|$)/u;
 const PWD_COMMAND = /^(?:\$\(\s*pwd(?:\s+-[LP])?\s*\)|`pwd`)(?=\/|$)/u;
 const DIRECTORY_STACK = /^~(?:[+-]\d*|\d+)(?=\/|$)/u;
-const UNKNOWN_START = /^(?:\$\w+|\$\{[^{}]*\}|\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`)+\/+([^/*?[{$`]+(?:\/.*)?)$/su;
+function unknownPathSuffix(part: string): string | undefined {
+  const substitution = /\$\w+|\$\{[^{}]*\}|`[^`]*`/uy;
+  let end = 0;
+  for (;;) {
+    if (part.startsWith("$(", end)) {
+      const next = closingCommand(part, end + 2);
+      if (next === undefined) break;
+      end = next;
+      continue;
+    }
+    substitution.lastIndex = end;
+    if (!substitution.test(part)) break;
+    end = substitution.lastIndex;
+  }
+  if (end === 0) return undefined;
+  return /^\/+([^/*?[{$`]+(?:\/.*)?)$/su.exec(part.slice(end))?.[1];
+}
+
+function closingCommand(part: string, start: number): number | undefined {
+  let depth = 1;
+  for (let cursor = start; cursor < part.length; cursor += 1) {
+    if (part[cursor] === "(") depth += 1;
+    if (part[cursor] === ")") depth -= 1;
+    if (depth === 0) return cursor + 1;
+    if (depth > 3) break;
+  }
+  return undefined;
+}
 
 function namesBehindVariable(part: string): readonly string[] {
-  const name = UNKNOWN_START.exec(part)?.[1];
+  const name = unknownPathSuffix(part);
   const local = part.replace(PWD_VARIABLE, ".").replace(PWD_COMMAND, ".").replace(DIRECTORY_STACK, ".");
   return [local, ...(name ? [name, `../${name}`] : [])];
 }
@@ -502,7 +782,7 @@ async function hasNativeMagic(path: string): Promise<boolean> {
   }
 }
 
-const SHARED_TEMP_ROOTS: readonly string[] = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"];
+export const SHARED_TEMP_ROOTS: readonly string[] = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"];
 const USER_TEMP_ROOT = /^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/T(?:\/|$)/u;
 
 export async function sessionScratchRoots(tmpDir: string | undefined): Promise<readonly string[]> {

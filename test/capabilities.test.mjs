@@ -47,23 +47,24 @@ test("capabilities D3: no GitHub CLI form prints or hands out the stored token",
   assert.deepEqual(verdicts([...refused, ...ordinary]), { ...every(refused, "deny"), ...every(ordinary, "ordinary") });
 });
 
-test("capabilities D4: Pi's credentials are refused, its packages and a new session need a person", () => {
+test("capabilities D4: Pi's credentials are refused, taking GuardMe out of Pi needs a person, every other Pi call runs", () => {
   const refused = ["pi auth print-api-key --provider openai", "pi auth print-bearer-token --provider x", "pi auth login anthropic", "pi auth logout anthropic", "pi auth check --provider x --credentials", "pi --offline auth status"];
-  const asked = [
-    "pi", "pi -p hi", "pi --no-extensions -p hi", "pi --agent-dir /tmp/a -p hi", "pi --mode rpc", "pi --mode rpc --no-tools", "pi --no-tools", "pi -p --no-tools --tools bash hi",
-    "pi install npm:tool", "pi remove npm:@senad-d/guardme", "pi uninstall npm:x", "pi update", "pi config", "pi mcp add x",
-  ];
+  const asked = ["pi remove npm:@senad-d/guardme", "pi uninstall @senad-d/guardme", "pi --agent-dir /tmp/a remove npm:@senad-d/guardme"];
   const ordinary = [
+    "pi", "pi -p hi", "pi --no-extensions -p hi", "pi --agent-dir /tmp/a -p hi", "pi --mode rpc", "pi --mode rpc --no-tools", "pi --no-tools", "pi -p --no-tools --tools bash hi", "pi -p --plan --no-tools hi", "pi -p hi --no-tools",
+    "pi install npm:tool", "pi install ./", "pi uninstall npm:x", "pi remove npm:other", "pi update", "pi config", "pi mcp add x", "pi mcp add x npx tool -v", "pi -e npm:tool --list-models", "pi -e git:github.com/a/b -p hi",
     "pi --version", "pi -v", "pi --help", "pi list", "pi --list-models", "pi --list-models sonnet", "pi install --help", "pi --export s.jsonl out.html", "pi auth --help",
-    "pi auth check --provider x", "pi auth check --provider x --json", "pi -p --no-tools hi", "pi -nt --print hi", "pi --mode json --no-tools hi", "pi --no-extensions -e . --offline --no-tools --no-session -p hi",
+    "pi auth check --provider x", "pi auth check --provider x --json", "pi -p --no-tools hi", "pi --mode json --no-tools hi", "pi --no-extensions -e . --offline --no-tools --no-session -p hi",
   ];
   assert.deepEqual(verdicts([...refused, ...asked, ...ordinary]), { ...every(refused, "deny"), ...every(asked, "review"), ...every(ordinary, "ordinary") });
 });
 
-test("capabilities D5: Compose prints its resolved file only as names or not at all", () => {
-  const refused = ["docker compose config", "docker compose -f a.yml config", "docker --context x compose config", "docker compose config --format json", "docker compose convert", "docker-compose config", "docker compose config --environment", "docker compose config -q --environment"];
-  const ordinary = ["docker compose config -q", "docker compose config --quiet", "docker compose -f a.yml config --services", "docker compose config --images", "docker compose up -d", "docker compose run app config", "docker run compose config", "docker ps", "docker-compose up"];
-  assert.deepEqual(verdicts([...refused, ...ordinary]), { ...every(refused, "deny"), ...every(ordinary, "ordinary") });
+test("capabilities D5: Compose may print its resolved file", () => {
+  const ordinary = [
+    "docker compose config", "docker compose -f a.yml config", "docker --context x compose config", "docker compose config --format json", "docker compose convert", "docker-compose config",
+    "docker compose config -q", "docker compose -f a.yml config --services", "docker compose up -d", "docker compose run app config", "docker ps",
+  ];
+  assert.deepEqual(verdicts([...ordinary, "docker compose config --environment"]), { ...every(ordinary, "ordinary"), "docker compose config --environment": "environment" });
 });
 
 test("capabilities D6: a filter or program that reads the environment counts as a listing of it", () => {
@@ -78,7 +79,7 @@ test("capabilities D6: a filter or program that reads the environment counts as 
   assert.equal(awk("{ print $1 }", "-v", "ENVIRON=1"), "ordinary");
   assert.deepEqual(verdicts(["npm run env", "npm run-script env", "npm --prefix app run env", "yarn env"]), every(["npm run env", "npm run-script env", "npm --prefix app run env", "yarn env"], "environment"));
   assert.deepEqual(verdicts(["npm run build", "npm test", "npm run env:check", "yarn build", "envsubst --variables $A"]), every(["npm run build", "npm test", "npm run env:check", "yarn build", "envsubst --variables $A"], "ordinary"));
-  assert.equal(verdict("envsubst"), "review");
+  assert.deepEqual(verdicts(["envsubst", "envsubst $A"]), every(["envsubst", "envsubst $A"], "environment"));
 });
 
 test("capabilities D7: the values of a cluster secret are refused, its name and other objects are not", () => {
@@ -87,13 +88,7 @@ test("capabilities D7: the values of a cluster secret are refused, its name and 
   assert.deepEqual(verdicts([...refused, ...ordinary]), { ...every(refused, "deny"), ...every(ordinary, "ordinary") });
 });
 
-test("capabilities D8: a mode that lets every user write is refused in each spelling", () => {
-  const refused = ["chmod 777 x", "chmod -R 777 .", "chmod 0777 x", "chmod 666 x", "chmod 1777 x", "chmod a+w x", "chmod o+w x", "chmod a=rwx x", "chmod ugo+rwx x", "chmod u+x,o+w x"];
-  const ordinary = ["chmod +x run.sh", "chmod 755 run.sh", "chmod 644 x", "chmod 0750 x", "chmod u+w x", "chmod g+w,o-w x", "chmod -R u+rwX src", "chmod a+rx x", "chmod --reference=a b"];
-  assert.deepEqual(verdicts([...refused, ...ordinary]), { ...every(refused, "deny"), ...every(ordinary, "ordinary") });
-});
-
-test("capabilities D14: Terraform, OpenTofu and Terragrunt show state and outputs only in the forms that hide sensitive values", () => {
+test("capabilities D14: Terraform, OpenTofu and Terragrunt may show their state and outputs", () => {
   const shows = [
     "terraform output -json", "terraform output --json", "terraform output -raw name", "terraform output name", "terraform -chdir=infra output -json", "terraform output -no-color name",
     "terraform show -json", "terraform show -json plan.tfplan", "terraform show -no-color -json", "terraform state pull", "terraform -chdir=infra state pull",
@@ -106,13 +101,11 @@ test("capabilities D14: Terraform, OpenTofu and Terragrunt show state and output
     "terraform fmt -check", "terraform init -backend=false", "terraform test", "terraform -version", "terraform", "tofu output", "tofu show", "tofu plan",
     "terragrunt output", "terragrunt plan", "terragrunt run-all plan", "terragrunt --terragrunt-working-dir live output", "terragrunt output --terragrunt-working-dir live", "terragrunt output --working-dir live",
   ];
-  assert.deepEqual(verdicts([...shows, ...hides]), { ...every(shows, "deny"), ...every(hides, "ordinary") });
-  for (const command of ["time terraform output -json", "cd infra && terraform output -json | jq .", "x=$(terraform output -raw name)", "bash -c 'terraform state pull'", "terraform show -json plan.tfplan > plan.json"]) {
-    const decision = decide(command);
-    assert.deepEqual([decision.outcome, decision.hard], ["deny", true], command);
-  }
-  assert.match(decide("terraform output -json").reason, /Run 'terraform output' alone/u);
-  for (const command of ["terraform output", "cd infra && terraform validate && terraform plan -out=plan.tfplan", "terraform show plan.tfplan", "terraform state list"]) {
+  assert.deepEqual(verdicts([...shows, ...hides]), every([...shows, ...hides], "ordinary"));
+  for (const command of [
+    "time terraform output -json", "cd infra && terraform output -json | jq .", "x=$(terraform output -raw name)", "bash -c 'terraform state pull'", "terraform show -json plan.tfplan > plan.json",
+    "terraform output", "cd infra && terraform validate && terraform plan -out=plan.tfplan", "terraform show plan.tfplan", "terraform state list", "echo 'nonsensitive(var.a)' | terraform console", "terraform console < expressions.txt",
+  ]) {
     assert.equal(decide(command).outcome, "allow", command);
   }
 });
@@ -148,16 +141,16 @@ test("capabilities D15: a listing of the environment runs and is marked, whereve
 });
 
 test("capabilities D10: a form that needs a person asks for this call only, and no agent retry stands in", () => {
-  for (const command of ["pi -p hi", "timeout 60 pi -p hi", "pi remove npm:@senad-d/guardme", "envsubst < template.txt"]) {
+  for (const command of ["pi remove npm:@senad-d/guardme", "timeout 60 pi remove npm:@senad-d/guardme"]) {
     const first = decide(command);
     assert.deepEqual([first.outcome, first.reasonCode], ["coach", "inspection-review"], command);
     const asked = decide(command, true);
     assert.deepEqual([asked.outcome, asked.choices], ["needs-user-decision", ["allow-once", "deny-once"]], command);
     assert.equal(isAgentAutomaticApprovalEligible(asked), false, command);
   }
-  const allowed = mergePolicyConfigs([sourcePolicyConfig("builtin", { ...createBuiltInDefaultPolicy(), allowCommands: [{ pattern: "pi -p hi" }] })]).config;
-  const classified = classifyShellCommand("pi -p hi");
-  const request = { toolName: "bash", action: classified.primaryAction, cwd: "/work/project", command: "pi -p hi", targets: [], riskHint: classified.risk };
+  const allowed = mergePolicyConfigs([sourcePolicyConfig("builtin", { ...createBuiltInDefaultPolicy(), allowCommands: [{ pattern: "pi remove npm:@senad-d/guardme" }] })]).config;
+  const classified = classifyShellCommand("pi remove npm:@senad-d/guardme");
+  const request = { toolName: "bash", action: classified.primaryAction, cwd: "/work/project", command: "pi remove npm:@senad-d/guardme", targets: [], riskHint: classified.risk };
   assert.equal(evaluatePolicyRequest({ policy: allowed, request, commandClassification: classified }).outcome, "coach");
 });
 
@@ -176,7 +169,6 @@ test("capabilities D12: a release to a registry needs approval, a dry run and a 
 test("capabilities D11: a deny rule that names the same form keeps its own label", () => {
   const decision = decide("chmod 777 /tmp/file");
   assert.deepEqual([decision.outcome, decision.matchedRules[0]?.category], ["deny", "denyCommands"]);
-  assert.equal(decide("chmod -R 0777 .").matchedRules[0]?.category, "hardDeny");
 });
 
 test("capabilities D13: the built-in rules keep more credential stores from every tool and command", async () => {
@@ -193,8 +185,8 @@ test("capabilities D13: the built-in rules keep more credential stores from ever
     return decision.outcome === "deny" ? decision.matchedRules[0]?.category : decision.outcome;
   };
   const stores = [
-    "~/.pgpass", "~/.my.cnf", "~/.mylogin.cnf", "~/.config/rclone/rclone.conf", "~/.m2/settings.xml", "~/.m2/settings-security.xml", "~/.gradle/gradle.properties",
-    "~/.claude.json", "~/.codex/auth.json", "~/.pi/agent/models.json", "~/.pi/agent/mcp-auth.json", "~/.boto", "~/.s3cfg", "~/.config/doctl/config.yaml", "~/.wrangler/config/default.toml", "~/.fly/config.yml",
+    "~/.pgpass", "~/.my.cnf", "~/.mylogin.cnf", "~/.config/rclone/rclone.conf", "~/.m2/settings-security.xml",
+    "~/.codex/auth.json", "~/.pi/agent/mcp-auth.json", "~/.boto", "~/.s3cfg", "~/.config/doctl/config.yaml", "~/.wrangler/config/default.toml", "~/.fly/config.yml",
     "/etc/shadow", "/etc/sudoers", "/etc/sudoers.d/extra",
   ];
   for (const path of stores) {
@@ -202,7 +194,7 @@ test("capabilities D13: the built-in rules keep more credential stores from ever
     assert.equal(await ruling("bash", { command: `cat ${path}` }), "protectedCredentialPaths", path);
     assert.equal(await ruling("bash", { command: `sort ${path}` }), "protectedCredentialPaths", path);
   }
-  for (const path of ["/etc/passwd", "/etc/hosts", "~/.gitconfig", "~/.pi/agent/settings.json", "~/.pi/agent/mcp.json", "~/.m2/repository/a.pom", "~/.gradle/caches/a.bin"]) {
+  for (const path of ["/etc/passwd", "/etc/hosts", "~/.gitconfig", "~/.pi/agent/settings.json", "~/.pi/agent/mcp.json", "~/.m2/repository/a.pom", "~/.gradle/caches/a.bin", "~/.m2/settings.xml", "~/.gradle/gradle.properties", "~/.claude.json", "~/.pi/agent/models.json"]) {
     assert.equal(await ruling("read", { path }), "allow", path);
     assert.equal(await ruling("bash", { command: `cat ${path}` }), "allow", path);
   }

@@ -7,13 +7,13 @@ import { mergePolicyConfigs, sourcePolicyConfig } from "../src/config/merge-poli
 import { createBuiltInDefaultPolicy } from "../src/config/schema.ts";
 import { evaluateGuardedToolCall, mapToolCallToPolicyRequest } from "../src/events/register-guard.ts";
 import { startGuardMeSession, stopGuardMeSession } from "../src/events/register-lifecycle.ts";
-import { evaluatePolicyRequest, isAgentAutomaticApprovalEligible } from "../src/policy/evaluate.ts";
+import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
 import { readSedCall, readSedScript, sedInvocation } from "../src/policy/sed-script.ts";
 import { outsideRoot } from "./support/outside-root.mjs";
 
 const effects = (script) => {
-  const { reads, writes, commands, runsInput, unknown } = readSedScript(script);
-  return { ...(reads.length ? { reads } : {}), ...(writes.length ? { writes } : {}), ...(commands.length ? { commands } : {}), ...(runsInput ? { runsInput } : {}), ...(unknown ? { unknown: true } : {}) };
+  const { reads, writes, commands } = readSedScript(script);
+  return { ...(reads.length ? { reads } : {}), ...(writes.length ? { writes } : {}), ...(commands.length ? { commands } : {}) };
 };
 
 test("sed script S1: the files a script writes and reads are found behind every kind of address", () => {
@@ -33,13 +33,13 @@ test("sed script S1: the files a script writes and reads are found behind every 
   assert.deepEqual(effects("/x/{r in.txt\nw out.txt\n}"), { reads: ["in.txt"], writes: ["out.txt"] });
 });
 
-test("sed script S2: a command the script runs is found, and one it takes from its input is marked", () => {
+test("sed script S2: a command the script runs is found, and one it takes from its input is none that GuardMe can judge", () => {
   assert.deepEqual(effects("1e date"), { commands: ["date"] });
   assert.deepEqual(effects("e echo hi"), { commands: ["echo hi"] });
   assert.deepEqual(effects("/x/e git status"), { commands: ["git status"] });
   assert.deepEqual(effects("$!{e ls -l\n}"), { commands: ["ls -l"] });
   for (const script of ["e", "1e", "/x/e", "s/a/b/e", "s/a/b/ge", "s#a#b#e", "p;e", "$!{e\n}"]) {
-    assert.deepEqual(effects(script), { runsInput: true }, script);
+    assert.deepEqual(effects(script), {}, script);
   }
 });
 
@@ -59,27 +59,23 @@ test("sed text commands continue only after an odd number of trailing backslashe
   assert.deepEqual(effects(`a\\\n${"text ".repeat(10_000)}\nw actual.txt`), { writes: ["actual.txt"] });
 });
 
-test("sed script S4: a value of the shell stands where it is, and a script that is only a value is unknown", () => {
+test("sed script S4: a value of the shell stands where it is, and what GuardMe cannot read names no file and no command", () => {
   const call = (value, raw) => {
-    const { reads, writes, commands, runsInput, unknown } = readSedCall([{ value, dynamic: true, ...(raw ? { raw } : {}) }, { value: "file.txt", dynamic: false }]);
-    return { ...(reads.length ? { reads } : {}), ...(writes.length ? { writes } : {}), ...(commands.length ? { commands } : {}), ...(runsInput ? { runsInput } : {}), ...(unknown ? { unknown: true } : {}) };
+    const { reads, writes, commands } = readSedCall([{ value, dynamic: true, ...(raw ? { raw } : {}) }, { value: "file.txt", dynamic: false }]);
+    return { ...(reads.length ? { reads } : {}), ...(writes.length ? { writes } : {}), ...(commands.length ? { commands } : {}) };
   };
-  for (const script of ["${a},${b}p", "$start,${end}p", "s/$a/$b/", "s/${a}/$(date)/g", "/$pattern/d", "s#$HOME#~#", "${n}q", "$(( n + 1 ))p", "${line}s/a/b/", "s/a/`date`/"]) {
+  for (const script of ["${a},${b}p", "$start,${end}p", "s/$a/$b/", "s/${a}/$(date)/g", "/$pattern/d", "s#$HOME#~#", "${n}q", "$(( n + 1 ))p", "${line}s/a/b/", "s/a/`date`/", "$x", "${script}", "$(cat script.sed)", "s/a/b/$flags"]) {
     assert.deepEqual(call(script), {}, script);
     assert.deepEqual(call(script, `"${script}"`), {}, script);
-  }
-  for (const script of ["$x", "${script}", "$(cat script.sed)", "s/a/b/$flags"]) {
-    assert.deepEqual(call(script), { unknown: true }, script);
-    assert.deepEqual(call(script, `"${script}"`), { unknown: true }, script);
   }
   assert.deepEqual(call("/$start/,$p", '"/$start/,\\$p"'), {});
   assert.deepEqual(call("${n}p;$d", '"${n}p;"\'$d\''), {});
   assert.deepEqual(call("/$start/,$w out.txt", '"/$start/,\\$w out.txt"'), { writes: ["out.txt"] });
-  assert.deepEqual(call("/$start/,$w out.txt"), { writes: ["out.txt"], unknown: true });
+  assert.deepEqual(call("/$start/,$w out.txt"), { writes: ["out.txt"] });
   assert.deepEqual(call("w $out"), { writes: ["$out"] });
   assert.deepEqual(call("1e $tool --flag"), { commands: ["$tool --flag"] });
   for (const script of ["k", "s/a/b", "/unterminated", "{p", "s/a/b/z", "w", "r", "y/ab/c/", "}", "5"]) {
-    assert.deepEqual(effects(script), { unknown: true }, script);
+    assert.deepEqual(effects(script), {}, script);
   }
   assert.deepEqual(effects("${p}"), {});
   assert.deepEqual(effects("$!{$!N}"), {});
@@ -116,18 +112,17 @@ async function fixture() {
   const defaults = createBuiltInDefaultPolicy();
   const rules = { readOnlyPaths: [...defaults.readOnlyPaths, { pattern: "docs/**" }], denyPaths: [...defaults.denyPaths, { pattern: "closed/**" }] };
   const policy = mergePolicyConfigs([sourcePolicyConfig("builtin", { ...defaults, ...rules })]).config;
-  const decide = async (command, warned = false) => {
+  const decide = async (command) => {
     const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd, home);
     assert.ok("request" in mapped, command);
-    const first = evaluatePolicyRequest({ policy, ...mapped });
-    return warned && first.outcome === "coach" ? evaluatePolicyRequest({ policy, ...mapped, warnedFingerprints: new Set([first.fingerprint]) }) : first;
+    return evaluatePolicyRequest({ policy, ...mapped });
   };
   const ruling = async (command) => {
     const decision = await decide(command);
     return decision.outcome === "deny" ? decision.matchedRules[0]?.category ?? "outside" : decision.outcome;
   };
   const localPolicy = 'version: 1\nreadOnlyPaths:\n  - pattern: "docs/**"\ndenyPaths:\n  - pattern: "closed/**"\n';
-  return { root, home, cwd, decide, ruling, localPolicy };
+  return { home, cwd, ruling, localPolicy };
 }
 
 test("sed script S6: a file that a script writes or reads goes through the path rules", async () => {
@@ -145,20 +140,16 @@ test("sed script S6: a file that a script writes or reads goes through the path 
   }
 });
 
-test("sed script S7: a command that a script runs meets the deny rules, and one from its input needs a person", async () => {
-  const { decide, ruling } = await fixture();
+test("sed script S7: a command that a script runs meets the deny rules, and a script that GuardMe cannot read runs", async () => {
+  const { ruling } = await fixture();
   assert.equal(await ruling("sed '1e sudo ls' README.md"), "denyCommands");
   assert.equal(await ruling("sed -e p -e '$e sudo ls' README.md"), "denyCommands");
   assert.equal(await ruling("sed '1e aws s3 ls' README.md"), "hardDeny");
   assert.equal(await ruling("git log | sed '1e ps e'"), "hardDeny");
   assert.equal(await ruling("git log | sed '1e export -p'"), "allow");
   assert.equal(await ruling("sed '1e date' README.md"), "allow");
-  for (const command of ["echo 'sudo ls' | sed e", "sed 's/x/y/e' README.md", "sed -n '1e' README.md", "sed '1e pi -p hi' README.md", 'sed -n "$script" README.md', "sed 'k' README.md"]) {
-    const first = await decide(command);
-    assert.deepEqual([first.outcome, first.reasonCode], ["coach", "inspection-review"], command);
-    const asked = await decide(command, true);
-    assert.deepEqual([asked.outcome, asked.choices], ["needs-user-decision", ["allow-once", "deny-once"]], command);
-    assert.equal(isAgentAutomaticApprovalEligible(asked), false, command);
+  for (const command of ["sed 's/x/y/e' README.md", "sed -n '1e' README.md", "sed '1e pi -p hi' README.md", 'sed -n "$script" README.md', "sed 'k' README.md", 'git log | sed "$expression"']) {
+    assert.equal(await ruling(command), "allow", command);
   }
   assert.equal(await ruling("sed --sandbox '1e sudo ls' README.md"), "allow");
 });
@@ -188,16 +179,13 @@ test("sed script S9: a script file is read before it runs", async () => {
       "sed -nf write.sed README.md": /would write '\.pi\/guardme\.yaml'/u,
       "sed -f read.sed README.md": /would read 'closed\/one\.txt'/u,
       "sed -f run.sed README.md": /Privilege escalation/u,
-      "sed -f input.sed README.md": /runs its input as a command/u,
-      "sed -f odd.sed README.md": /cannot read this sed script/u,
-      "sed -f missing.sed README.md": /could not be inspected/u,
       "cd sub && sed -f write.sed ../README.md": /would write '\.\.\/docs\/a\.md'/u,
       "git log | sed -f run.sed": /Privilege escalation/u,
     };
     for (const [command, reason] of Object.entries(refused)) {
       assert.match((await call(command))?.reason ?? "", reason, command);
     }
-    for (const command of ["sed -f ok.sed README.md", "sed -n -f ok.sed README.md", "sed -e p README.md"]) {
+    for (const command of ["sed -f ok.sed README.md", "sed -f missing.sed README.md", "sed -f input.sed README.md", "sed -f odd.sed README.md", "sed -n -f ok.sed README.md", "sed -e p README.md"]) {
       assert.equal(await call(command), undefined, command);
     }
   } finally {

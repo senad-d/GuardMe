@@ -2,13 +2,16 @@ import type { Dirent } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
+import { configFileValues, isConfigFile, isConfigTemplate } from "./config-values.ts";
 import { expandHome } from "./paths.ts";
 import { SECRET_VARIABLES_ENV } from "./secret-env.ts";
 import { declaredSecretNames, envFileTexts, envFileValues, netrcValues, npmrcValues, storeFileValues, type EnvFileOptions, type HiddenValue } from "./secret-values.ts";
 import { hasGlobWildcard, isEnvTemplateFileSegment, isProtectedEnvFileSegment } from "./sensitive-paths.ts";
+import { TERRAFORM_STATE_FILE, terraformStateValues } from "./terraform-state.ts";
 
 export const MAX_ENV_FILE_FOLDERS = 2000;
 export const MAX_ENV_FILES = 64;
+const MAX_STATE_FILES = 128;
 export const MAX_ENV_FILE_BYTES = 256 * 1024;
 export const MAX_STORE_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_PROJECTS = 8;
@@ -28,17 +31,31 @@ const HOME_STORES: readonly string[] = [
   ...PI_AGENT_STORES.map((name) => `.pi/agent/${name}`), ".codex/auth.json", ".claude.json",
   ".aws/credentials", ".config/gcloud/application_default_credentials.json", ".azure/msal_token_cache.json", ".config/gh/hosts.yml", ".git-credentials", ".config/git/credentials",
   ".docker/config.json", ".kube/config", ".config/helm/registry/config.json", ".terraform.d/credentials.tfrc.json", ".terraformrc", ".pulumi/credentials.json",
-  ".cargo/credentials.toml", ".cargo/credentials", ".gradle/gradle.properties", ".vault-token", ".my.cnf", ".boto", ".s3cfg", ".config/doctl/config.yaml", ".fly/config.yml",
+  ".cargo/credentials.toml", ".cargo/credentials", ".gradle/gradle.properties", ".m2/settings.xml", ".vault-token", ".my.cnf", ".boto", ".s3cfg", ".config/doctl/config.yaml", ".fly/config.yml",
   ".config/rclone/rclone.conf",
 ];
 // ssh keeps a public key in `NAME.pub`, and the hosts and keys it accepts in `known_hosts`, `authorized_keys` and `config`.
 const NO_PUBLIC_SSH_FILE = /^(?!known_hosts|authorized_keys|config$)(?!.*\.pub$)/u;
 const HOME_STORE_FOLDERS: readonly (readonly [folder: string, files: RegExp])[] = [[".ssh", NO_PUBLIC_SSH_FILE], [".aws/sso/cache", /\.json$/u], [".aws/cli/cache", /\.json$/u]];
 const PROJECT_STORES: readonly string[] = [".pi/mcp.json"];
+const MAX_KEY_FILES = 64;
+export const MAX_CONFIG_FILES = 512;
+// The names that ssh-keygen, openssl, Rails, Google Cloud, Firebase and Kubernetes projects give a file with a key or a login.
+const PROJECT_KEY_FILES: readonly RegExp[] = [
+  /\.(?:pem|key|p8|pk8)$/iu,
+  /^id_(?:rsa|dsa|ecdsa|ed25519)(?!.*\.pub$)/iu,
+  /^(?:.*[-_.])?(?:service[-_]?account|adminsdk|credentials?)(?:[-_.].*)?\.json$/iu,
+  /^(?:.*[-_.])?client[-_]secrets?(?:[-_.].*)?\.json$/iu,
+  /^secrets?\.(?:json|ya?ml|toml)$/iu,
+];
 
 export interface EnvFiles {
   readonly files: readonly string[];
   readonly templates: readonly string[];
+  readonly states: readonly string[];
+  readonly keys: readonly string[];
+  readonly configs: readonly string[];
+  readonly configTemplates: readonly string[];
 }
 
 export interface SecretFileOptions {
@@ -69,15 +86,27 @@ const readByProject = new Map<string, ReadonlyMap<string, ReadEnvFile>>();
 export async function envFilesOf(projectFolder: string): Promise<EnvFiles> {
   const files: string[] = [];
   const templates: string[] = [];
+  const states: string[] = [];
+  const backends: string[] = [];
+  const keys: string[] = [];
+  const configs: string[] = [];
+  const configTemplates: string[] = [];
   const sort = (folder: string, entries: readonly Dirent[]): string[] => {
     const below: string[] = [];
     for (const entry of entries) {
       if (entry.isDirectory()) {
         if (!PASSED_FOLDERS.has(entry.name)) below.push(join(folder, entry.name));
+        else if (entry.name === ".terraform") backends.push(join(folder, entry.name, "terraform.tfstate"));
       } else if (isProtectedEnvFileSegment(entry.name) || TOKEN_FILES.has(entry.name)) {
         files.push(join(folder, entry.name));
       } else if (isEnvTemplateFileSegment(entry.name)) {
         templates.push(join(folder, entry.name));
+      } else if (TERRAFORM_STATE_FILE.test(entry.name)) {
+        states.push(join(folder, entry.name));
+      } else if (PROJECT_KEY_FILES.some((pattern) => pattern.test(entry.name))) {
+        keys.push(join(folder, entry.name));
+      } else if (isConfigFile(entry.name)) {
+        (isConfigTemplate(entry.name) ? configTemplates : configs).push(join(folder, entry.name));
       }
     }
     return below;
@@ -92,7 +121,14 @@ export async function envFilesOf(projectFolder: string): Promise<EnvFiles> {
     level = listings.flatMap(({ folder, entries }) => sort(folder, entries));
   }
   for (const folder of await foldersUpToRepository(projectFolder)) sort(folder, await list(folder));
-  return { files: files.slice(0, MAX_ENV_FILES), templates: templates.slice(0, MAX_ENV_FILES) };
+  return {
+    files: files.slice(0, MAX_ENV_FILES),
+    templates: templates.slice(0, MAX_ENV_FILES),
+    states: [...states.slice(0, MAX_STATE_FILES), ...backends.slice(0, MAX_STATE_FILES)],
+    keys: keys.slice(0, MAX_KEY_FILES),
+    configs: configs.slice(0, MAX_CONFIG_FILES),
+    configTemplates: configTemplates.slice(0, MAX_ENV_FILES),
+  };
 }
 
 // git marks the top folder of a repository with an entry named `.git`: a folder, or a file in a linked worktree.
@@ -132,15 +168,16 @@ function shownPath(file: string, projectFolder: string, homeDir: string | undefi
   return (inProject ?? (inHome === undefined ? file : `~/${inHome}`)).replace(/[\0-\u001f\u007f]/gu, "?");
 }
 
-async function readEnvTemplates(
+async function readTemplates(
   templates: readonly string[],
+  textsOf: (text: string) => readonly string[],
   known: ReadonlyMap<string, ReadEnvFile> | undefined,
   read: Map<string, ReadEnvFile>,
 ): Promise<{ templateStamps: readonly string[]; templateValues: ReadonlySet<string> }> {
   const templateStamps: string[] = [];
   const templateValues = new Set<string>();
   for (const file of templates) {
-    const entry = await readEnvFile(file, "", known?.get(file), (text) => ({ texts: envFileTexts(text), values: [] }));
+    const entry = await readEnvFile(file, "", known?.get(file), (text) => ({ texts: textsOf(text), values: [] }));
     if (!entry) continue;
     read.set(file, entry);
     templateStamps.push(`${file}:${entry.stamp}`);
@@ -158,8 +195,9 @@ export async function projectFileValues(
   const declared = declaredSecretNames(environment);
   const known = readByProject.get(projectFolder);
   const read = new Map<string, ReadEnvFile>();
-  const { files, templates } = await envFilesOf(projectFolder);
-  const { templateStamps, templateValues } = await readEnvTemplates(templates, known, read);
+  const { files, templates, states, keys, configs, configTemplates } = await envFilesOf(projectFolder);
+  const { templateStamps, templateValues } = await readTemplates(templates, envFileTexts, known, read);
+  const { templateStamps: configStamps, templateValues: configTexts } = await readTemplates(configTemplates, (text) => [text], known, read);
 
   const values: HiddenValue[] = [];
   const dependsOn = `${declaredText}\n${templateStamps.join("\n")}`;
@@ -174,14 +212,29 @@ export async function projectFileValues(
     values.push(...entry.values);
   }
 
-  const stores = (await storeFilesOf(projectFolder, homeDir, storeFiles, environment[PI_AGENT_FOLDER_ENV])).filter((file) => !read.has(file));
-  const inProject = new Set(PROJECT_STORES.map((name) => join(projectFolder, name)));
-  const storeEntries = await Promise.all(stores.map(async (file) => {
+  const homeStores = await storeFilesOf(projectFolder, homeDir, storeFiles, environment[PI_AGENT_FOLDER_ENV]);
+  const stores = [...new Set([...homeStores, ...keys])].filter((file) => !read.has(file));
+  const inProject = new Set([...PROJECT_STORES.map((name) => join(projectFolder, name)), ...keys.filter((file) => !homeStores.includes(file))]);
+  const stateFiles = new Set(states);
+  const storeEntries = await Promise.all([...stateFiles, ...stores.filter((file) => !stateFiles.has(file))].map(async (file) => {
     const options = { source: shownPath(file, projectFolder, homeDir), folder: dirname(file), declared };
-    const entry = await readEnvFile(file, declaredText, known?.get(file), (text) => ({ texts: [], values: storeFileValues(text, options) }), inProject.has(file) ? MAX_ENV_FILE_BYTES : MAX_STORE_FILE_BYTES);
+    const reader = stateFiles.has(file) ? terraformStateValues : storeFileValues;
+    const entry = await readEnvFile(file, declaredText, known?.get(file), (text) => ({ texts: [], values: reader(text, options) }), inProject.has(file) ? MAX_ENV_FILE_BYTES : MAX_STORE_FILE_BYTES);
     return { file, entry };
   }));
   for (const { file, entry } of storeEntries) {
+    if (!entry) continue;
+    read.set(file, entry);
+    values.push(...entry.values);
+  }
+
+  const isTemplateValue = (_name: string, value: string): boolean => templateValues.has(value) || [...configTexts].some((text) => text.includes(value));
+  const configsDependOn = `${dependsOn}\n${configStamps.join("\n")}`;
+  const configEntries = await Promise.all(configs.filter((file) => !read.has(file)).map(async (file) => {
+    const options = { source: shownPath(file, projectFolder, homeDir), folder: dirname(file), declared, isPlain: isTemplateValue };
+    return { file, entry: await readEnvFile(file, configsDependOn, known?.get(file), (text) => ({ texts: [], values: configFileValues(text, options) })) };
+  }));
+  for (const { file, entry } of configEntries) {
     if (!entry) continue;
     read.set(file, entry);
     values.push(...entry.values);

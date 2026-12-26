@@ -9,11 +9,11 @@ The GuardMe changes are described in `docs/POLICY.md`: [Path rules for every wor
 ## 1. Before the pin moves
 
 - **M1** Raise the pin in its three places after GuardMe is released: `src/extensions/install.ts:42`, `infra/docker/Dockerfile:29` (`PI_PACKAGES`) and `infra/aws/variables.tf:124`. Done: the drift test passes with the new version.
-- **M2** Replay Mission's recorded agent commands through the new version before the pin moves, as for 0.7.5. On the 12,952 recorded commands of this machine, 17 that ran without a question changed: 13 start a Pi session with tools and now ask, 3 read the environment of a process with `ps e` and are refused, and 1 reads `~/.pi/agent/models.json` and is refused. Of 506 calls with inline code, 3 changed: one starts Pi, and two start a program whose name the code computes. Of 6,302 script files in the local repositories, 3 changed. Other kinds to expect in Mission's logs:
+- **M2** Replay Mission's recorded agent commands through the new version before the pin moves, as for 0.8.0. On the 12,952 recorded commands of this machine, 17 that ran without a question changed: 13 start a Pi session with tools and now ask, 3 read the environment of a process with `ps e` and are refused, and 1 reads `~/.pi/agent/models.json` and is refused. Of 506 calls with inline code, 3 changed: one starts Pi, and two start a program whose name the code computes. Of 6,302 script files in the local repositories, 3 changed. Other kinds to expect in Mission's logs:
   - `pi auth print-api-key`, `login` and `logout` are refused. `pi auth check` runs.
   - `npm publish` without `--dry-run` asks.
   - A session with `pi -p --no-tools …` runs. A session with tools, or in RPC mode, asks.
-  - `cut` runs again. 0.7.4 and 0.7.5 before this review refused every call of it, which ended the agent's whole script.
+  - `cut` runs again. 0.7.4 and 0.8.0 before this review refused every call of it, which ended the agent's whole script.
   - A headless agent can now run `find src -name '*.ts' | xargs wc -l`, `for f in docs/*.md; do head -5 "$f"; done`, `time wc -l src/*.ts` and `cd docs && wc -l *.md`. Before, each of these was refused for an agent without a person. On the recorded commands 102 more run, and 1 loop over credential files is refused.
   - A tmux call is read to its end. Mission's own probe that starts `node -e '…process.env…'` in a tmux window to write the environment to a file was refused for reading the environment. Since 2026-12-25 code that reads the environment runs, see M15. Check the probe again in this replay. The file it writes holds the values as they are, so pass the values the test needs by name where that is enough.
   - A sed script that writes or reads a file (`w`, `r`) or runs a command (`e`) meets the rules for that file or command. A script that runs its input, or that GuardMe cannot read, asks. None of the 111 recorded sed calls changed. See [sed scripts](../POLICY.md#sed-scripts).
@@ -21,7 +21,7 @@ The GuardMe changes are described in `docs/POLICY.md`: [Path rules for every wor
     - `cp -r . DIR`, `tar -czf FILE .` and `rsync -a ./ DIR/` are refused in a project with a `.env` file or another file that a rule does not let a command read. `rsync -a --exclude .env ./ DIR/` and `tar -czf FILE --exclude=.env .` run.
     - `curl … | tar xz` in a folder of the project that holds files needs a person, so a headless agent is refused. `curl … | tar xz -C NEW_FOLDER` runs, and so does `curl -o FILE …` followed by `tar -xzf FILE` in a later call.
     - `rm -rf *` is refused where it asked before, when a folder it matches holds a protected file.
-    - Of the 12,952 recorded commands 7 changed, none to a stricter outcome. Three are `rsync` calls with `--exclude` patterns that 0.7.5 refused before.
+    - Of the 12,952 recorded commands 7 changed, none to a stricter outcome. Three are `rsync` calls with `--exclude` patterns that 0.8.0 refused before this review.
   - A path behind a link that the same call makes is judged where the link leads, and a hard link needs the right to write the file it names. See [Links that a call makes](../POLICY.md#links-that-a-call-makes). What an agent meets:
     - `ln -s DIR name && echo x > name/file` is refused when `DIR/file` is under a rule or outside the project. A link to a folder the agent may write runs as before.
     - `ln FILE NAME` without `-s` is refused for a read-only file and for a file outside the project.

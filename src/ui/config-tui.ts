@@ -5,7 +5,7 @@ import type { PolicyDiagnostic } from "../policy/action.ts";
 import type { GuardMeStateRecord } from "../state/warnings.ts";
 import { SETUP_MODE_CHOICES, type SetupMode, type SetupScope, type SetupWizardConfig, setupConfigForMode, setupModeRows, setupScopeLabel } from "./setup-wizard.ts";
 import { fitCell, footerSegments, type ConfigFrameTheme, type FrameMainRow, type FrameSidebarItem, type FrameValue, renderGuardMeFrame } from "./config-frame.ts";
-import { formatDiagnostics, formatWarningDecisionRecords } from "./detail-formatters.ts";
+import { formatDiagnostics, formatUnguardedTools, formatWarningDecisionRecords } from "./detail-formatters.ts";
 import { isBackspace, isDown, isEnter, isEscape, isPrintable, isQuit, isTab, isUp, type KeybindingManager } from "./key-input.ts";
 import { visibleWidth } from "./text.ts";
 
@@ -57,6 +57,7 @@ export interface ConfigSnapshot {
   readonly insecureEdits: boolean;
   readonly approvalMode: ApprovalMode;
   readonly guardedTools: Readonly<Record<string, GuardedToolContract>>;
+  readonly unguardedTools?: readonly string[];
   readonly policyRules: number;
   readonly warnedFingerprints: number;
   readonly warningRecords: readonly GuardMeStateRecord[];
@@ -1755,7 +1756,7 @@ function splitLongWord(word: string, maxWidth: number): readonly string[] {
 function detailLines(snapshot: ConfigSnapshot, kind: ConfigDetailState["kind"]): readonly string[] {
   return kind === "warnings"
     ? formatWarningDecisionRecords(snapshot.warningRecords)
-    : formatDiagnostics(snapshot.diagnostics);
+    : [...formatDiagnostics(snapshot.diagnostics), ...formatUnguardedTools(snapshot.unguardedTools)];
 }
 
 function detailLineTone(line: string): "dim" | "normal" | "warning" {

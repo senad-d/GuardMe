@@ -1,5 +1,5 @@
 ---
-"@senad-d/guardme": patch
+"@senad-d/guardme": minor
 ---
 
 A name for a public key no longer counts as a secret, and GuardMe hides the tokens of more files.

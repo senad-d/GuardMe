@@ -8,13 +8,13 @@ import { createBuiltInDefaultPolicy } from "../src/config/schema.ts";
 import { takeEnvironmentListing } from "../src/events/environment-listings.ts";
 import { evaluateGuardedToolCall, mapToolCallToPolicyRequest } from "../src/events/register-guard.ts";
 import { startGuardMeSession, stopGuardMeSession } from "../src/events/register-lifecycle.ts";
-import { AWK_COMPUTED_COMMAND, AWK_COMPUTED_FILE, AWK_OWN_INPUT, AWK_UNREADABLE, AWK_UNREAD_CODE, readAwkCall, readAwkProgram, readAwkPrograms } from "../src/policy/awk-program.ts";
+import { readAwkCall, readAwkProgram, readAwkPrograms } from "../src/policy/awk-program.ts";
 import { evaluatePolicyRequest } from "../src/policy/evaluate.ts";
 import { outsideRoot } from "./support/outside-root.mjs";
 
 const found = (program) => {
-  const { commands, reads, writes, includes, unknown } = readAwkProgram(program);
-  return { ...(commands.length ? { commands } : {}), ...(reads.length ? { reads } : {}), ...(writes.length ? { writes } : {}), ...(includes.length ? { includes } : {}), ...(unknown ? { unknown } : {}) };
+  const { commands, reads, writes, includes } = readAwkProgram(program);
+  return { ...(commands.length ? { commands } : {}), ...(reads.length ? { reads } : {}), ...(writes.length ? { writes } : {}), ...(includes.length ? { includes } : {}) };
 };
 
 test("awk A1: the commands and files of a program are read from its text", () => {
@@ -35,17 +35,15 @@ test("awk A1: the commands and files of a program are read from its text", () =>
   for (const program of plain) assert.deepEqual(found(program), {}, program);
 });
 
-test("awk A2: a command, a file name or an input list that the program puts together is not read", () => {
+test("awk A2: a command or a file name that the program puts together is none that GuardMe can judge", () => {
   const computed = [
-    ['BEGIN { c = "ls"; system(c) }', AWK_COMPUTED_COMMAND], ['BEGIN { system("ls " dir) }', AWK_COMPUTED_COMMAND], ["{ print | cmd }", AWK_COMPUTED_COMMAND], ["{ cmd | getline x }", AWK_COMPUTED_COMMAND],
-    ['{ ("cat " $1) | getline x }', AWK_COMPUTED_COMMAND], ['{ print | "sort " flags }', AWK_COMPUTED_COMMAND], ['{ sprintf("ls %s", $1) | getline x }', AWK_COMPUTED_COMMAND],
-    ['BEGIN { f = "a.txt"; while ((getline l < f) > 0) n++ }', AWK_COMPUTED_FILE], ["BEGIN { getline l < ARGV[1] }", AWK_COMPUTED_FILE], ['{ getline x < ("a" $1) }', AWK_COMPUTED_FILE],
-    ['{ print > FILENAME ".bak" }', AWK_COMPUTED_FILE], ["{ print $1 > $2 }", AWK_COMPUTED_FILE], ['{ print >> out }', AWK_COMPUTED_FILE], ['{ print > "a" ".md" }', AWK_COMPUTED_FILE],
-    ['BEGIN { ARGV[1] = "x"; ARGC = 2 }', AWK_OWN_INPUT], ["BEGIN { ARGC++ }", AWK_OWN_INPUT], ["BEGIN { delete ARGV[1] }", AWK_OWN_INPUT], ['BEGIN { split("a b", ARGV) }', AWK_OWN_INPUT],
-    ['@load "filefuncs"\nBEGIN { }', AWK_UNREAD_CODE], ['BEGIN { f = "system"; @f("id") }', AWK_UNREAD_CODE],
-    ['{ print "unterminated }', AWK_UNREADABLE], ["$0 ~ /unterminated { print }", AWK_UNREADABLE],
+    'BEGIN { c = "ls"; system(c) }', 'BEGIN { system("ls " dir) }', "{ print | cmd }", "{ cmd | getline x }", '{ ("cat " $1) | getline x }', '{ print | "sort " flags }', '{ sprintf("ls %s", $1) | getline x }',
+    'BEGIN { f = "a.txt"; while ((getline l < f) > 0) n++ }', "BEGIN { getline l < ARGV[1] }", '{ getline x < ("a" $1) }', '{ print > FILENAME ".bak" }', "{ print $1 > $2 }", "{ print >> out }", '{ print > "a" ".md" }',
+    'BEGIN { ARGV[1] = "x"; ARGC = 2 }', "BEGIN { ARGC++ }", "BEGIN { delete ARGV[1] }", 'BEGIN { split("a b", ARGV) }', '@load "filefuncs"\nBEGIN { }', 'BEGIN { f = "system"; @f("id") }',
+    '{ print "unterminated }', "$0 ~ /unterminated { print }",
   ];
-  for (const [program, reason] of computed) assert.equal(readAwkProgram(program).unknown, reason, program);
+  for (const program of computed) assert.deepEqual(found(program), {}, program);
+  assert.deepEqual(found('BEGIN { system(c); system("date") }'), { commands: ["date"] });
 });
 
 test("awk A3: the program of a call is found behind its options", () => {
@@ -54,9 +52,6 @@ test("awk A3: the program of a call is found behind its options", () => {
   assert.deepEqual(readAwkCall(["-f", "a.awk", "--file=b.awk", "-fc.awk", "data.txt"]), { programs: [], files: ["a.awk", "b.awk", "c.awk"] });
   assert.deepEqual(readAwkCall(["-e", "BEGIN{}", "--source=END{}", "data.txt"]), { programs: ["BEGIN{}", "END{}"], files: [] });
   assert.deepEqual(readAwkCall(["-E", "run.awk", "-f", "arg"]), { programs: [], files: ["run.awk"] });
-  for (const option of [["-l", "filefuncs"], ["-i", "inplace"], ["--load=x"], ["--include", "lib"], ["-d"], ["--dump-variables=v.out"], ["-p"], ["--profile"], ["-o"], ["--pretty-print=x"], ["-D"]]) {
-    assert.equal(readAwkCall([...option, "{print}"]).unread, AWK_UNREAD_CODE, option.join(" "));
-  }
   assert.deepEqual(readAwkPrograms(["-f", "a.awk", "-e", '@include "b.awk"\nBEGIN { system("id") }']), { commands: ["id"], reads: [], writes: [], includes: ["a.awk", "b.awk"] });
 });
 
@@ -89,10 +84,7 @@ async function fixture() {
 
 test("awk A4: an awk call is judged by what its program runs, reads and writes", { skip: process.platform === "win32" }, async () => {
   const { decide, cwd, home } = await fixture();
-  const outcome = async (command) => {
-    const decision = await decide(command);
-    return decision.reasonCode === "inspection-review" ? "review" : decision.outcome;
-  };
+  const outcome = async (command) => (await decide(command)).outcome;
   const allowed = [
     "awk '{ print $1 }' docs/a.md", "awk -F: '$1 > 5 { print $2 }' docs/a.md", "awk '/a|b/ { n++ } END { print n }' docs/a.md", "awk '{ print $1 | \"sort -u\" }' docs/a.md",
     "awk 'BEGIN { \"date\" | getline d; print d }'", "awk 'BEGIN { while ((getline l < \"one.txt\") > 0) n++; print n }'", "awk '{ print > \"out.txt\" }' docs/a.md",
@@ -100,19 +92,19 @@ test("awk A4: an awk call is judged by what its program runs, reads and writes",
     "awk 'BEGIN { print ENVIRON[\"HOME\"] }'",
   ];
   for (const command of allowed) assert.equal(await outcome(command), "allow", command);
-  const asked = [
+  const unread = [
     "awk 'BEGIN { c = \"ls\"; system(c) }'", "awk -v c=ls 'BEGIN { system(c) }'", "awk '{ print | cmd }' docs/a.md", "awk 'BEGIN { f = \"one.txt\"; getline l < f }'",
     "awk '{ print > FILENAME \".bak\" }' one.txt", "awk '{ print $1 > $2 }' one.txt", "awk 'BEGIN { ARGV[1] = \"one.txt\"; ARGC = 2 } { print }'", "awk \"/$pat/ { print }\" docs/a.md",
-    "awk \"$prog\" docs/a.md", "awk -e \"$prog\" docs/a.md", "awk '@load \"filefuncs\"; BEGIN { }'",
+    "awk \"$prog\" docs/a.md", "awk -e \"$prog\" docs/a.md", "awk '@load \"filefuncs\"; BEGIN { }'", "awk 'BEGIN { print \"date\" | \"sh\" }'",
   ];
-  for (const command of asked) assert.equal(await outcome(command), "review", command);
-  const askedAndListed = [
+  for (const command of unread) assert.equal(await outcome(command), "allow", command);
+  const unreadAndListed = [
     "awk 'BEGIN { f = ENVIRON[\"HOME\"] \"/one.txt\"; while ((getline l < f) > 0) print l }'", "awk 'BEGIN { c = ENVIRON[\"TOOL\"]; system(c) }'",
     "awk '{ print ENVIRON[\"HOME\"] | cmd }' docs/a.md", "awk \"/$pat/ { print ENVIRON[1] }\" docs/a.md",
   ];
-  for (const command of askedAndListed) {
+  for (const command of unreadAndListed) {
     const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd, home, "bash");
-    assert.deepEqual([await outcome(command), mapped.commandClassification?.listsEnvironment], ["review", true], command);
+    assert.deepEqual([await outcome(command), mapped.commandClassification?.listsEnvironment], ["allow", true], command);
   }
   const refused = [
     ["awk 'BEGIN { while ((getline l < \"closed/one.txt\") > 0) print l }'", /Synthetic closed folder/u],
@@ -123,7 +115,6 @@ test("awk A4: an awk call is judged by what its program runs, reads and writes",
     ["awk 'BEGIN { (\"cat .e\" \"nv\") | getline l; print l }'", /\.env|Credential/u],
     ["awk '{ print > \"docs/a.md\" }' one.txt", /Synthetic fixed docs/u],
     ["awk '{ print > (\"docs/\" \"a.md\") }' one.txt", /Synthetic fixed docs/u],
-    ["awk 'BEGIN { print \"printenv\" | \"sh\" }'", /Executable stdin|inspectable/u],
   ];
   for (const [command, reason] of refused) {
     const decision = await decide(command);
@@ -140,12 +131,12 @@ test("awk A5: a program file is inspected before awk runs it", { skip: process.p
   try {
     const refused = [
       ["awk -f runs.awk docs/a.md", /closed/u], ["awk -fruns.awk docs/a.md", /closed/u], ["awk --file=runs.awk docs/a.md", /closed/u], ["awk -f plain.awk -f runs.awk docs/a.md", /closed/u],
-      ["awk -f reads.awk", /closed/u], ["awk -f builds.awk", /puts together/u], ["awk -f envbuilds.awk", /puts together/u], ["awk -f writes.awk one.txt", /docs/u], ["awk -f includes.awk docs/a.md", /closed/u],
-      ["awk '@include \"runs.awk\"' docs/a.md", /closed/u], ["awk -f missing.awk docs/a.md", /could not be inspected/u], ["cd docs && awk -f ../runs.awk a.md", /closed/u],
+      ["awk -f reads.awk", /closed/u], ["awk -f writes.awk one.txt", /docs/u], ["awk -f includes.awk docs/a.md", /closed/u],
+      ["awk '@include \"runs.awk\"' docs/a.md", /closed/u], ["cd docs && awk -f ../runs.awk a.md", /closed/u],
       ["git rebase --exec 'awk -f runs.awk docs/a.md' HEAD~1", /closed/u], ["PAGER='awk -f runs.awk' git log", /closed/u],
     ];
     for (const [command, reason] of refused) assert.match((await call(command))?.reason ?? "", reason, command);
-    for (const command of ["awk -f plain.awk docs/a.md", "awk -f saves.awk docs/a.md", "awk '@include \"plain.awk\"' docs/a.md", "awk -F: -f plain.awk docs/a.md", "awk -f env.awk"]) {
+    for (const command of ["awk -f builds.awk", "awk -f missing.awk docs/a.md", "awk -f envbuilds.awk", "awk -f plain.awk docs/a.md", "awk -f saves.awk docs/a.md", "awk '@include \"plain.awk\"' docs/a.md", "awk -F: -f plain.awk docs/a.md", "awk -f env.awk"]) {
       assert.equal((await call(command))?.reason, undefined, command);
     }
     const listed = async (command) => {

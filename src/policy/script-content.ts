@@ -24,6 +24,7 @@ export interface ExtractedScriptCommand {
   readonly label: string;
   readonly preview: string;
   readonly sourcePath?: string;
+  readonly onlyClearDangers?: true;
 }
 
 export interface UninspectableScriptContent {

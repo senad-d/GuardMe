@@ -1,6 +1,6 @@
 {
   "name": "@senad-d/guardme",
-  "version": "0.7.5",
+  "version": "0.8.0",
   "type": "module",
   "description": "Deny-first Pi guardrails that keep LLM shell and file access safe, transparent, and user-approved.",
   "license": "MIT",
@@ -52,6 +52,7 @@
     "coverage": "node scripts/coverage.mjs",
     "test:e2e:rpc": "node --test test/e2e/guardme-rpc.e2e.mjs",
     "test:e2e:tui": "node --test test/e2e/guardme-tui-capture.e2e.mjs",
+    "test:smoke": "node test/e2e/guardme-smoke.mjs",
     "test:e2e": "npm run test:e2e:rpc && npm run test:e2e:tui",
     "check": "node --check scripts/check-package-contents.mjs",
     "pack:dry-run": "npm pack --dry-run --json",

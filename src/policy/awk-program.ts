@@ -3,21 +3,12 @@ export interface AwkEffects {
   readonly reads: readonly string[];
   readonly writes: readonly string[];
   readonly includes: readonly string[];
-  readonly unknown?: string;
 }
 
 export interface AwkCall {
   readonly programs: readonly string[];
   readonly files: readonly string[];
-  readonly unread?: string;
 }
-
-export const AWK_COMPUTED_COMMAND = "This awk program runs a command that it puts together, so GuardMe cannot read the command. Give the command as one text in quotes, or run it outside awk.";
-export const AWK_COMPUTED_FILE = "This awk program opens a file whose name it puts together, so GuardMe cannot check the file. Name the file as one text in quotes, or give it as an input file.";
-export const AWK_OWN_INPUT = "This awk program changes its own list of input files (ARGV), so GuardMe cannot check which files it reads. Give the files as arguments.";
-export const AWK_UNREAD_CODE = "This awk call loads code or writes a file through an option that GuardMe does not read.";
-export const AWK_UNREADABLE = "GuardMe cannot read this awk program to its end.";
-export const AWK_SHELL_VALUE = "A value of the shell is part of this awk program, so GuardMe cannot read the program. Pass the value with '-v name=value'.";
 
 type Token =
   | { readonly kind: "string"; readonly text: string }
@@ -39,37 +30,52 @@ function readTokens(program: string): readonly Token[] | undefined {
   let index = 0;
   while (index < program.length) {
     const char = program[index] ?? "";
-    const rest = program.slice(index);
-    if (char === "\\" && /^\\\r?\n/u.test(rest)) index += rest.startsWith("\\\r") ? 3 : 2;
-    else if (char === " " || char === "\t" || char === "\r") index += 1;
-    else if (char === "#") {
-      const end = program.indexOf("\n", index);
-      index = end === -1 ? program.length : end;
-    } else if (char === "\n" || char === ";") {
+    const afterSpace = afterAwkSpace(program, index, char);
+    if (afterSpace !== index) {
+      index = afterSpace;
+      continue;
+    }
+    if (char === "\n" || char === ";") {
       tokens.push({ kind: "end", text: "" });
       index += 1;
-    } else if (char === '"') {
-      const end = endOfString(program, index);
-      if (end === undefined) return undefined;
-      tokens.push({ kind: "string", text: program.slice(index + 1, end).replace(/\\([\s\S])/gu, (_whole, next: string) => ESCAPES[next] ?? `\\${next}`) });
-      index = end + 1;
-    } else if (char === "/" && startsRegex(tokens.at(-1))) {
-      const end = endOfRegex(program, index);
-      if (end === undefined) return undefined;
-      tokens.push({ kind: "regex", text: "" });
-      index = end + 1;
+    } else if (char === '"' || (char === "/" && startsRegex(tokens.at(-1)))) {
+      const quoted = quotedToken(program, index, char);
+      if (!quoted) return undefined;
+      tokens.push(quoted.token);
+      index = quoted.end + 1;
     } else {
-      const name = /^[A-Za-z_]\w*/u.exec(rest)?.[0];
-      const number = name ? undefined :
-        /^0[xX][0-9a-fA-F]+/u.exec(rest)?.[0] ?? /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/u.exec(rest)?.[0];
-      const operator = OPERATORS.find((candidate) => rest.startsWith(candidate)) ?? char;
-      if (name) tokens.push({ kind: "name", text: name });
-      else if (number) tokens.push({ kind: "number", text: "" });
-      else tokens.push({ kind: "op", text: operator });
-      index += (name ?? number ?? operator).length;
+      const { token, length } = simpleToken(program.slice(index), char);
+      tokens.push(token);
+      index += length;
     }
   }
   return tokens;
+}
+
+function afterAwkSpace(program: string, index: number, char: string): number {
+  if (char === " " || char === "\t" || char === "\r") return index + 1;
+  if (program.startsWith("\\\n", index)) return index + 2;
+  if (program.startsWith("\\\r\n", index)) return index + 3;
+  if (char !== "#") return index;
+  const end = program.indexOf("\n", index);
+  return end < 0 ? program.length : end;
+}
+
+function simpleToken(rest: string, char: string): { token: Token; length: number } {
+  const name = /^[A-Za-z_]\w*/u.exec(rest)?.[0];
+  if (name) return { token: { kind: "name", text: name }, length: name.length };
+  const number = /^0[xX][0-9a-fA-F]+/u.exec(rest)?.[0] ?? /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/u.exec(rest)?.[0];
+  if (number) return { token: { kind: "number", text: "" }, length: number.length };
+  const operator = OPERATORS.find((candidate) => rest.startsWith(candidate)) ?? char;
+  return { token: { kind: "op", text: operator }, length: operator.length };
+}
+
+function quotedToken(program: string, index: number, char: string): { token: Token; end: number } | undefined {
+  const end = char === '"' ? endOfString(program, index) : endOfRegex(program, index);
+  if (end === undefined) return undefined;
+  if (char === "/") return { token: { kind: "regex", text: "" }, end };
+  const text = program.slice(index + 1, end).replace(/\\([\s\S])/gu, (_whole, next: string) => ESCAPES[next] ?? `\\${next}`);
+  return { token: { kind: "string", text }, end };
 }
 
 function endOfString(program: string, start: number): number | undefined {
@@ -118,15 +124,6 @@ function openOf(tokens: readonly Token[], close: number): number {
   return -1;
 }
 
-function callOf(tokens: readonly Token[], index: number): number {
-  let depth = 0;
-  for (let at = index - 1; at >= 0; at -= 1) {
-    if (isOp(tokens[at], ")")) depth += 1;
-    else if (isOp(tokens[at], "(") && (depth -= 1) < 0) return at;
-  }
-  return -1;
-}
-
 function literalText(tokens: readonly Token[]): string | undefined {
   const parts = tokens.filter((token) => !isOp(token, "(", ")"));
   const opened = tokens.filter((token) => isOp(token, "(")).length;
@@ -158,45 +155,42 @@ function afterTarget(tokens: readonly Token[], start: number): number {
   return isOp(tokens[operand], "$") ? afterTarget(tokens, operand) : operand + 1;
 }
 
-const ASSIGNMENTS = ["=", "+=", "-=", "*=", "/=", "%=", "^=", "**=", "++", "--"];
 const NO_FILE: ReadonlySet<string> = new Set(["", "-", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/null", "/dev/tty"]);
 const isFile = (name: string) => !NO_FILE.has(name) && !/^\/dev\/fd\/\d+$/u.test(name);
 
 export function readAwkProgram(program: string): AwkEffects {
   const tokens = readTokens(program);
-  if (!tokens) return { commands: [], reads: [], writes: [], includes: [], unknown: AWK_UNREADABLE };
+  if (!tokens) return { commands: [], reads: [], writes: [], includes: [] };
   const commands: string[] = [];
   const reads: string[] = [];
   const writes: string[] = [];
   const includes: string[] = [];
-  let unknown: string | undefined;
-  const found = (into: string[], text: string | undefined, reason: string) => {
-    if (text === undefined) unknown ??= reason;
-    else into.push(text);
+  const found = (into: string[], text: string | undefined) => {
+    if (text !== undefined) into.push(text);
   };
   for (const [index, token] of tokens.entries()) {
     const next = tokens[index + 1];
-    if (isName(token, "system") && isOp(next, "(")) found(commands, literalText(tokens.slice(index + 2, closeOf(tokens, index + 1))), AWK_COMPUTED_COMMAND);
-    else if (isOp(token, "|", "|&")) found(commands, isName(next, "getline") ? textBefore(tokens, index) : textAfter(tokens, index + 1), AWK_COMPUTED_COMMAND);
-    else if (isName(token, "getline")) {
-      const redirect = afterTarget(tokens, index + 1);
-      if (isOp(tokens[redirect], "<")) found(reads, textAfter(tokens, redirect + 1), AWK_COMPUTED_FILE);
-    } else if (isName(token, "print", "printf")) {
-      const redirect = outputRedirect(tokens, index + 1);
-      if (redirect !== undefined) found(writes, textAfter(tokens, redirect + 1), AWK_COMPUTED_FILE);
-    } else if (isName(token, "ARGV", "ARGC")) {
-      const after = isOp(next, "[") ? closeOf(tokens, index + 1) + 1 : index + 1;
-      const changed = isOp(tokens[after], ...ASSIGNMENTS) || isOp(tokens[index - 1], "++", "--") || isName(tokens[index - 1], "delete", "getline");
-      if (changed || isName(tokens[callOf(tokens, index) - 1], "split")) unknown ??= AWK_OWN_INPUT;
-    } else if (isOp(token, "@")) {
-      if (isName(next, "include") && tokens[index + 2]?.kind === "string") includes.push(tokens[index + 2]?.text ?? "");
-      else if (!isName(next, "namespace") && next?.kind !== "regex") unknown ??= AWK_UNREAD_CODE;
+    if (isName(token, "system") && isOp(next, "(")) found(commands, literalText(tokens.slice(index + 2, closeOf(tokens, index + 1))));
+    else if (isOp(token, "|", "|&")) found(commands, isName(next, "getline") ? textBefore(tokens, index) : textAfter(tokens, index + 1));
+    else if (isName(token, "getline")) found(reads, inputFile(tokens, index + 1));
+    else if (isName(token, "print", "printf")) found(writes, outputFile(tokens, index + 1));
+    else if (isOp(token, "@") && isName(next, "include") && tokens[index + 2]?.kind === "string") {
+      includes.push(tokens[index + 2]?.text ?? "");
     }
   }
   return {
     commands: commands.filter((text) => text.trim() !== ""), reads: reads.filter(isFile), writes: writes.filter(isFile), includes,
-    ...(unknown === undefined ? {} : { unknown }),
   };
+}
+
+function inputFile(tokens: readonly Token[], start: number): string | undefined {
+  const redirect = afterTarget(tokens, start);
+  return isOp(tokens[redirect], "<") ? textAfter(tokens, redirect + 1) : undefined;
+}
+
+function outputFile(tokens: readonly Token[], start: number): string | undefined {
+  const redirect = outputRedirect(tokens, start);
+  return redirect === undefined ? undefined : textAfter(tokens, redirect + 1);
 }
 
 function outputRedirect(tokens: readonly Token[], start: number): number | undefined {
@@ -214,12 +208,10 @@ function outputRedirect(tokens: readonly Token[], start: number): number | undef
 const VALUE_OPTIONS: ReadonlySet<string> = new Set(["-F", "-v", "-W", "--field-separator", "--assign"]);
 const FILE_OPTIONS: ReadonlySet<string> = new Set(["-f", "--file", "-E", "--exec"]);
 const SOURCE_OPTIONS: ReadonlySet<string> = new Set(["-e", "--source"]);
-const UNREAD_OPTION = /^(?:-[ilDdop]|--(?:include|load|debug|dump-variables|profile|pretty-print)(?:=|$))/u;
 
 export function readAwkCall(args: readonly string[]): AwkCall {
   const programs: string[] = [];
   const files: string[] = [];
-  let unread: string | undefined;
   let index = 0;
   for (; index < args.length; index += 1) {
     const arg = args[index] ?? "";
@@ -229,29 +221,35 @@ export function readAwkCall(args: readonly string[]): AwkCall {
       break;
     }
     if (!arg.startsWith("-") || arg === "-") break;
-    const destination = FILE_OPTIONS.has(option) ? files : undefined;
-    const source = destination ?? (SOURCE_OPTIONS.has(option) ? programs : undefined);
-    if (source) {
-      if (attached === undefined) index += 1;
-      source.push(attached ?? args[index] ?? "");
-    } else if (/^-f./u.test(arg)) files.push(arg.slice(2));
-    else if (VALUE_OPTIONS.has(option)) index += attached === undefined ? 1 : 0;
-    else if (UNREAD_OPTION.test(arg)) unread ??= AWK_UNREAD_CODE;
+    index += readAwkOption(arg, option, attached, args[index + 1], { files, programs });
     if (option === "-E" || option === "--exec") {
       index += 1;
       break;
     }
   }
   if (programs.length === 0 && files.length === 0 && args[index] !== undefined) programs.push(args[index] ?? "");
-  return { programs, files, ...(unread === undefined ? {} : { unread }) };
+  return { programs, files };
+}
+
+function readAwkOption(arg: string, option: string, attached: string | undefined, next: string | undefined, { files, programs }: { files: string[]; programs: string[] }): number {
+  const destination = FILE_OPTIONS.has(option) ? files : undefined;
+  const source = destination ?? (SOURCE_OPTIONS.has(option) ? programs : undefined);
+  if (source) {
+    source.push(attached ?? next ?? "");
+    return attached === undefined ? 1 : 0;
+  }
+  if (/^-f./u.test(arg)) {
+    files.push(arg.slice(2));
+    return 0;
+  }
+  return VALUE_OPTIONS.has(option) && attached === undefined ? 1 : 0;
 }
 
 export function readAwkPrograms(args: readonly string[]): AwkEffects {
-  const { programs, files, unread } = readAwkCall(args);
+  const { programs, files } = readAwkCall(args);
   const each = programs.map(readAwkProgram);
-  const unknown = unread ?? each.find((effects) => effects.unknown !== undefined)?.unknown;
   return {
     commands: each.flatMap(({ commands }) => commands), reads: each.flatMap(({ reads }) => reads), writes: each.flatMap(({ writes }) => writes),
-    includes: [...files, ...each.flatMap(({ includes }) => includes)], ...(unknown === undefined ? {} : { unknown }),
+    includes: [...files, ...each.flatMap(({ includes }) => includes)],
   };
 }

@@ -109,7 +109,7 @@ test("I15c: a script the same command writes is not run unapproved", async () =>
   const cwd = outsideRoot("guardme-i15c-rewrite-");
   await writeFile(join(cwd, "run.sh"), "#!/bin/sh\necho hi\n");
   await chmod(join(cwd, "run.sh"), 0o755);
-  const write = "printf 'docker compose push\\n' > run.sh";
+  const write = "sed -i 's/echo hi/docker compose push/' run.sh";
   for (const run of ["./run.sh", "sh run.sh", "bash -x run.sh", ". ./run.sh", "source run.sh"]) {
     assert.notEqual((await decide(`${write}; ${run}`, cwd)).outcome, "allow", run);
   }

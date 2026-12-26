@@ -1,6 +1,6 @@
 import { ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, readFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -109,6 +109,44 @@ test("/guardme status shows current status paths and diagnostics", async () => {
   assert.match(output, /Policy rules:/);
   assert.match(output, /Diagnostics: none/);
   assert.match(output, /State paths:/);
+  stopGuardMeSession(ctx);
+});
+
+test("F67: /guardme diagnostics names the tools that GuardMe does not check", async () => {
+  const root = await mkdtemp(join(tmpdir(), "guardme-command-tools-"));
+  const cwd = join(root, "project");
+  const agentDir = join(root, "home", ".pi", "agent");
+  await mkdir(cwd, { recursive: true });
+  await mkdir(agentDir, { recursive: true });
+  await writeFile(join(agentDir, "guardme.yaml"), "version: 1\nguardedTools:\n  pwsh: bash\n");
+  const commands = new Map();
+  const pi = {
+    registerCommand: (name, options) => commands.set(name, options),
+    getActiveTools: () => ["read", "pwsh", "codemode", "web\u001B]52;c;Zm9v\u0007_fetch"],
+    getAllTools: () => [
+      { name: "read", exposure: "direct" }, { name: "grep", exposure: "direct" }, { name: "sleeping", exposure: "direct" }, { name: "withdrawn", exposure: "hidden" },
+      { name: "mcp__docs__search", exposure: "codemode" }, { name: "mcp__docs__write", exposure: "deferred" },
+    ],
+  };
+  registerGuardMeCommand(pi);
+  const { ctx, notifications } = commandContext(cwd);
+  await startGuardMeSession(ctx, { homeDir: join(root, "home") });
+  const show = async () => {
+    await commands.get("guardme").handler("diagnostics", ctx);
+    return notifications.at(-1)?.[0] ?? "";
+  };
+
+  const output = await show();
+  const listed = output.slice(output.indexOf("Tools that GuardMe does not check"));
+  assert.match(listed, /^Tools that GuardMe does not check: 4\n {2}codemode\n {2}mcp__docs__search\n {2}mcp__docs__write\n {2}web_fetch\n/u);
+  assert.doesNotMatch(listed, /\b(?:read|grep|pwsh|sleeping|withdrawn)\b/u);
+
+  pi.getActiveTools = () => ["read", "pwsh"];
+  pi.getAllTools = () => [{ name: "read", exposure: "direct" }];
+  assert.match(await show(), /GuardMe checks every tool that Pi can call\./u);
+
+  registerGuardMeCommand({ registerCommand: (name, options) => commands.set(name, options) });
+  assert.doesNotMatch(await show(), /does not check|checks every tool/u);
   stopGuardMeSession(ctx);
 });
 

@@ -14,63 +14,17 @@ const GIT_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set(["-C", "--git-dir"
 
 const ASSIGNING_BUILTINS: ReadonlySet<string> = new Set(["export", "declare", "typeset", "local", "readonly"]);
 
-export interface CarriedCall {
-  readonly text: string;
-  readonly ownsInput?: true;
-  readonly typed?: true;
-}
+type Carrier = (args: readonly string[], spelled: readonly string[]) => readonly string[];
 
-type Carrier = (args: readonly string[], spelled: readonly string[]) => readonly (string | CarriedCall)[];
-
-export function carriedCommands(argv: readonly string[], prefix: readonly string[] = []): readonly string[] {
-  return carriedCalls(argv, prefix).map(({ text }) => text);
-}
-
-export function carriedCalls(argv: readonly string[], prefix: readonly string[] = [], spelled: readonly string[] = argv.map(spellArgument)): readonly CarriedCall[] {
+export function carriedCommands(argv: readonly string[], prefix: readonly string[] = [], spelled: readonly string[] = argv.map(spellArgument)): readonly string[] {
   const [name = "", ...args] = argv;
   const program = name.slice(name.lastIndexOf("/") + 1).toLowerCase();
   const assigned = [...prefix, ...(ASSIGNING_BUILTINS.has(program) ? args : [])];
   return [...assigned.flatMap(assignedProgram), ...gitSettingsFromVariables(assigned), ...(CARRIERS[program]?.(args, spelled.slice(1)) ?? [])]
-    .map((found) => typeof found === "string" ? { text: found.trim() } : { ...found, text: found.text.trim() })
-    .filter(({ text }) => text !== "");
+    .map((text) => text.trim()).filter((text) => text !== "");
 }
 
-const UNREAD_SETTINGS = "This call points git to settings or helper programs in a place that GuardMe does not read, and they can name a program to run. " +
-  "Give the setting in the call, as in 'git -c name=value', or leave it out.";
-const RUNTIME_FILES = "GuardMe cannot check which files 'fd' hands to the command it runs. List the files first and name them in the command, or search with 'rg'.";
-const FD_RUNS: ReadonlySet<string> = new Set(["-x", "--exec", "-X", "--exec-batch"]);
-const SETTINGS_FILE_VARIABLE = /^GIT_CONFIG(?:_GLOBAL|_SYSTEM)?$/u;
-const NO_FILE: ReadonlySet<string> = new Set(["", "/dev/null"]);
-const INCLUDED_SETTINGS = /^(?:include(?:if\..*)?\.path|init\.templatedir)$/u;
-
-export function unreadProgramSettings(argv: readonly string[], prefix: readonly string[] = []): string | undefined {
-  const [name = "", ...args] = argv;
-  const program = name.slice(name.lastIndexOf("/") + 1).toLowerCase();
-  for (const word of [...prefix, ...(ASSIGNING_BUILTINS.has(program) ? args : [])]) {
-    const [, variable = "", value = ""] = /^([A-Za-z_]\w*)=([\s\S]*)$/u.exec(word) ?? [];
-    if (SETTINGS_FILE_VARIABLE.test(variable) && !NO_FILE.has(value)) return UNREAD_SETTINGS;
-    if ((variable === "GIT_CONFIG_PARAMETERS" || variable === "GIT_EXEC_PATH" || variable === "GIT_TEMPLATE_DIR") && value !== "") return UNREAD_SETTINGS;
-  }
-  if ((program === "fd" || program === "fdfind") && args.some((arg) => FD_RUNS.has(arg))) return RUNTIME_FILES;
-  return program === "git" && unreadGitSettings(args, prefix) ? UNREAD_SETTINGS : undefined;
-}
-
-function unreadGitSettings(args: readonly string[], prefix: readonly string[]): boolean {
-  const sameHome: ReadonlySet<string | undefined> = new Set(["~", "$HOME", "${HOME}", process.env.HOME]);
-  if (prefix.some((word) => /^XDG_CONFIG_HOME=/u.test(word) || (word.startsWith("HOME=") && !sameHome.has(word.slice(5))))) return true;
-  let start = 0;
-  while (start < args.length && (args[start] ?? "").startsWith("-")) {
-    const option = args[start] ?? "";
-    if (option.startsWith("--config-env") || option.startsWith("--exec-path=")) return true;
-    if (option === "-c" && INCLUDED_SETTINGS.test((args[start + 1] ?? "").split("=")[0]?.toLowerCase() ?? "")) return true;
-    start += option === "-c" || GIT_GLOBAL_VALUE_OPTIONS.has(option) ? 2 : 1;
-  }
-  const [command = "", ...rest] = args.slice(start);
-  if ((command === "init" || command === "clone") && rest.some((arg) => arg === "--template" || arg.startsWith("--template="))) return true;
-  const positional = rest.filter((arg) => !arg.startsWith("-"));
-  const [key = "", value] = positional[0] === "set" ? positional.slice(1) : positional;
-  return command === "config" && value !== undefined && INCLUDED_SETTINGS.test(key.toLowerCase());
-}
+const FD_RUNS: readonly string[] = ["-x", "--exec", "-X", "--exec-batch"];
 
 const BARE_ARGUMENT = /^[\w@%+=:,./~-]+$/u;
 
@@ -80,8 +34,6 @@ export function spellArgument(value: string): string {
   return `'${escaped}'`;
 }
 
-const PLAIN_SHELL = /^(?:[\w.+/-]*\/)?(?:sh|bash|dash|zsh|ksh)(?:\s+-[a-zA-Z]+)*$/u;
-const ONE_WORD = /^[\w.+/-]+$/u;
 const programOptions = (long: readonly string[], short: readonly string[] = []): Carrier => (args) => optionValues(args, long, short);
 
 const CARRIERS: Readonly<Record<string, Carrier>> = {
@@ -102,21 +54,39 @@ const CARRIERS: Readonly<Record<string, Carrier>> = {
   npm: programOptions(["--script-shell"]),
   pnpm: programOptions(["--script-shell"]),
   yarn: programOptions(["--script-shell"]),
-  fd: untilSemicolon([...FD_RUNS]),
-  fdfind: untilSemicolon([...FD_RUNS]),
+  fd: untilSemicolon(FD_RUNS),
+  fdfind: untilSemicolon(FD_RUNS),
   nodemon: programOptions(["--exec"], ["-x"]),
   bat: programOptions(["--pager"]),
   batcat: programOptions(["--pager"]),
   wget: programOptions(["--use-askpass"]),
-  sqlite3: (args) => args.flatMap((arg) => [...arg.matchAll(/(?:^|[\n;])\s*\.(?:shell|system)\s+([^\n]+)/gu)].map((match) => match[1] ?? "")),
+  sqlite3: (args) => args.flatMap((arg) => databaseCommands(arg, /(?:^|[\n;])[^\S\n]*\.(?:shell|system)(?=\s)/gu, false)),
   psql: (args) => args.flatMap((arg) => [...arg.matchAll(/\\!\s*([^\n\\]+)/gu)].map((match) => match[1] ?? "")),
-  mysql: (args) => args.flatMap((arg) => [...arg.matchAll(/(?:^|[;\n])\s*(?:system\s|\\!)\s*([^;\n]+)/giu)].map((match) => match[1] ?? "")),
+  mysql: (args) => args.flatMap((arg) => databaseCommands(arg, /(?:^|[;\n])[^\S\n]*(?:system(?=\s)|\\!)/giu, true)),
   mariadb: (args, spelled) => CARRIERS.mysql?.(args, spelled) ?? [],
   gh: ghAlias,
-  make: (args) => args.flatMap((arg) => /^SHELL=(.+)$/su.exec(arg)?.[1] ?? []).map((text) => PLAIN_SHELL.test(text.trim()) ? { text, ownsInput: true as const } : text),
+  make: (args) => args.flatMap((arg) => /^SHELL=(.+)$/su.exec(arg)?.[1] ?? []),
   gmake: (args, spelled) => CARRIERS.make?.(args, spelled) ?? [],
   tmux: tmuxCommands,
 };
+
+function databaseCommands(text: string, marker: RegExp, stopsAtSemicolon: boolean): readonly string[] {
+  const commands: string[] = [];
+  const spaces = /\s*/uy;
+  const tail = stopsAtSemicolon ? /[^;\n]+/uy : /[^\n]+/uy;
+  let end = 0;
+  for (const match of text.matchAll(marker)) {
+    if (match.index < end) continue;
+    spaces.lastIndex = match.index + match[0].length;
+    spaces.exec(text);
+    tail.lastIndex = spaces.lastIndex;
+    const command = tail.exec(text)?.[0];
+    if (!command) continue;
+    commands.push(command);
+    end = tail.lastIndex;
+  }
+  return commands;
+}
 
 function untilSemicolon(options: readonly string[]): Carrier {
   return (args, spelled) => {
@@ -136,7 +106,7 @@ function ghAlias(args: readonly string[]): readonly string[] {
 }
 
 function assignedProgram(word: string): readonly string[] {
-  const match = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]+)$/u.exec(word);
+  const match = /^([A-Za-z_]\w*)=([\s\S]+)$/u.exec(word);
   const name = (match?.[1] ?? "").toUpperCase();
   const value = match?.[2] ?? "";
   if (!PROGRAM_VARIABLES.has(name) || (name === "NPM_CONFIG_SCRIPT_SHELL" && match?.[1] !== "npm_config_script_shell")) return [];
@@ -175,8 +145,7 @@ function gitSetting(key: string, value: string): readonly string[] {
   return GIT_PROGRAM_KEY.test(lower) ? [value] : [];
 }
 
-function gitCommands(args: readonly string[], spelled: readonly string[] = args.map(spellArgument)): readonly string[] {
-  const found: string[] = [];
+function gitCommandStart(args: readonly string[], found: string[]): number {
   let start = 0;
   while (start < args.length && (args[start] ?? "").startsWith("-")) {
     const option = args[start] ?? "";
@@ -189,6 +158,12 @@ function gitCommands(args: readonly string[], spelled: readonly string[] = args.
       start += GIT_GLOBAL_VALUE_OPTIONS.has(option) ? 2 : 1;
     }
   }
+  return start;
+}
+
+function gitCommands(args: readonly string[], spelled: readonly string[] = args.map(spellArgument)): readonly string[] {
+  const found: string[] = [];
+  const start = gitCommandStart(args, found);
   const [command = "", ...rest] = args.slice(start);
   const positional = rest.filter((arg) => !arg.startsWith("-"));
   found.push(...rest.flatMap((arg) => /^ext::(.+)$/su.exec(arg)?.[1] ?? []));
@@ -239,58 +214,87 @@ function awkCommands(args: readonly string[]): readonly string[] {
 }
 
 const TMUX_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set(["-L", "-S", "-f", "-T"]);
-const TMUX_TERMINAL_COMMANDS: Readonly<Record<string, string>> = {
+export const TMUX_TERMINAL_COMMANDS: Readonly<Record<string, string>> = {
   "new-session": "cefFnstxy", new: "cefFnstxy", "new-window": "ceFnt", neww: "ceFnt", "split-window": "ceFlpt", splitw: "ceFlpt",
   "respawn-pane": "cet", respawnp: "cet", "respawn-window": "cet", respawnw: "cet", "display-popup": "bcdehsStTwxy", popup: "bcdehsStTwxy",
 };
 const TMUX_SHELL_COMMANDS: Readonly<Record<string, string>> = { "run-shell": "cdt", run: "cdt", "pipe-pane": "t", pipep: "t", "if-shell": "t", if: "t" };
 const TMUX_KEY_COMMANDS: Readonly<Record<string, string>> = { "send-keys": "cNt", send: "cNt" };
-const TMUX_KEY_NAME = /^(?:Enter|Escape|Tab|Space|BSpace|Up|Down|Left|Right|Home|End|[CMS]-.+|F\d+|KP.+|PageUp|PageDown|PgUp|PgDn|IC|DC|NPage|PPage)$/u;
+const TMUX_NAMED_KEYS: ReadonlySet<string> = new Set(["Enter", "Escape", "Tab", "Space", "BSpace", "Up", "Down", "Left", "Right", "Home", "End", "PageUp", "PageDown", "PgUp", "PgDn", "IC", "DC", "NPage", "PPage"]);
+export const isTmuxKeyName = (name: string): boolean => TMUX_NAMED_KEYS.has(name) || /^(?:(?:[CMS]-|KP).+|F\d+)$/u.test(name);
 
-function tmuxOperands(args: readonly string[], valueLetters: string): readonly number[] {
+export interface TmuxArguments {
+  readonly flags: ReadonlySet<string>;
+  readonly options: ReadonlyMap<string, { readonly index: number; readonly offset: number }>;
+  readonly operands: readonly number[];
+}
+
+export function tmuxArguments(args: readonly string[], valueLetters: string): TmuxArguments {
+  const flags = new Set<string>();
+  const options = new Map<string, { readonly index: number; readonly offset: number }>();
+  const operandsFrom = (start: number): TmuxArguments => ({ flags, options, operands: args.slice(start).map((_arg, offset) => start + offset) });
   let index = 0;
   while (index < args.length) {
     const arg = args[index] ?? "";
-    if (arg === "--") return args.slice(index + 1).map((_arg, offset) => index + 1 + offset);
+    if (arg === "--") return operandsFrom(index + 1);
     if (!arg.startsWith("-") || arg === "-") break;
-    const letters = [...arg.slice(1)];
+    const letters = Array.from(arg.slice(1));
     const value = letters.findIndex((letter) => valueLetters.includes(letter));
-    index += value === letters.length - 1 ? 2 : 1;
+    letters.slice(0, value < 0 ? letters.length : value).forEach((letter) => flags.add(letter));
+    const isLast = value === letters.length - 1;
+    if (value >= 0) options.set(letters[value] ?? "", isLast ? { index: index + 1, offset: 0 } : { index, offset: value + 2 });
+    index += isLast ? 2 : 1;
   }
-  return args.slice(index).map((_arg, offset) => index + offset);
+  return operandsFrom(index);
 }
 
-function tmuxWords(text: string): readonly string[] {
+export function tmuxWords(text: string): readonly string[] {
   return [...text.matchAll(/"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/gu)].map(([, double, single, bare]) => double?.replace(/\\(.)/gu, "$1") ?? single ?? bare ?? "");
 }
 
-function tmuxCommands(args: readonly string[], spelled: readonly string[] = args.map(spellArgument)): readonly (string | CarriedCall)[] {
-  const found: (string | CarriedCall)[] = [];
+// tmux also ends a command at an argument whose last character is `;`, as in `tmux select-pane -t 1\; send-keys ls`.
+export function tmuxCalls(args: readonly string[], start: number): readonly (readonly number[])[] {
+  let current: number[] = [];
+  const calls = [current];
+  for (let index = start; index < args.length; index += 1) {
+    const arg = args[index] ?? "";
+    const isSeparator = arg === ";" || arg === String.raw`\;`;
+    if (!isSeparator) current.push(index);
+    if (isSeparator || (arg.endsWith(";") && !arg.endsWith(String.raw`\;`))) {
+      current = [];
+      calls.push(current);
+    }
+  }
+  return calls;
+}
+
+export function tmuxCommandStart(args: readonly string[]): number {
+  let start = 0;
+  while (start < args.length && (args[start] ?? "").startsWith("-")) start += TMUX_GLOBAL_VALUE_OPTIONS.has(args[start] ?? "") ? 2 : 1;
+  return start;
+}
+
+function tmuxCommands(args: readonly string[], spelled: readonly string[] = args.map(spellArgument)): readonly string[] {
+  const found: string[] = [];
   let start = 0;
   while (start < args.length && (args[start] ?? "").startsWith("-")) {
     const option = args[start] ?? "";
     if (option === "-c") return [args[start + 1] ?? ""];
     start += TMUX_GLOBAL_VALUE_OPTIONS.has(option) ? 2 : 1;
   }
-  let current: number[] = [];
-  const calls = [current];
-  for (let index = start; index < args.length; index += 1) {
-    if (args[index] === ";" || args[index] === "\\;") calls.push(current = []);
-    else current.push(index);
-  }
-  for (const [first, ...rest] of calls) {
+  for (const [first, ...rest] of tmuxCalls(args, start)) {
     const command = first === undefined ? "" : args[first] ?? "";
     const valueLetters = new Map(Object.entries({ ...TMUX_TERMINAL_COMMANDS, ...TMUX_SHELL_COMMANDS, ...TMUX_KEY_COMMANDS })).get(command);
     if (valueLetters === undefined) continue;
-    const operands = tmuxOperands(rest.map((index) => args[index] ?? ""), valueLetters).map((offset) => rest[offset] ?? -1);
+    const operands = tmuxArguments(rest.map((index) => args[index] ?? ""), valueLetters).operands.map((offset) => rest[offset] ?? -1);
     const values = operands.map((index) => args[index] ?? "");
-    const text = values.length === 1 ? values[0] ?? "" : operands.map((index) => spelled[index] ?? "").join(" ");
-    const typed = values.filter((word) => !TMUX_KEY_NAME.test(word)).join(" ");
-    const inTerminal = (shown: string) => ONE_WORD.test(shown.trim()) ? { ownsInput: true as const } : {};
-    if (Object.hasOwn(TMUX_KEY_COMMANDS, command)) found.push({ text: typed, ...inTerminal(typed), typed: true });
-    else if (Object.hasOwn(TMUX_TERMINAL_COMMANDS, command)) found.push({ text, ...inTerminal(text) });
-    else if (command === "if-shell" || command === "if") found.push(values[0] ?? "", ...values.slice(1).flatMap((nested) => tmuxCommands(tmuxWords(nested))));
-    else found.push(text);
+    found.push(...tmuxCommandTexts(command, values, () => operands.map((index) => spelled[index] ?? "").join(" ")));
   }
   return found;
+}
+
+function tmuxCommandTexts(command: string, values: readonly string[], spelled: () => string): readonly string[] {
+  if (Object.hasOwn(TMUX_KEY_COMMANDS, command)) return [values.filter((word) => !isTmuxKeyName(word)).join(" ")];
+  if (command === "if-shell" || command === "if") return [values[0] ?? "", ...values.slice(1).flatMap((nested) => tmuxCommands(tmuxWords(nested)))];
+  return [values.length === 1 ? values[0] ?? "" : spelled()];
 }

@@ -22,10 +22,10 @@ test("credential scan skips search text and exclusions but keeps include globs a
 });
 
 test("content searches for credential words are allowed while credential file reads stay hard-denied", () => {
-  for (const command of ["rg -n '\\.env|GITHUB_TOKEN' src", "grep -n '.env' README.md", "rg -t ts 'process\\.env' src", "trivy fs --skip-files .env ."]) {
+  for (const command of ["rg -n '\\.env|GITHUB_TOKEN' src", "grep -n '.env' README.md", "rg -t ts 'process\\.env' src", "trivy fs --skip-files .env .", "rg --files -g '.npmrc'"]) {
     assert.equal(classifyShellCommand(command).hardDenied, false, command);
   }
-  for (const command of ["rg -n token .env", "grep -e x .env", "grep -A 3 x ~/.aws/credentials", "rg -f .env src", "rg --files -g '.npmrc'", "grep --color x ~/.ssh/id_rsa"]) {
+  for (const command of ["rg -n token .env", "grep -e x .env", "grep -A 3 x ~/.aws/credentials", "rg -f .env src", "grep --color x ~/.ssh/id_rsa"]) {
     assert.equal(classifyShellCommand(command).hardDenied, true, command);
   }
   assert.match(classifyShellCommand("cat .env").reason, /'\.env'/);

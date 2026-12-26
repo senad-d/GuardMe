@@ -70,6 +70,11 @@ export interface ParsePolicyYamlResult {
 
 const ALL_PATH_ACTIONS: readonly PathPolicyAction[] = PATH_POLICY_ACTIONS;
 
+const PI_CONFIGURATION = [
+  "guardme*", "settings.json", "mcp.json", "SYSTEM.md", "APPEND_SYSTEM.md",
+  "agent/**", "agents/**", "extensions/**", "skills/**", "prompts/**", "themes/**", "npm/**", "git/**",
+] as const;
+
 export function createEmptyPolicyConfig(version = POLICY_VERSION): GuardMePolicyConfig {
   return {
     version,
@@ -561,11 +566,11 @@ export function createBuiltInDefaultPolicy(): GuardMePolicyConfig {
       },
     ],
     readOnlyPaths: [
-      {
-        pattern: "**/.pi/**",
-        actions: ["read", "list"],
-        reason: "Project GuardMe policy should be changed through /guardme or explicit user edits.",
-      },
+      ...PI_CONFIGURATION.map((name) => ({
+        pattern: `**/.pi/${name}`,
+        actions: ["read", "list"] as const,
+        reason: "Pi and GuardMe load this file at the start of a session, so it should be changed through /guardme or explicit user edits.",
+      })),
       {
         pattern: ".pi/guardme.yaml",
         actions: ["read", "list"],
@@ -593,6 +598,11 @@ export function createBuiltInDefaultPolicy(): GuardMePolicyConfig {
       },
     ],
     noDeletePaths: [
+      {
+        pattern: "**/.pi",
+        actions: ["delete", "move", "rename"],
+        reason: "This folder holds the settings of Pi and GuardMe.",
+      },
       {
         pattern: ".git",
         actions: ["delete", "move", "rename"],
@@ -643,8 +653,6 @@ export function createBuiltInDefaultPolicy(): GuardMePolicyConfig {
       { pattern: "gh auth token*", reason: "'gh auth token' prints the GitHub OAuth token." },
       { pattern: "git credential*", reason: "git credential helpers print stored credentials." },
       { pattern: "npm config get *_authToken*", reason: "npm config can print registry auth tokens." },
-      { pattern: "export PATH=*", reason: "Exporting PATH can redirect which programs later segments run." },
-      { pattern: "export \"PATH=*", reason: "Exporting PATH can redirect which programs later segments run." },
       { pattern: "export LD_PRELOAD=*", reason: "Exporting LD_PRELOAD can redirect which programs later segments run." },
       { pattern: "export \"LD_PRELOAD=*", reason: "Exporting LD_PRELOAD can redirect which programs later segments run." },
       { pattern: "export LD_LIBRARY_PATH=*", reason: "Exporting LD_LIBRARY_PATH can redirect which programs later segments run." },
@@ -659,6 +667,8 @@ export function createBuiltInDefaultPolicy(): GuardMePolicyConfig {
       { pattern: "export \"BASH_ENV=*", reason: "Exporting BASH_ENV can redirect which programs later segments run." },
     ],
     dangerousCommands: [
+      { pattern: "export PATH=*", reason: "Exporting PATH can redirect which programs later segments run." },
+      { pattern: "export \"PATH=*", reason: "Exporting PATH can redirect which programs later segments run." },
       { pattern: "git clean -f*", reason: "Forced git clean can remove untracked work." },
       { pattern: "git push --force*", reason: "Force push rewrites remote history and can discard other people's commits." },
       { pattern: "git push * --force*", reason: "Force push rewrites remote history and can discard other people's commits." },
@@ -774,23 +784,19 @@ export function createBuiltInDefaultPolicy(): GuardMePolicyConfig {
       { pattern: "~/.psql_history", actions: ALL_PATH_ACTIONS, reason: "Database client history can contain passwords." },
       { pattern: "~/.mysql_history", actions: ALL_PATH_ACTIONS, reason: "Database client history can contain passwords." },
       { pattern: "~/.pi/agent/litellm.json", actions: ALL_PATH_ACTIONS, reason: "Pi LiteLLM config holds an API key." },
-      { pattern: "~/.pi/agent/models.json", actions: ALL_PATH_ACTIONS, reason: "Pi's model list can hold provider API keys." },
       { pattern: "~/.pi/agent/mcp-auth.json", actions: ALL_PATH_ACTIONS, reason: "Pi's sign-ins to MCP servers are protected." },
-      { pattern: "~/.claude.json", actions: ALL_PATH_ACTIONS, reason: "Claude Code settings can hold account data and the keys of its tool servers." },
-      { pattern: "~/.codex/auth.json", actions: ALL_PATH_ACTIONS, reason: "Codex CLI login is protected." },
       { pattern: "~/.pgpass", actions: ALL_PATH_ACTIONS, reason: "PostgreSQL password file is protected." },
       { pattern: "~/.my.cnf", actions: ALL_PATH_ACTIONS, reason: "MySQL client config can hold a password." },
       { pattern: "~/.mylogin.cnf", actions: ALL_PATH_ACTIONS, reason: "MySQL login file is protected." },
       { pattern: "~/.config/rclone/**", actions: ALL_PATH_ACTIONS, reason: "rclone config holds the logins of remote storage." },
-      { pattern: "~/.m2/settings.xml", actions: ALL_PATH_ACTIONS, reason: "Maven settings can hold repository passwords." },
       { pattern: "~/.m2/settings-security.xml", actions: ALL_PATH_ACTIONS, reason: "Maven master password is protected." },
-      { pattern: "~/.gradle/gradle.properties", actions: ALL_PATH_ACTIONS, reason: "Gradle user properties can hold repository and signing passwords." },
       { pattern: "~/.boto", actions: ALL_PATH_ACTIONS, reason: "Cloud storage credentials are protected." },
       { pattern: "~/.s3cfg", actions: ALL_PATH_ACTIONS, reason: "Cloud storage credentials are protected." },
       { pattern: "~/.config/doctl/**", actions: ALL_PATH_ACTIONS, reason: "Cloud credentials are protected." },
-      { pattern: "~/.wrangler/**", actions: ALL_PATH_ACTIONS, reason: "Cloud credentials are protected." },
-      { pattern: "~/.config/.wrangler/**", actions: ALL_PATH_ACTIONS, reason: "Cloud credentials are protected." },
-      { pattern: "~/.fly/**", actions: ALL_PATH_ACTIONS, reason: "Cloud credentials are protected." },
+      { pattern: "~/.wrangler/config/**", actions: ALL_PATH_ACTIONS, reason: "Cloud credentials are protected." },
+      { pattern: "~/.config/.wrangler/config/**", actions: ALL_PATH_ACTIONS, reason: "Cloud credentials are protected." },
+      { pattern: "~/.fly/config.yml", actions: ALL_PATH_ACTIONS, reason: "Cloud credentials are protected." },
+      { pattern: "~/.codex/auth.json", actions: ALL_PATH_ACTIONS, reason: "Codex CLI login is protected." },
       { pattern: "/etc/shadow", actions: ALL_PATH_ACTIONS, reason: "System password hashes are protected." },
       { pattern: "/etc/gshadow", actions: ALL_PATH_ACTIONS, reason: "System password hashes are protected." },
       { pattern: "/etc/master.passwd", actions: ALL_PATH_ACTIONS, reason: "System password hashes are protected." },

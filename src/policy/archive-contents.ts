@@ -124,51 +124,12 @@ function tarCall(args: readonly string[]): ArchiveCall | undefined {
       default: break;
     }
   };
-  let rest = args;
-  const [first = ""] = args;
-  if (/^[A-Za-z0-9]+$/u.test(first)) {
-    let next = 1;
-    for (const letter of first) apply(letter, TAR_VALUE_LETTERS.has(letter) ? args[next++] : undefined);
-    rest = args.slice(next);
-  }
-  for (let index = 0; index < rest.length; index += 1) {
-    const word = rest[index] ?? "";
-    if (word === "--") {
-      operands.push(...rest.slice(index + 1).map((operand) => mode === "create" && !namesMembers ? joined(folder, operand) : operand));
-      break;
-    }
-    if (word.startsWith("--")) {
-      const equals = word.indexOf("=");
-      const option = equals < 0 ? word.slice(2) : word.slice(2, equals);
-      if (equals >= 0) apply(option, word.slice(equals + 1));
-      else if (TAR_VALUE_OPTIONS.has(option)) apply(option, rest[++index]);
-      else apply(option, undefined);
-    } else if (word.startsWith("-") && word.length > 1) {
-      for (let at = 1; at < word.length; at += 1) {
-        const letter = word[at] ?? "";
-        if (!TAR_VALUE_LETTERS.has(letter)) {
-          apply(letter, undefined);
-          continue;
-        }
-        const attached = word.slice(at + 1);
-        apply(letter, attached === "" ? rest[++index] : attached);
-        break;
-      }
-    } else {
-      operands.push(mode === "create" && !namesMembers ? joined(folder, word) : word);
-    }
-  }
+  walkTarArgs(args, apply, (word) => operands.push(mode === "create" && !namesMembers ? joined(folder, word) : word));
   if (mode === undefined) return undefined;
   if (archives > 1) note("the archive can have more than one part");
   if (archive !== undefined && /^[^/]+:/u.test(archive)) note("the archive is on another machine");
   if (archive === "-") archive = undefined;
-  if (topLevel === true) {
-    const base = archive === undefined ? "" : posix.basename(archive).replace(TAR_SUFFIX, "");
-    if (base === "") note("the folder it unpacks into is named after the archive");
-    else folder = joined(folder, base);
-  } else if (topLevel !== undefined) {
-    folder = joined(folder, topLevel);
-  }
+  folder = tarTopFolder(folder, topLevel, archive, note);
   const picks = mode === "extract" ? operands : [];
   return {
     ...BASE,
@@ -184,17 +145,86 @@ function tarCall(args: readonly string[]): ArchiveCall | undefined {
   };
 }
 
+function tarTopFolder(folder: string, topLevel: string | true | undefined, archive: string | undefined, note: (reason: string) => void): string {
+  if (topLevel === undefined) return folder;
+  if (topLevel !== true) return joined(folder, topLevel);
+  const base = archive === undefined ? "" : posix.basename(archive).replace(TAR_SUFFIX, "");
+  if (base !== "") return joined(folder, base);
+  note("the folder it unpacks into is named after the archive");
+  return folder;
+}
+
+type ApplyOption = (option: string, value: string | undefined) => void;
+
+function tarOptionsStart(args: readonly string[], apply: ApplyOption): number {
+  const [first = ""] = args;
+  if (!/^[A-Za-z0-9]+$/u.test(first)) return 0;
+  let next = 1;
+  for (const letter of first) apply(letter, TAR_VALUE_LETTERS.has(letter) ? args[next++] : undefined);
+  return next;
+}
+
+function walkTarArgs(args: readonly string[], apply: ApplyOption, operand: (word: string) => void): void {
+  for (let index = tarOptionsStart(args, apply); index < args.length; index += 1) {
+    const word = args[index] ?? "";
+    if (word === "--") {
+      args.slice(index + 1).forEach(operand);
+      return;
+    }
+    if (word.startsWith("--")) {
+      index += tarLongOption(word, args[index + 1], apply);
+    } else if (word.startsWith("-") && word.length > 1) {
+      index += archiveShortOptions(word, args[index + 1], TAR_VALUE_LETTERS, apply);
+    } else operand(word);
+  }
+}
+
+function tarLongOption(word: string, next: string | undefined, apply: ApplyOption): number {
+  const equals = word.indexOf("=");
+  if (equals >= 0) {
+    apply(word.slice(2, equals), word.slice(equals + 1));
+    return 0;
+  }
+  const option = word.slice(2);
+  const takesValue = TAR_VALUE_OPTIONS.has(option);
+  apply(option, takesValue ? next : undefined);
+  return takesValue ? 1 : 0;
+}
+
+function archiveShortOptions(word: string, next: string | undefined, takesValue: ReadonlySet<string>, apply: ApplyOption): number {
+  for (let at = 1; at < word.length; at += 1) {
+    const letter = word[at] ?? "";
+    if (!takesValue.has(letter)) {
+      apply(letter, undefined);
+      continue;
+    }
+    const attached = word.slice(at + 1);
+    apply(letter, attached || next);
+    return attached ? 0 : 1;
+  }
+  return 0;
+}
+
 function unzipCall(args: readonly string[], listsOnly: boolean): ArchiveCall | undefined {
-  let kind: ArchiveCall["kind"] = listsOnly ? "list" : "extract";
+  const { operands, flags, folder } = unzipOptions(args);
+  const [archive, ...picks] = operands;
+  if (archive === undefined) return undefined;
+  const kind = listsOnly || /[lvtzZ]/u.test(flags) ? "list" : "extract";
+  return { ...BASE, kind, archive, ...(folder === undefined ? {} : { folder }), flat: flags.includes("j"), toStdout: /[pc]/u.test(flags), keepsNames: flags.includes(":"), picks, patternPicks: picks.some((pick) => GLOB.test(pick)) };
+}
+
+function isArchiveOperand(word: string): boolean {
+  return !word.startsWith("-") || word === "-";
+}
+
+function unzipOptions(args: readonly string[]) {
   let folder: string | undefined;
-  let flat = false;
-  let toStdout = false;
-  let keepsNames = false;
   let excluding = false;
+  const flags: string[] = [];
   const operands: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const word = args[index] ?? "";
-    if (!word.startsWith("-") || word === "-") {
+    if (isArchiveOperand(word)) {
       if (!excluding) operands.push(word);
       continue;
     }
@@ -203,24 +233,15 @@ function unzipCall(args: readonly string[], listsOnly: boolean): ArchiveCall | u
       continue;
     }
     if (word.startsWith("-d")) {
-      folder = word.length > 2 ? word.slice(2) : args[++index];
+      index += Number(word === "-d");
+      folder = word.slice(2) || args[index];
       excluding = false;
       continue;
     }
-    if (word === "-P" || word === "-O" || word === "-I") {
-      index += 1;
-      continue;
-    }
-    for (const letter of word.slice(1)) {
-      if ("lvtzZ".includes(letter)) kind = "list";
-      else if (letter === "p" || letter === "c") toStdout = true;
-      else if (letter === "j") flat = true;
-      else if (letter === ":") keepsNames = true;
-    }
+    if (["-P", "-O", "-I"].includes(word)) index += 1;
+    else flags.push(word.slice(1));
   }
-  const [archive, ...picks] = operands;
-  if (archive === undefined) return undefined;
-  return { ...BASE, kind, archive, ...(folder === undefined ? {} : { folder }), flat, toStdout, keepsNames, picks, patternPicks: picks.some((pick) => GLOB.test(pick)) };
+  return { operands, flags: flags.join(""), folder };
 }
 
 const ZIP_VALUE_LETTERS: ReadonlySet<string> = new Set(["b", "t", "n", "P", "O", "s"]);
@@ -234,38 +255,29 @@ function zipCall(args: readonly string[]): ArchiveCall | undefined {
   let unknown: string | undefined;
   let output: string | undefined;
   const operands: string[] = [];
+  const apply: ApplyOption = (option, value) => {
+    switch (option) {
+      case "r": case "R": case "--recurse-paths": case "--recurse-patterns": recursive = true; break;
+      case "y": case "--symlinks": followsLinks = false; break;
+      case "m": case "--move": moves = true; break;
+      case "d": case "--delete": deletes = true; break;
+      case "O": case "--output-file": case "--out": output = value; break;
+      default: break;
+    }
+  };
   for (let index = 0; index < args.length; index += 1) {
     const word = args[index] ?? "";
-    if (word === "-@") {
-      unknown = "the call takes its names from another file";
-    } else if (word === "-x" || word === "-i" || word === "--exclude" || word === "--include") {
-      listing = true;
-    } else if (word === "--output-file" || word === "--out") {
-      output = args[++index];
-    } else if (word === "-tt" || word === "-TT" || word === "-ll") {
-      index += word === "-ll" ? 0 : 1;
-    } else if (word.startsWith("--")) {
-      listing = false;
-      if (word === "--recurse-paths" || word === "--recurse-patterns") recursive = true;
-      else if (word === "--symlinks") followsLinks = false;
-      else if (word === "--move") moves = true;
-      else if (word === "--delete") deletes = true;
-    } else if (word.startsWith("-") && word.length > 1) {
-      listing = false;
-      for (let at = 1; at < word.length; at += 1) {
-        const letter = word[at] ?? "";
-        if (letter === "r" || letter === "R") recursive = true;
-        else if (letter === "y") followsLinks = false;
-        else if (letter === "m") moves = true;
-        else if (letter === "d") deletes = true;
-        else if (ZIP_VALUE_LETTERS.has(letter)) {
-          const value = word.slice(at + 1) || args[++index];
-          if (letter === "O") output = value;
-          break;
-        }
-      }
-    } else if (!listing) {
-      operands.push(word);
+    switch (word) {
+      case "-@": unknown = "the call takes its names from another file"; break;
+      case "-x": case "-i": case "--exclude": case "--include": listing = true; break;
+      case "--output-file": case "--out": output = args[++index]; break;
+      case "-tt": case "-TT": index += 1; break;
+      case "-ll": break;
+      default:
+        if (word.startsWith("-") && word.length > 1) {
+          listing = false;
+          index += zipOption(word, args[index + 1], apply);
+        } else if (!listing) operands.push(word);
     }
   }
   const [archive, ...inputs] = operands;
@@ -276,6 +288,12 @@ function zipCall(args: readonly string[]): ArchiveCall | undefined {
     inputs: deletes ? [] : [...(output === undefined ? [] : [archive]), ...inputs], recursive, followsLinks, moves,
     ...(unknown === undefined ? {} : { unknown }),
   };
+}
+
+function zipOption(word: string, next: string | undefined, apply: ApplyOption): number {
+  if (!word.startsWith("--")) return archiveShortOptions(word, next, ZIP_VALUE_LETTERS, apply);
+  apply(word, undefined);
+  return 0;
 }
 
 function sevenZipCall(args: readonly string[]): ArchiveCall | undefined {
@@ -312,14 +330,7 @@ function jarCall(args: readonly string[]): ArchiveCall | undefined {
   const operands = rest.slice(values.length);
   if (letters.includes("t")) return { ...BASE, kind: "list", ...(archive === undefined ? {} : { archive }) };
   if (letters.includes("c") || letters.includes("u")) {
-    const inputs: string[] = [];
-    for (let index = 0; index < operands.length; index += 1) {
-      if (operands[index] === "-C") {
-        inputs.push(joined(operands[index + 1] ?? "", operands[index + 2] ?? ""));
-        index += 2;
-      } else inputs.push(operands[index] ?? "");
-    }
-    return { ...BASE, kind: "create", ...(archive === undefined ? {} : { archive }), inputs, followsLinks: true };
+    return { ...BASE, kind: "create", ...(archive === undefined ? {} : { archive }), inputs: jarInputs(operands), followsLinks: true };
   }
   if (!letters.includes("x")) return undefined;
   return { ...BASE, ...(archive === undefined ? {} : { archive }), picks: operands, patternPicks: operands.some((pick) => GLOB.test(pick)) };
@@ -416,6 +427,17 @@ function behindLinks(path: string, links: ReadonlyMap<string, string>): readonly
   return found;
 }
 
+function jarInputs(operands: readonly string[]): readonly string[] {
+  const inputs: string[] = [];
+  for (let index = 0; index < operands.length; index += 1) {
+    if (operands[index] === "-C") {
+      inputs.push(joined(operands[index + 1] ?? "", operands[index + 2] ?? ""));
+      index += 2;
+    } else inputs.push(operands[index] ?? "");
+  }
+  return inputs;
+}
+
 export interface ExtractedPaths {
   readonly writes: readonly string[];
   readonly reads: readonly string[];
@@ -429,11 +451,7 @@ export function extractedPaths(call: ArchiveCall, members: readonly ArchiveMembe
   const touched = call.toStdout ? reads : writes;
   for (const member of members) {
     if (member.kind === "folder" || !isPicked(call, member.name)) continue;
-    for (const path of landings(call, member.name, true)) {
-      touched.add(path);
-      for (const behind of behindLinks(path, links)) touched.add(behind);
-      if (member.kind === "link" && member.target !== undefined && !call.toStdout) links.set(path, member.target);
-    }
+    addMemberLandings(call, member, touched, links);
     if (member.kind === "hardlink" && member.target !== undefined && !call.toStdout) {
       for (const target of landings(call, member.target, false)) {
         writes.add(target);
@@ -442,6 +460,14 @@ export function extractedPaths(call: ArchiveCall, members: readonly ArchiveMembe
     }
   }
   return { writes: [...writes], reads: [...reads], links: [...links].map(([path, target]) => ({ path, target })) };
+}
+
+function addMemberLandings(call: ArchiveCall, member: ArchiveMember, touched: Set<string>, links: Map<string, string>): void {
+  for (const path of landings(call, member.name, true)) {
+    touched.add(path);
+    for (const behind of behindLinks(path, links)) touched.add(behind);
+    if (member.kind === "link" && member.target !== undefined && !call.toStdout) links.set(path, member.target);
+  }
 }
 
 const BLOCK = 512;
@@ -570,57 +596,80 @@ const TAR_NO_DATA: ReadonlySet<string> = new Set(["1", "2", "3", "4", "5", "6"])
 
 async function tarMembers(source: ByteSource, limit: number): Promise<ArchiveListing> {
   const members: ArchiveMember[] = [];
-  let longName: string | undefined;
-  let longLink: string | undefined;
-  let pax: ReadonlyMap<string, string> = new Map();
-  let zeros = 0;
+  let metadata: TarMetadata = {};
   for (;;) {
-    const header = await source.read(BLOCK);
-    if (header === undefined) break;
-    if (isZeroBlock(header)) {
-      zeros += 1;
-      if (zeros === 2) break;
+    const header = await nextTarHeader(source);
+    if (header === undefined) return { members };
+    const { type, stored, block } = header;
+    if (TAR_METADATA.has(type)) {
+      await readTarMetadata(source, header, metadata);
       continue;
     }
-    zeros = 0;
-    if (!hasTarChecksum(header)) return { unknown: "it is not a tar archive GuardMe can read" };
-    const type = String.fromCharCode(header[156] ?? 0);
-    const size = tarNumber(header, 124, 12);
-    const stored = Math.ceil(size / BLOCK) * BLOCK;
-    if (!Number.isSafeInteger(stored)) return { unknown: "it is not a tar archive GuardMe can read" };
-    if (type === "L" || type === "K" || type === "x" || type === "g") {
-      if (size > MAX_HEADER_DATA) return { unknown: "one of its names is too long to read" };
-      const data = (await source.read(stored))?.subarray(0, size);
-      if (data === undefined) return { unknown: "it ends in the middle of a file" };
-      if (type === "L") longName = text(data, 0, data.length);
-      else if (type === "K") longLink = text(data, 0, data.length);
-      else if (type === "x") pax = paxRecords(data);
-      continue;
-    }
-    if (type === "M" || type === "N") return { unknown: "the archive can have more than one part" };
-    if (type === "S" && header[482] !== 0) {
-      for (;;) {
-        const more = await source.read(BLOCK);
-        if (more === undefined) return { unknown: "it ends in the middle of a file" };
-        if (more[504] === 0) break;
-      }
-    }
+    if (type === "S" && block[482] !== 0) await skipSparseHeaders(source);
     if (type !== "V") {
-      const posixNames = text(header, 257, 6) === "ustar" && header[263] === 0x30;
-      const prefix = posixNames ? text(header, 345, 155) : "";
-      const plain = text(header, 0, 100);
-      const name = pax.get("GNU.sparse.name") ?? pax.get("path") ?? longName ?? (prefix === "" ? plain : `${prefix}/${plain}`);
-      const target = pax.get("linkpath") ?? longLink ?? text(header, 157, 100);
-      const kind = name.endsWith("/") && (type === "0" || type === "\0") ? "folder" : TAR_KINDS[type] ?? "other";
-      members.push({ name, kind, ...((kind === "link" || kind === "hardlink") ? { target } : {}) });
+      members.push(tarMember(type, block, metadata));
       if (members.length > limit) return { unknown: `it holds more than ${limit} files` };
     }
-    longName = undefined;
-    longLink = undefined;
-    pax = new Map();
+    metadata = {};
     if (!TAR_NO_DATA.has(type)) await source.skip(stored);
   }
-  return { members };
+}
+
+interface TarHeader {
+  readonly type: string;
+  readonly size: number;
+  readonly stored: number;
+  readonly block: Buffer;
+}
+
+const TAR_METADATA: ReadonlySet<string> = new Set(["L", "K", "x", "g"]);
+interface TarMetadata {
+  name?: string;
+  link?: string;
+  pax?: ReadonlyMap<string, string>;
+}
+
+async function nextTarHeader(source: ByteSource): Promise<TarHeader | undefined> {
+  let block = await source.read(BLOCK);
+  if (block && isZeroBlock(block)) {
+    block = await source.read(BLOCK);
+    if (block && isZeroBlock(block)) return undefined;
+  }
+  if (!block) return undefined;
+  const size = tarNumber(block, 124, 12);
+  const stored = Math.ceil(size / BLOCK) * BLOCK;
+  if (!hasTarChecksum(block) || !Number.isSafeInteger(stored)) throw new Unreadable("it is not a tar archive GuardMe can read");
+  const type = String.fromCodePoint(block[156] ?? 0);
+  if (type === "M" || type === "N") throw new Unreadable("the archive can have more than one part");
+  return { type, size, stored, block };
+}
+
+async function readTarMetadata(source: ByteSource, { type, size, stored }: TarHeader, metadata: TarMetadata): Promise<void> {
+  if (size > MAX_HEADER_DATA) throw new Unreadable("one of its names is too long to read");
+  const data = (await source.read(stored))?.subarray(0, size);
+  if (data === undefined) throw new Unreadable("it ends in the middle of a file");
+  if (type === "L") metadata.name = text(data, 0, data.length);
+  else if (type === "K") metadata.link = text(data, 0, data.length);
+  else if (type === "x") metadata.pax = paxRecords(data);
+}
+
+async function skipSparseHeaders(source: ByteSource): Promise<void> {
+  for (;;) {
+    const more = await source.read(BLOCK);
+    if (more === undefined) throw new Unreadable("it ends in the middle of a file");
+    if (more[504] === 0) return;
+  }
+}
+
+function tarMember(type: string, header: Buffer, metadata: TarMetadata): ArchiveMember {
+  const posixNames = text(header, 257, 6) === "ustar" && header[263] === 0x30;
+  const prefix = posixNames ? text(header, 345, 155) : "";
+  const plain = text(header, 0, 100);
+  const name = metadata.pax?.get("GNU.sparse.name") ?? metadata.pax?.get("path") ?? metadata.name ?? (prefix === "" ? plain : `${prefix}/${plain}`);
+  const kind = name.endsWith("/") && (type === "0" || type === "\0") ? "folder" : TAR_KINDS[type] ?? "other";
+  if (kind !== "link" && kind !== "hardlink") return { name, kind };
+  const target = metadata.pax?.get("linkpath") ?? metadata.link ?? text(header, 157, 100);
+  return { name, kind, target };
 }
 
 const ZIP_END = 0x06054b50;
@@ -640,32 +689,38 @@ async function zipMembers(handle: FileHandle, size: number, limit: number): Prom
   const tailLength = Math.min(size, 65_557);
   const tail = await readAt(handle, size - tailLength, tailLength);
   if (tail === undefined) return undefined;
-  let end = -1;
-  for (let at = tail.length - 22; at >= 0; at -= 1) {
-    if (tail.readUInt32LE(at) === ZIP_END && at + 22 + tail.readUInt16LE(at + 20) <= tail.length) {
-      end = at;
-      break;
-    }
-  }
+  const end = zipEndOffset(tail);
   if (end < 0) return undefined;
   const endPosition = size - tailLength + end;
-  let count = tail.readUInt16LE(end + 10);
-  let directorySize = tail.readUInt32LE(end + 12);
-  let directoryStart = tail.readUInt32LE(end + 16);
-  if (count === 0xffff || directorySize === 0xffffffff || directoryStart === 0xffffffff) {
-    const locator = await readAt(handle, endPosition - 20, 20);
-    const wide = locator?.readUInt32LE(0) === ZIP64_LOCATOR ? await readAt(handle, Number(locator.readBigUInt64LE(8)), 56) : undefined;
-    if (wide?.readUInt32LE(0) !== ZIP64_END) return { unknown: "it is not a zip archive GuardMe can read" };
-    count = Number(wide.readBigUInt64LE(32));
-    directorySize = Number(wide.readBigUInt64LE(40));
-    directoryStart = Number(wide.readBigUInt64LE(48));
-  }
+  const { count, directorySize, directoryStart } = await zipDirectoryLocation(handle, tail, end, endPosition);
   if (count > limit) return { unknown: `it holds more than ${limit} files` };
   if (directorySize > MAX_ZIP_DIRECTORY) return { unknown: "its list of files is too large to read" };
   const first = await readAt(handle, directoryStart, 4);
   const start = count === 0 || first?.readUInt32LE(0) === ZIP_ENTRY ? directoryStart : endPosition - directorySize;
   const directory = await readAt(handle, start, directorySize);
   if (directory === undefined) return { unknown: "it is not a zip archive GuardMe can read" };
+  return zipDirectoryMembers(directory, count);
+}
+
+function zipEndOffset(tail: Buffer): number {
+  for (let at = tail.length - 22; at >= 0; at -= 1) {
+    if (tail.readUInt32LE(at) === ZIP_END && at + 22 + tail.readUInt16LE(at + 20) <= tail.length) return at;
+  }
+  return -1;
+}
+
+async function zipDirectoryLocation(handle: FileHandle, tail: Buffer, end: number, position: number) {
+  const count = tail.readUInt16LE(end + 10);
+  const directorySize = tail.readUInt32LE(end + 12);
+  const directoryStart = tail.readUInt32LE(end + 16);
+  if (count !== 0xffff && directorySize !== 0xffffffff && directoryStart !== 0xffffffff) return { count, directorySize, directoryStart };
+  const locator = await readAt(handle, position - 20, 20);
+  const wide = locator?.readUInt32LE(0) === ZIP64_LOCATOR ? await readAt(handle, Number(locator.readBigUInt64LE(8)), 56) : undefined;
+  if (wide?.readUInt32LE(0) !== ZIP64_END) throw new Unreadable("it is not a zip archive GuardMe can read");
+  return { count: Number(wide.readBigUInt64LE(32)), directorySize: Number(wide.readBigUInt64LE(40)), directoryStart: Number(wide.readBigUInt64LE(48)) };
+}
+
+function zipDirectoryMembers(directory: Buffer, count: number): ArchiveListing {
   const members: ArchiveMember[] = [];
   let at = 0;
   while (members.length < count) {
@@ -673,7 +728,8 @@ async function zipMembers(handle: FileHandle, size: number, limit: number): Prom
     const nameLength = directory.readUInt16LE(at + 28);
     const name = directory.toString("utf8", at + 46, at + 46 + nameLength);
     const unixMode = directory[at + 5] === 3 ? directory.readUInt32LE(at + 38) >>> 16 : 0;
-    const kind = name.endsWith("/") ? "folder" : (unixMode & 0o170000) === 0o120000 ? "link" : "file";
+    const fileKind = (unixMode & 0o170000) === 0o120000 ? "link" : "file";
+    const kind = name.endsWith("/") ? "folder" : fileKind;
     members.push({ name, kind });
     at += 46 + nameLength + directory.readUInt16LE(at + 30) + directory.readUInt16LE(at + 32);
   }
@@ -682,6 +738,11 @@ async function zipMembers(handle: FileHandle, size: number, limit: number): Prom
 
 function startsWith(head: Buffer, ...bytes: readonly number[]): boolean {
   return bytes.every((byte, index) => head[index] === byte);
+}
+
+function tarDecompressor(head: Buffer) {
+  if (startsWith(head, 0x1f, 0x8b)) return zlib.createGunzip();
+  return startsWith(head, 0x28, 0xb5, 0x2f, 0xfd) && typeof zlib.createZstdDecompress === "function" ? zlib.createZstdDecompress() : undefined;
 }
 
 export async function listArchive(path: string, limit = MAX_ARCHIVE_MEMBERS): Promise<ArchiveListing> {
@@ -699,8 +760,7 @@ export async function listArchive(path: string, limit = MAX_ARCHIVE_MEMBERS): Pr
     if (startsWith(head, 0x50, 0x4b, 0x03, 0x04) || startsWith(head, 0x50, 0x4b, 0x05, 0x06) || startsWith(head, 0x50, 0x4b, 0x07, 0x08)) {
       return (await zipMembers(handle, stats.size, limit)) ?? { unknown: "it is not a zip archive GuardMe can read" };
     }
-    const unpack = startsWith(head, 0x1f, 0x8b) ? zlib.createGunzip()
-      : startsWith(head, 0x28, 0xb5, 0x2f, 0xfd) && typeof zlib.createZstdDecompress === "function" ? zlib.createZstdDecompress() : undefined;
+    const unpack = tarDecompressor(head);
     if (unpack) {
       const input = createReadStream(path);
       const stream = input.pipe(unpack);

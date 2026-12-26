@@ -3,17 +3,21 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { archiveCall, type ArchiveCall } from "./archive-contents.ts";
 import { commandCapability, type CapabilityVerdict } from "./capabilities.ts";
 import { readAwkPrograms } from "./awk-program.ts";
-import { type CarriedCall, carriedCalls, spellArgument, unreadProgramSettings } from "./exec-carriers.ts";
+import { carriedCommands, spellArgument } from "./exec-carriers.ts";
 import type { PolicyAction, RiskLevel } from "./action.ts";
+import { onlyCounts, takesFileNames } from "./counted-files.ts";
 import { curlFileAccess } from "./curl.ts";
 import { commandArguments, overwritingPush, ruleSpellings } from "./global-options.ts";
+import { type LiteralUse, runsCloudCli, secretUse } from "./code-words.ts";
 import { credentialScanArgs, isGrepRecursiveFlag, splitGrepArgs } from "./grep-args.ts";
+import { findNames, findOnlyLists, handsNamesOn, withoutNameWords } from "./name-words.ts";
 import { prepareShellHeredocs, type HeredocInput, type PreparedHeredocs } from "./heredocs.ts";
-import { SED_RUNS_INPUT_REASON, SED_UNKNOWN_REASON, readSedCall, type SedCall } from "./sed-script.ts";
-import { containsCredentialKeyword, isProtectedEnvFileSegment } from "./sensitive-paths.ts";
+import { readSedCall, type SedCall } from "./sed-script.ts";
+import { credentialFolder, isProtectedEnvFileSegment, namesOtherFolder, secretNaming } from "./sensitive-paths.ts";
 import { stripTrailingSlashes } from "./text-utils.ts";
-import { copyCall, rsyncCall, utilityEffects, type TreePlan, type UtilityAccess } from "./utility-access.ts";
+import { copyCall, isNamedByValue, rsyncCall, utilityEffects, type TreePlan, type UtilityAccess } from "./utility-access.ts";
 import { isAsciiDigit, isAsciiLetter, isShellIdentifier } from "./shell-identifiers.ts";
+import { programTexts, variableTexts } from "./variable-programs.ts";
 import { PROJECT_BIN_PATH_ASSIGNMENT, execProgramIndex, readRedirectOperator, redirectEffect, splitInvocation, stdinBinding, type InvocationWords, type Redirect, type ShellWord } from "./shell-words.ts";
 
 export type CommandClassificationKind =
@@ -37,6 +41,7 @@ interface PathEffect {
   readonly fileRedirect?: true;
   readonly unresolvedRedirect?: boolean;
   readonly tree?: TreePlan;
+  readonly byVariable?: true;
 }
 
 export interface CommandPathAccess extends PathEffect {
@@ -64,9 +69,9 @@ export interface CommandClassification {
   readonly pathAccesses: readonly CommandPathAccess[];
   readonly credentialAccess: boolean;
   readonly indirectFileReview?: string;
-  readonly review?: { readonly mode: "once"; readonly reason: string; readonly checksVisibleCode?: true };
+  readonly review?: { readonly mode: "once"; readonly reason: string; readonly checksVisibleCode?: true; readonly needsPerson?: true };
   readonly inspectionError?: InspectionError;
-  readonly uncheckedRuntimeOperands?: true;
+  readonly uncheckedRuntimeOperands?: true | "counted";
   readonly listsEnvironment?: true;
   readonly unresolvedChildren?: readonly { readonly segmentId: number; readonly kind: ChildInputKind }[];
 }
@@ -112,6 +117,7 @@ export interface ExecutableCommandSegment {
   readonly chained?: true;
   readonly inOrder?: true;
   readonly afterAnd?: true;
+  readonly namesStay?: true;
   readonly matchedPatterns: readonly string[];
   readonly targetPaths: readonly string[];
   readonly hardDenied: boolean;
@@ -199,6 +205,7 @@ interface LexicalSegment {
   readonly inOrder?: true;
   readonly afterAnd?: true;
   readonly expandedFunction?: readonly ShellWord[];
+  readonly namesStay?: boolean;
 }
 
 type SourceInspector = (kind: "shell" | "inline" | "stdin", text: string) => void;
@@ -243,10 +250,13 @@ interface SegmentClassificationContext {
   readonly credentialAccess: boolean;
   readonly runtimeCopyDestination: boolean;
   readonly credentialLiteralAccess: boolean;
+  readonly credentialLiteral?: string;
+  readonly onlyListsNames: boolean;
+  readonly namesCredential: boolean;
   readonly cloudCliLiteralAccess: boolean;
   readonly envDumpLiteralAccess: boolean;
   readonly environmentFileLiteralAccess: boolean;
-  readonly capability?: CapabilityVerdict | undefined;
+  readonly capability?: CapabilityVerdict;
   readonly sed?: SedCall;
 }
 
@@ -259,7 +269,7 @@ type SegmentClassificationOptions = Omit<ClassificationOptions, "rawCommand" | "
 };
 
 export const UNRESOLVED_REDIRECT_REASON = "GuardMe could not safely resolve a shell redirect filename; write the path literally.";
-const DYNAMIC_EXECUTABLE_REASON = "Shell-expanded command names are denied because GuardMe cannot safely classify the executable.";
+const DYNAMIC_EXECUTABLE_REASON = "Shell-expanded command names need approval because GuardMe cannot safely classify the executable.";
 
 const CLOUD_CLI_COMMANDS = new Set(["aws", "az", "gcloud"]);
 const ENV_DUMP_INLINE_CODE_MARKERS = ["process.env", "os.environ", "import.meta.env"] as const;
@@ -290,6 +300,7 @@ function isPrefixWrapper(tokens: readonly string[], index: number): boolean {
 const INLINE_CODE_INTERPRETERS = new Set(["node", "perl", "php", "python", "python2", "python3", "ruby"]);
 const SHELL_LEADING_CONTROL_WORDS = new Set(["!", "(", "{", "if", "then", "do", "else", "elif", "while", "until", "for", "select", "case"]);
 const LOOP_HEADER_CONTROL_WORDS = new Set(["for", "select", "case"]);
+const CASE_BRANCH_ENDS: ReadonlySet<string> = new Set([";;", ";&", ";;&"]);
 const SHELL_HARD_SEGMENT_BOUNDARY_TOKENS = new Set([";", "&&", "||", "|", "|&", "&", ";;", ";&", ";;&"]);
 const SHELL_COMMAND_POSITION_BOUNDARY_TOKENS = new Set(["(", "{", "then", "do", "else", "elif", "fi", "done", "esac"]);
 const SHELL_CLOSING_SEGMENT_BOUNDARY_TOKENS = new Set([")", "}"]);
@@ -337,24 +348,28 @@ const CREDENTIAL_LITERAL_MARKERS = [
 export function classifyShellCommand(command: string, onInspect?: SourceInspector): CommandClassification {
   const idleWords: ShellWord[] = [];
   const { classification, segments } = analyzeShellCommand(command, 0, "top-level", { nextSegmentId: 0, idleWords }, onInspect);
-  return withCarriedCommands(classification, segments, idleWords);
+  return withCarriedCommands(withPathsFromVariables(classification, segments, idleWords), segments, idleWords);
 }
 
 export function commandRuleMatchCandidates(command: string): readonly string[] {
-  const segments = extractExecutableCommandSegments(command);
-  const carried = carriedTexts(segments, []).flatMap(({ text }) => [text, ...extractExecutableCommandSegments(text).flatMap((segment) => segment.matchCandidates)]);
+  const { segments, idleWords } = extractCommandWords(command);
+  const carried = carriedTexts(segments, idleWords).flatMap(({ text }) => [text, ...extractExecutableCommandSegments(text).flatMap((segment) => segment.matchCandidates)]);
   return uniqueStrings([command.trim(), ...segments.flatMap((segment) => segment.matchCandidates), ...carried]).filter(Boolean);
 }
 
 const MAX_CARRIED_DEPTH = 3;
 
-export interface CarriedCommand extends CarriedCall {
+export interface CarriedCommand {
+  readonly text: string;
   readonly segmentId: number;
+  readonly fromVariable?: true;
 }
 
 function spellWord({ value, dynamic }: ShellWord): string {
   if (!dynamic) return spellArgument(value);
-  return /[\s"'\\]/u.test(value) ? `"${value.replace(/["\\]/gu, String.raw`\$&`)}"` : value;
+  if (!/[\s"'\\]/u.test(value)) return value;
+  const escaped = value.replace(/["\\]/gu, String.raw`\$&`);
+  return `"${escaped}"`;
 }
 
 const prefixValues = ({ invocation, effectiveWords }: ExecutableCommandSegment) => {
@@ -365,49 +380,40 @@ const prefixValues = ({ invocation, effectiveWords }: ExecutableCommandSegment) 
 function carriedTexts(segments: readonly ExecutableCommandSegment[], idleWords: readonly ShellWord[], depth = 0): readonly CarriedCommand[] {
   if (depth >= MAX_CARRIED_DEPTH) return [];
   const seen = new Set<string>();
-  const set = carriedCalls([], idleWords.map(({ value }) => value)).map((call) => ({ ...call, segmentId: CARRIED_SEGMENT }));
-  const own = [...set, ...segments.flatMap((segment) => {
+  const set = carriedCommands([], idleWords.map(({ value }) => value)).map((text) => ({ text, segmentId: CARRIED_SEGMENT }));
+  const handed = [...set, ...segments.flatMap((segment) => {
     const { argv, effectiveWords, commandName, segmentId } = segment;
-    const fromScript = commandName === "sed" ? sedCallOf(effectiveWords.slice(1)).commands.map((text) => ({ text })) : [];
+    const fromScript = commandName === "sed" ? sedCallOf(effectiveWords.slice(1)).commands : [];
     const spelled = effectiveWords.length === argv.length ? effectiveWords.map(spellWord) : argv.map(spellArgument);
-    return [...carriedCalls(argv, prefixValues(segment), spelled), ...fromScript].map((call) => ({ ...call, segmentId }));
-  })].filter(({ text, segmentId }) => !seen.has(`${segmentId}\0${text}`) && seen.add(`${segmentId}\0${text}`));
-  return [...own, ...own.flatMap(({ text, segmentId }) => {
+    return [...carriedCommands(argv, prefixValues(segment), spelled), ...fromScript].map((text) => ({ text, segmentId }));
+  })];
+  const fromVariables = programTexts(segments, idleWords, handed).map((found) => ({ ...found, fromVariable: true as const }));
+  const own: readonly CarriedCommand[] = [...handed, ...fromVariables].filter(({ text, segmentId }) => !seen.has(`${segmentId}\0${text}`) && seen.add(`${segmentId}\0${text}`));
+  return [...own, ...own.flatMap(({ text, segmentId, fromVariable }) => {
     const idle: ShellWord[] = [];
     const nested = analyzeShellCommand(text, 0, "top-level", { nextSegmentId: 0, idleWords: idle }).segments;
-    return carriedTexts(nested, idle, depth + 1).map((found) => ({ ...found, segmentId }));
+    return carriedTexts(nested, idle, depth + 1).map((found) => ({ ...found, segmentId, ...(fromVariable ? { fromVariable } : {}) }));
   })];
 }
 
-const UNREADABLE_CARRIED_COMMAND = "This call hands a command to another program to run, and GuardMe cannot read that command. Write it as a plain shell command.";
-const UNKNOWN_CARRIED_PROGRAM = "This call hands a program to another program to run, and a value GuardMe does not know names it. Write the program in full.";
+const PLAIN_PROJECT_PATTERN = /^(?![~/])(?!(?:.*\/)?\.)(?=.*[*?[])/u;
 
 function withCarriedCommands(classified: CommandClassification, segments: readonly ExecutableCommandSegment[], idleWords: readonly ShellWord[]): CommandClassification {
   if (classified.hardDenied) return classified;
   let result = classified;
-  const unreadSettings = segments.map((segment) => unreadProgramSettings(segment.argv, prefixValues(segment))).find((reason) => reason !== undefined);
-  if (unreadSettings && !result.review) result = { ...result, review: { mode: "once", reason: unreadSettings } };
-  for (const { text, ownsInput, typed } of carriedTexts(segments, idleWords)) {
-    const { classification: child, segments: childSegments } = analyzeShellCommand(text, 0, "top-level", { nextSegmentId: 0 });
-    const namedByValue = /^["']?(?:\$|`)/u.test(text);
-    const unreadable = child.inspectionError === "source" || child.inspectionError === "limit";
-    if (child.hardDenied && (!child.inspectionError || (unreadable && !namedByValue))) {
+  for (const { text, fromVariable } of carriedTexts(segments, idleWords)) {
+    const { classification: child } = analyzeShellCommand(text, 0, "top-level", { nextSegmentId: 0 });
+    if (child.hardDenied && !child.inspectionError) {
       const { review: _review, ...base } = result;
       return {
         ...base, kind: "hard-denied", risk: "hard-denied", hardDenied: true, dangerous: true, requiresUserDecision: false,
         credentialAccess: base.credentialAccess || child.credentialAccess,
-        reason: `This call hands a command to another program to run, and that command is refused: ${child.reason}`,
+        reason: `${fromVariable ? "A variable or a substitution of this call names the command" : "This call hands a command to another program to run"}, and that command is refused: ${child.reason}`,
         matchedPatterns: ["carried-command"],
       };
     }
     if (child.listsEnvironment && !result.listsEnvironment) result = { ...result, listsEnvironment: true };
-    const asked = childSegments.map(segmentCapability).find((verdict) => verdict?.kind === "review");
-    if (asked && !result.review) result = { ...result, review: { mode: "once", reason: asked.reason } };
-    const unread = namedByValue ? UNKNOWN_CARRIED_PROGRAM
-      : child.inspectionError === "syntax" ? (typed ? undefined : UNREADABLE_CARRIED_COMMAND)
-      : ownsInput || child.hardDenied ? undefined : child.review?.reason;
-    if (unread && !result.review) result = { ...result, review: { mode: "once", reason: unread } };
-    const named = child.pathAccesses.filter(({ rawPath, unresolvedRedirect }) => !unresolvedRedirect && rawPath !== "" && !/[$`]/u.test(rawPath));
+    const named = child.pathAccesses.filter(({ rawPath, unresolvedRedirect }) => !unresolvedRedirect && rawPath !== "" && !/[$`]/u.test(rawPath) && !PLAIN_PROJECT_PATTERN.test(rawPath));
     if (named.length > 0) {
       const offset = result.pathAccesses.length;
       result = {
@@ -422,6 +428,40 @@ function withCarriedCommands(classified: CommandClassification, segments: readon
 }
 
 const CARRIED_SEGMENT = -1;
+const CHANGES_BY_NAME: ReadonlySet<string> = new Set(["ln", "git"]);
+const FILE_CHANGES: ReadonlySet<PolicyAction> = new Set(["write", "edit", "delete", "move", "rename"]);
+
+function withPathsFromVariables(classified: CommandClassification, segments: readonly ExecutableCommandSegment[], idleWords: readonly ShellWord[]): CommandClassification {
+  const isUnread = (text: string) => /[$`]/u.test(text);
+  const destinationOf = ({ tree }: PathEffect) => tree?.kind === "copy" ? tree.destination : "";
+  const open = classified.pathAccesses.filter((access) => ((FILE_CHANGES.has(access.action) || destinationOf(access) !== "") && isUnread(access.rawPath)) || isUnread(destinationOf(access)));
+  const calls = segments.filter(({ commandName = "", effectiveWords }) => CHANGES_BY_NAME.has(commandName) && effectiveWords.slice(1).some(({ value }) => isUnread(value)));
+  if (classified.hardDenied || open.length + calls.length === 0) return classified;
+  const textsOf = variableTexts(segments, idleWords);
+  const named = (text: string) => isUnread(text) ? textsOf(text).filter((found) => !PLAIN_PROJECT_PATTERN.test(found)) : [text];
+  const found: CommandPathAccess[] = open.flatMap(({ unresolvedRedirect, ...access }) => named(access.rawPath).flatMap((rawPath) => named(destinationOf(access)).map((destination) => ({
+    ...access, rawPath, ...(FILE_CHANGES.has(access.action) ? {} : { existenceOnly: true }), ...(unresolvedRedirect && isUnread(rawPath) ? { unresolvedRedirect } : {}), ...(access.tree?.kind === "copy" ? { tree: { ...access.tree, destination } } : {}),
+  }))));
+  for (const { commandName = "", effectiveWords, segmentId } of calls) {
+    const typed = effectiveWords.slice(1).map(({ value }) => value);
+    const known = new Set(utilityEffects(commandName, typed)?.map(({ rawPath }) => rawPath));
+    const choices = typed.map((word) => {
+      const texts = isUnread(word) ? textsOf(word) : [];
+      return texts.length > 0 ? texts : [word];
+    });
+    for (let turn = 0; turn < Math.max(...choices.map((texts) => texts.length)); turn += 1) {
+      const effects = utilityEffects(commandName, choices.map((texts) => texts[turn % texts.length] ?? "")) ?? [];
+      found.push(...effects.filter(({ rawPath, action }) => FILE_CHANGES.has(action) && !known.has(rawPath)).map((effect) => ({ ...effect, segmentId, accessId: 0 })));
+    }
+  }
+  if (found.length === 0) return classified;
+  const offset = classified.pathAccesses.length;
+  return {
+    ...classified,
+    targetPaths: uniqueStrings([...classified.targetPaths, ...found.flatMap(({ rawPath, unresolvedRedirect }) => unresolvedRedirect ? [] : [rawPath])]),
+    pathAccesses: [...classified.pathAccesses, ...found.map((access, index) => ({ ...access, byVariable: true as const, accessId: offset + index }))],
+  };
+}
 
 export function carriedCommandTexts(segments: readonly ExecutableCommandSegment[], idleWords: readonly ShellWord[] = []): readonly string[] {
   return uniqueStrings(carriedTexts(segments, idleWords).map(({ text }) => text));
@@ -485,40 +525,8 @@ export function detectLocalScriptExecutions(command: string, nativeExecutables: 
 export function detectPackageScriptExecutions(command: string): readonly PackageScriptExecution[] {
   return extractExecutableCommandSegments(command).flatMap((segment) => {
     const execution = packageScriptExecutionFromSegment(segment);
-    return execution ? [execution] : impliedPackageScriptExecutions(segment);
+    return execution ? [execution] : [];
   });
-}
-
-const PACKAGE_MANAGER_BUILTINS: ReadonlySet<string> = new Set([
-  "a", "add", "approve-builds", "audit", "bin", "cache", "config", "constraints", "create", "dedupe", "deploy", "dlx", "doctor", "env", "exec", "explain",
-  "fetch", "global", "help", "i", "import", "info", "init", "install", "install-test", "it", "licenses", "link", "list", "ln", "login", "logout", "ls", "node", "npm",
-  "outdated", "owner", "pack", "patch", "patch-commit", "plugin", "pm", "policies", "prune", "publish", "rb", "rebuild", "recursive", "remove", "repl", "rm", "root",
-  "run", "run-script", "search", "self-update", "server", "set", "setup", "stage", "store", "tag", "team", "un", "uninstall", "unlink", "unplug", "up", "update",
-  "upgrade", "upgrade-interactive", "version", "versions", "why", "workspace", "workspaces", "x",
-]);
-const INSTALL_LIFECYCLE_SCRIPTS: readonly string[] = ["install", "prepare"];
-const PACKAGE_LIFECYCLE_SCRIPTS: ReadonlyMap<string, readonly string[]> = new Map<string, readonly string[]>([
-  ...["install", "i", "ci", "add", "a", "update", "up", "upgrade", "rebuild", "rb", "link", "ln", "dedupe", "install-test", "it"].map((name): [string, readonly string[]] => [name, INSTALL_LIFECYCLE_SCRIPTS]),
-  ["pack", ["pack", "prepare"]],
-  ["publish", ["publish", "prepublishOnly", "pack", "prepare"]],
-  ["version", ["version"]],
-  ["restart", ["stop", "start"]],
-]);
-function isScriptFileName(name: string): boolean {
-  return /[/\\]/u.test(name) || /\.(?:[cm]?[jt]sx?|json|sh)$/u.test(name);
-}
-
-function impliedPackageScriptExecutions(segment: ExecutableCommandSegment): readonly PackageScriptExecution[] {
-  const { argv: [executable = "", ...args], segmentId } = segment;
-  const commandName = basename(executable).toLowerCase();
-  if (!isPackageManager(commandName)) return [];
-  const subcommand = packageManagerSubcommand(args)?.name;
-  const skipsScripts = args.some((arg) => arg === "--ignore-scripts" || arg === "--ignore-scripts=true");
-  const lifecycle = skipsScripts ? [] : PACKAGE_LIFECYCLE_SCRIPTS.get(subcommand ?? (commandName === "yarn" ? "install" : ""));
-  const builtin = subcommand === undefined || PACKAGE_MANAGER_BUILTINS.has(subcommand) || (commandName === "bun" && subcommand === "build");
-  const shorthand = commandName !== "npm" && subcommand !== undefined && !builtin && !isScriptFileName(subcommand) ? [subcommand] : [];
-  const invocation = joinTokensAsCommand(segment.argv) ?? segment.normalizedText;
-  return [...(lifecycle ?? shorthand)].map((scriptName) => ({ segmentId, rawPath: packageScriptPackageJsonPath(args), invocation, packageManager: commandName, scriptName }));
 }
 
 export function detectSedScriptFiles(command: string): readonly LocalScriptExecution[] {
@@ -572,6 +580,7 @@ interface ParsedShell {
   readonly documents: readonly HeredocInput[];
   readonly subcommands: readonly ShellSubcommand[];
   readonly hasDocuments: boolean;
+  readonly doubt?: string;
   readonly projectionText: string;
   readonly unresolvedTail?: true;
 }
@@ -582,8 +591,8 @@ function parseShell(command: string, tail: readonly ShellWord[] = []): ParsedShe
   if (prepared.error) return { error: prepared.error };
   const lexed = lexShellCommand(command, { bodies: prepared.bodies, inputs: documents });
   if ("error" in lexed) return lexed;
-  if (hasIncompleteConnector(lexed.tokens)) return { error: "Incomplete shell command list or pipeline." };
-  const definitions = stripFunctionDefinitionHeaders(lexed.tokens);
+  if (hasIncompleteConnector(withoutCasePatterns(lexed.tokens))) return { error: "Incomplete shell command list or pipeline." };
+  const definitions = stripFunctionDefinitionHeaders(withoutCasePatterns(lexed.tokens));
   const lexical = segmentsWithFunctionCallsExpanded(definitions);
   const { projectionText, units, unresolvedTail } = appendInvocationWords(command, lexical, tail);
   const segments: ProjectedSegment[] = [];
@@ -592,7 +601,8 @@ function parseShell(command: string, tail: readonly ShellWord[] = []): ParsedShe
     if ("error" in projected) return projected;
     segments.push(projected);
   }
-  return { segments, definitions, documents, subcommands: lexed.subcommands, hasDocuments: documents.length > 0, projectionText, unresolvedTail };
+  const namesStay = !segments.some(({ argv, piped, expandedFunction }) => expandedFunction !== undefined || (argv.length > 0 && handsNamesOn(basename(argv[0] ?? "").toLowerCase(), piped)));
+  return { segments: segments.map((segment) => ({ ...segment, namesStay })), definitions, documents, subcommands: lexed.subcommands, hasDocuments: documents.length > 0, doubt: prepared.doubt, projectionText, unresolvedTail };
 }
 
 function appendInvocationWords(command: string, units: readonly LexicalSegment[], tail: readonly ShellWord[]): {
@@ -731,13 +741,18 @@ export function shellLoopLists(command: string): readonly ShellLoopList[] {
     const texts = tokens.filter(({ syntax }) => !syntax).map(({ value }) => value);
     const program = texts.find((text) => !ASSIGNED_NAME.test(text)) ?? "";
     if (UNREAD_SETTERS.has(program) || tokens.some(({ arithmeticCarrier }) => arithmeticCarrier)) return [];
-    for (const text of texts) {
-      const assigned = ASSIGNED_NAME.exec(text)?.[1];
-      if (assigned) setElsewhere.add(assigned);
-      else if (NAME_SETTERS.has(program)) setElsewhere.add(text);
-    }
+    for (const name of namesSetBy(texts, program)) setElsewhere.add(name);
   }
   return loops.filter(({ name }) => !setElsewhere.has(name));
+}
+
+function namesSetBy(texts: readonly string[], program: string): readonly string[] {
+  const setsNames = NAME_SETTERS.has(program);
+  return texts.flatMap((text) => {
+    const assigned = ASSIGNED_NAME.exec(text)?.[1];
+    if (assigned) return [assigned];
+    return setsNames ? [text] : [];
+  });
 }
 
 function leadingControlCount(words: readonly ShellLexeme[]): number {
@@ -780,7 +795,8 @@ function analyzeShellCommand(command: string, depth: number, sourceKind: Command
     return { classification: pending ? inspectionError(command, "limit", INSPECTION_LIMIT_REASON) : noExecutableClassification(command), segments: [] };
   }
   if ("error" in parsed) return { classification: inspectionError(command, "syntax", parsed.error), segments: [] };
-  const classes: SegmentClassification[] = [];
+  const classes: SegmentClassification[] = parsed.doubt === undefined ? []
+    : [withPriority(inspectionError(command, parsed.documents.some(({ text }) => mayExposeSecret(text)) ? "syntax" : "source", parsed.doubt))];
   const segments: ExecutableCommandSegment[] = [];
   const checkedSubstitutions = new Map<number, number>();
   for (const subcommand of parsed.subcommands) {
@@ -788,6 +804,12 @@ function analyzeShellCommand(command: string, depth: number, sourceKind: Command
     classes.push(withPriority(rebaseNestedClassification(command, subcommand, nested.classification)));
     segments.push(...nested.segments);
     checkedSubstitutions.set(subcommand.start, subcommand.end);
+  }
+  const expanded = parsed.documents.filter(({ expands, text }) => expands && /\$\(|`/u.test(text)).map(({ text }) => `: "${text.replaceAll('"', "")}"`);
+  for (const text of [...textsHandedToShells(parsed), ...expanded.filter((command) => !("error" in parseShell(command)))]) {
+    const nested = analyzeShellCommand(text, depth + 1, "substitution", walk, onInspect);
+    classes.push(withPriority({ ...nested.classification, rawCommand: command, normalizedCommand: normalizeCommandText(command) }));
+    segments.push(...nested.segments);
   }
   const units = inspectLexicalUnits(parsed, { depth, sourceKind, walk, onInspect, names: parsed.definitions.names,
     documents: parsed.documents, checkedSubstitutions }, split);
@@ -802,25 +824,42 @@ function analyzeShellCommand(command: string, depth: number, sourceKind: Command
   return { classification: aggregateClassifications(command, classes), segments, splitHasExecutable };
 }
 
+function textsHandedToShells({ segments, documents }: ParsedShell): readonly string[] {
+  return segments.flatMap((unit, index) => {
+    const giver = segments[index - 1];
+    if (!unit.piped || unit.programSource.kind !== "stdin" || !unit.programSource.shell || !giver) return [];
+    const [name, ...words] = giver.effectiveWords;
+    if (name?.value === "cat") return documents.filter(({ markerStart }) => giver.invocation.redirects.some(({ target }) => target.start === markerStart)).map(({ text }) => text);
+    if (name?.value === "echo") return [words.map(({ value }) => value).join(" ")];
+    return name?.value === "printf" ? words.map(({ value }) => value.replaceAll(String.raw`\n`, "\n")) : [];
+  });
+}
+
 function inspectLexicalUnits(parsed: ParsedShell, inspection: InvocationInspection, split: SplitInvocationInput | undefined): {
   readonly classes: readonly SegmentClassification[]; readonly segments: readonly ExecutableCommandSegment[];
 } {
   const classes: SegmentClassification[] = [];
   const segments: ExecutableCommandSegment[] = [];
-  for (const unit of parsed.segments) {
-    if (unit.argv.length === 0) inspection.walk.idleWords?.push(...unit.invocation.words, ...unit.invocation.redirects.map(({ target }) => target));
-    inspection.walk.idleWords?.push(...unit.expandedFunction ?? []);
+  const forwarding = split?.words.length && !parsed.unresolvedTail ? { forwarded: true as const } : {};
+  for (const [index, unit] of parsed.segments.entries()) {
+    collectIdleUnitWords(unit, inspection.walk);
     if (!hasPendingInvocation(unit)) continue;
     const redirects = checkedProcessRedirects(unit.invocation, inspection.checkedSubstitutions);
     const checkedUnit = redirects === unit.invocation.redirects ? unit : { ...unit, invocation: { ...unit.invocation, redirects } };
-    const inherit = split && parsed.segments.length === 1 && checkedUnit.invocation.redirects.length === 0;
-    const child = inherit ? withInheritedStdin(checkedUnit, split.redirects, split.piped) : checkedUnit;
-    const local = analyzeInvocation(parsed.projectionText, child, { ...inspection, documents: inherit ? split.documents : parsed.documents,
-      ...(split?.words.length && !parsed.unresolvedTail ? { forwarded: true } : {}) });
+    const inherited = parsed.segments.length === 1 && redirects.length === 0 ? split : undefined;
+    const child = inherited ? withInheritedStdin(checkedUnit, inherited.redirects, inherited.piped) : checkedUnit;
+    const local = analyzeInvocation(parsed.projectionText, child, { ...inspection, documents: inherited?.documents ?? parsed.documents,
+      ...forwarding,
+      ...(takesFileNames(parsed, index) ? { fileNamesPiped: true } : {}) });
     classes.push(withPriority(local.classification));
     segments.push(...local.segments);
   }
   return { classes, segments };
+}
+
+function collectIdleUnitWords(unit: ProjectedSegment, walk: InspectionWalk): void {
+  if (unit.argv.length === 0) walk.idleWords?.push(...unit.invocation.words, ...unit.invocation.redirects.map(({ target }) => target));
+  walk.idleWords?.push(...unit.expandedFunction ?? []);
 }
 
 function hasPendingInvocation(unit: ProjectedSegment): boolean {
@@ -845,6 +884,7 @@ interface InvocationInspection {
   readonly checkedSubstitutions: ReadonlyMap<number, number>;
   readonly runtimeArguments?: RuntimeArguments;
   readonly forwarded?: true;
+  readonly fileNamesPiped?: true;
 }
 
 function analyzeInvocation(command: string, projected: ProjectedSegment, inspection: InvocationInspection): ShellAnalysis {
@@ -866,6 +906,7 @@ function analyzeInvocation(command: string, projected: ProjectedSegment, inspect
   const invocation = classifyInvocation(command, unit, { source, startupReview, segmentId, child, pendingArguments, runtimeArguments,
     substitution: sourceKind === "substitution" || sourceKind === "backtick-substitution" || sourceKind === "process-substitution",
     splitsCommand: nested?.splitHasExecutable === true && unit.innerCommand?.dynamic === false,
+    fileNamesPiped: inspection.fileNamesPiped === true,
     unresolvedWrapper: wrappers.unresolved ? wrappers.name : undefined,
     checkedSubstitutions: inspection.forwarded ? undefined : inspection.checkedSubstitutions });
   const carrierKind = unit.piped && sourceKind === "top-level" ? "pipeline" : sourceKind;
@@ -1008,7 +1049,13 @@ function aggregateClassifications(command: string, classes: readonly SegmentClas
 }
 
 function inspectionError(command: string, kind: InspectionError, reason: string): CommandClassification {
-  return { ...noExecutableClassification(command), kind: "hard-denied", risk: "hard-denied", hardDenied: true, dangerous: true, reason, inspectionError: kind };
+  const unread = noExecutableClassification(command);
+  return kind === "source" ? unresolvedSource(unread, reason)
+    : { ...unread, kind: "hard-denied", risk: "hard-denied", hardDenied: true, dangerous: true, reason, inspectionError: kind };
+}
+
+function unresolvedSource(classified: CommandClassification, reason: string): CommandClassification {
+  return { ...classified, kind: "dangerous", risk: "dangerous", dangerous: true, requiresUserDecision: true, reason, inspectionError: "source", review: { mode: "once", reason } };
 }
 
 const SHELL_FUNCTION_NAME = /^[A-Za-z_][A-Za-z0-9_-]*$/u;
@@ -1079,8 +1126,7 @@ function stripFunctionDefinitionHeaders(tokens: readonly ShellLexeme[]): ShellFu
     const token = tokens[index];
     const header = functionHeader(tokens, index);
     if (!header) {
-      if (token) kept.push(index === bodyStart ? { ...token, startsFunction: true } : token);
-      if (index >= bodyEnd) followBlocks(open, token, tokens[index - 1]);
+      keepFunctionToken(kept, open, tokens, index, bodyStart, bodyEnd);
       index += 1;
       continue;
     }
@@ -1100,6 +1146,12 @@ function stripFunctionDefinitionHeaders(tokens: readonly ShellLexeme[]): ShellFu
     if (range) ranges.push(range);
   }
   return collectExpandableFunctions(kept, names, ranges, unsure);
+}
+
+function keepFunctionToken(kept: ShellLexeme[], open: OpenBlocks, tokens: readonly ShellLexeme[], index: number, bodyStart: number, bodyEnd: number): void {
+  const token = tokens[index];
+  if (token) kept.push(index === bodyStart ? { ...token, startsFunction: true } : token);
+  if (index >= bodyEnd) followBlocks(open, token, tokens[index - 1]);
 }
 
 function startsStandaloneDefinition(tokens: readonly ShellLexeme[], start: number, priorBodyEnd: number, open: OpenBlocks, lasting: boolean): boolean {
@@ -1262,7 +1314,7 @@ function executableSegmentFromClassification(
   const grantWildcard = !classified.inspectionError && !(classified.review && unit.hasDocument);
   const wildcardCandidate = grantWildcard ? documentSpelling ?? wildcardOnlyCandidate(command, unit, normalizedText) : undefined;
   return {
-    segmentId, originalText, normalizedText, commandName, sourceKind, ...(unit.piped ? { piped: true } : {}), ...(unit.chained ? { chained: true } : {}), ...(unit.afterAnd ? { afterAnd: true } : {}), ...(unit.inOrder ? { inOrder: true } : {}),
+    segmentId, originalText, normalizedText, commandName, sourceKind, ...segmentFlowFlags(unit, sourceKind),
     action: classified.primaryAction, actions: classified.actions, risk: classified.risk,
     matchedPatterns: classified.matchedPatterns, targetPaths: classified.targetPaths,
     hardDenied: classified.hardDenied, dangerous: classified.dangerous, requiresUserDecision: classified.requiresUserDecision,
@@ -1271,6 +1323,16 @@ function executableSegmentFromClassification(
     wildcardOnlyCandidate: wildcardCandidate,
     ...(redirectOnlyDanger ? { redirectOnlyDanger } : {}),
     invocation, effectiveWords, prefixPositions: unit.prefixPositions, argv, directExecutable, programSource, programInspected, runnerInterpreter: unit.runnerInterpreter,
+  };
+}
+
+function segmentFlowFlags(unit: ProjectedSegment, sourceKind: CommandSegmentSourceKind) {
+  return {
+    ...(unit.piped ? { piped: true as const } : {}),
+    ...(unit.chained ? { chained: true as const } : {}),
+    ...(unit.afterAnd ? { afterAnd: true as const } : {}),
+    ...(unit.inOrder ? { inOrder: true as const } : {}),
+    ...(unit.namesStay && (sourceKind === "top-level" || sourceKind === "pipeline") ? { namesStay: true as const } : {}),
   };
 }
 
@@ -1358,7 +1420,6 @@ const RUNTIME_READ_CHILDREN: ReadonlyMap<string, RegExp> = new Map([
   ["cat", /^-[nbsAE]+$/u],
   ["head", /^-(?:n?\d+|[nc])$|^\d+$/u],
   ["tail", /^-(?:n?\d+|[nc])$|^\d+$/u],
-  ["wc", /^-[lwcm]+$/u],
   ["ls", /^-[laAhdtrS1]+$/u],
   ["file", /^-[bL]+$/u],
   ["sha256sum", /^-b$/u],
@@ -1563,7 +1624,7 @@ function consumeShellComment(command: string, state: ShellTokenizerState): void 
   if (state.negated > 0) state.error = NEGATED_GROUP_REASON;
   while (state.index < command.length && command[state.index] !== "\n") state.index += 1;
   // bash 3.2 joins the next line to such a comment when it looks for the end of a substitution, so a `)` on that line ends nothing.
-  if (state.nesting > 0 && command[state.index - 1] === "\\") {
+  if (state.nesting > 0 && command[state.index - 1] === "\\" && /^\n[^\n]*[()'"`\\]/u.test(command.slice(state.index))) {
     state.error = "GuardMe cannot tell where a '$(…)' ends when a comment in it ends with a backslash: bash 3.2 reads the next line as a part of that comment. Leave the backslash out.";
   }
 }
@@ -1603,12 +1664,12 @@ function isQuotedScalarExpansion(command: string, state: ShellTokenizerState): b
 function consumeSubstitution(command: string, state: ShellTokenizerState, character: string): boolean {
   const start = state.index;
   const next = command[start + 1];
-  if (state.quote === "'") return rejectSubstitutionInBracedQuotes(state, character, next);
+  if (state.quote === "'") return consumeSubstitutionInBracedQuotes(command, state, character, next);
   const isProcess = !state.quote && (character === "<" || character === ">") && next === "(";
   const isArithmetic = character === "$" && (next === "[" || command.startsWith("((", start + 1));
   let read: SubstitutionRead | undefined;
   if (isArithmetic) read = readArithmetic(command, start + 1, state.nesting + 1);
-  else if (isProcess || (character === "$" && next === "(")) read = readSubstitution(command, start, state.nesting + 1);
+  else if (isProcess || (character === "$" && next === "(")) read = readSubstitution(command, start, state.nesting + 1, state.quote === '"' || state.braces.length > 0);
   else if (character === "`") read = readBackticks(command, start, state.quote ?? state.braces.at(-1));
   else return false;
   if (!read || "error" in read) {
@@ -1625,9 +1686,16 @@ function consumeSubstitution(command: string, state: ShellTokenizerState, charac
   return true;
 }
 
-function rejectSubstitutionInBracedQuotes(state: ShellTokenizerState, character: string, next: string | undefined): boolean {
+function consumeSubstitutionInBracedQuotes(command: string, state: ShellTokenizerState, character: string, next: string | undefined): boolean {
   const substitution = character === "`" || (character === "$" && (next === "(" || next === "["));
   if (!substitution || state.braces.at(-1) !== '"') return false;
+  const isCommand = character === "$" && next === "(" && command[state.index + 2] !== "(";
+  const read = isCommand ? readSubstitution(command, state.index, state.nesting + 1, true) : undefined;
+  // bash 3.2 takes the single quotes there as quotes, later versions as text, so the two read the same only without a quote or `}` in between.
+  if (read && !("error" in read) && !/['}]/u.test(command.slice(state.index, read.end))) {
+    appendSubstitution(command, state, read, false);
+    return true;
+  }
   state.error = "GuardMe does not follow a substitution between single quotes inside \"${…}\". Leave the single quotes out.";
   return true;
 }
@@ -1719,9 +1787,9 @@ function substitutionText(text: string, syntax: ShellSubcommand["syntax"], start
   return { subcommands: text.trim() === "" ? [] : [{ command: text, syntax, start, end }], end };
 }
 
-function readSubstitution(command: string, start: number, nesting: number): SubstitutionRead {
+function readSubstitution(command: string, start: number, nesting: number, isQuoted = false): SubstitutionRead {
   const state = shellTokenizer(start + 2, nesting);
-  const progress = { depth: 1, seen: 0 };
+  const progress: SubstitutionProgress = { depth: 1, seen: 0, cases: [] };
   while (state.index < command.length && !state.error) {
     if (isBareBracketInBraces(state, command[state.index])) {
       return { error: "GuardMe cannot tell where a '$(…)' ends when a '${…}' in it holds a bracket outside quotes: bash 3.2 counts that bracket, later versions do not. Put the '${…}' between double quotes." };
@@ -1729,20 +1797,37 @@ function readSubstitution(command: string, start: number, nesting: number): Subs
     advanceShellTokenizer(command, state);
     const closing = scanSubstitutionTokens(state.tokens, progress);
     if (!closing) continue;
-    if ("error" in closing) return closing;
+    // bash 3.2 ends a quoted substitution at the `)` of the first case pattern, so it runs a `$(…)` that later versions see between single quotes.
+    if (isQuoted && progress.hasCase && hasQuotedSubstitution(command.slice(start, closing.end))) return { error: UNCLEAR_CASE_REASON };
     return substitutionText(command.slice(start + 2, closing.start), command[start] === "$" ? "command substitution" : "process substitution", start, closing.end);
   }
   return { error: state.error ?? UNTERMINATED_SUBSTITUTION };
+}
+
+function hasQuotedSubstitution(text: string): boolean {
+  return text.split("'").slice(1, -1).some((part) => part.includes("$(") || part.includes("`"));
 }
 
 function isBareBracketInBraces(state: ShellTokenizerState, character: string | undefined): boolean {
   return (character === "(" || character === ")") && state.braces.length > 0 && !state.quote && !state.braces.includes('"');
 }
 
-function scanSubstitutionTokens(tokens: readonly ShellLexeme[], progress: { depth: number; seen: number }): ShellLexeme | { readonly error: string } | undefined {
+const UNCLEAR_CASE_REASON = "GuardMe cannot tell where a quoted '$(…)' with a 'case' in it ends when a command stands between single quotes in it. Run the 'case' outside of it.";
+
+interface SubstitutionProgress {
+  depth: number;
+  seen: number;
+  hasCase?: boolean;
+  readonly cases: ("pattern" | "body")[];
+}
+
+function scanSubstitutionTokens(tokens: readonly ShellLexeme[], progress: SubstitutionProgress): ShellLexeme | undefined {
   for (; progress.seen < tokens.length; progress.seen += 1) {
     const token = tokens[progress.seen];
-    if (startsCase(tokens, progress.seen)) return { error: "GuardMe cannot tell where a substitution with a 'case' in it ends. Run the 'case' outside of it." };
+    if (startsCase(tokens, progress.seen)) {
+      progress.cases.push("pattern");
+      progress.hasCase = true;
+    } else if (progress.cases.length > 0 && movesThroughCase(tokens, progress)) continue;
     if (isSyntax(token, "(")) progress.depth += 1;
     if (isSyntax(token, ")")) progress.depth -= 1;
     if (progress.depth === 0) return token;
@@ -1751,9 +1836,62 @@ function scanSubstitutionTokens(tokens: readonly ShellLexeme[], progress: { dept
 }
 
 function startsCase(tokens: readonly ShellLexeme[], index: number): boolean {
-  const previous = tokens[index - 1];
-  if (isSyntax(tokens[index], "case")) return !previous || (previous.syntax === true && !LOOP_HEADER_CONTROL_WORDS.has(previous.value));
-  return tokens[index]?.value === "in" && isSyntax(tokens[index - (isSyntax(previous, ";") ? 3 : 2)], "case");
+  if (tokens[index]?.value !== "in") return false;
+  const start = index - (isSyntax(tokens[index - 1], ";") ? 3 : 2);
+  return isSyntax(tokens[start], "case") && startsCommand(tokens, start);
+}
+
+function startsCommand(tokens: readonly ShellLexeme[], index: number): boolean {
+  let at = index - 1;
+  while (at >= 0 && !isShellOperator(tokens[at]) && (tokens[at]?.syntax || tokens[at]?.value === "time")) at -= 1;
+  return at < 0 || isShellOperator(tokens[at]);
+}
+
+function isShellOperator(token: ShellLexeme | undefined): boolean {
+  return token?.syntax === true && /^[;&|()]+$/u.test(token.value);
+}
+
+function withoutCasePatterns(tokens: readonly ShellLexeme[]): readonly ShellLexeme[] {
+  if (!tokens.some((token) => isSyntax(token, "case"))) return tokens;
+  const kept: ShellLexeme[] = [];
+  let open = 0;
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index]!;
+    kept.push(token);
+    const opens = startsCase(tokens, index);
+    if (opens && isSyntax(tokens[index - 1], ";")) kept.splice(-2, 1);
+    if (opens) open += 1;
+    else if (isSyntax(token, "esac") && startsCommand(tokens, index)) open = Math.max(0, open - 1);
+    const skipPattern = opens || (open > 0 && token.syntax && CASE_BRANCH_ENDS.has(token.value));
+    const end = skipPattern ? casePatternEnd(tokens, index + 1) : undefined;
+    index = (end ?? index) + 1;
+  }
+  return kept;
+}
+
+function casePatternEnd(tokens: readonly ShellLexeme[], start: number): number | undefined {
+  let index = start;
+  while (isSyntax(tokens[index], ";")) index += 1;
+  if (isSyntax(tokens[index], "(")) index += 1;
+  while (tokens[index]?.role === "word" && !isShellOperator(tokens[index])) {
+    if (isSyntax(tokens[index + 1], ")")) return index;
+    if (!isSyntax(tokens[index + 1], "|")) return undefined;
+    index += 2;
+  }
+  return undefined;
+}
+
+function movesThroughCase(tokens: readonly ShellLexeme[], { seen, cases }: SubstitutionProgress): boolean {
+  const token = tokens[seen];
+  const isInPattern = cases.at(-1) === "pattern";
+  if (isSyntax(token, "esac") && (isInPattern || startsCommand(tokens, seen))) {
+    cases.pop();
+    return true;
+  }
+  if (isInPattern && isSyntax(token, ")")) cases[cases.length - 1] = "body";
+  else if (!isInPattern && token?.syntax && CASE_BRANCH_ENDS.has(token.value)) cases[cases.length - 1] = "pattern";
+  return isInPattern;
 }
 
 function readBackticks(command: string, start: number, around: ShellQuote | undefined): SubstitutionRead {
@@ -1818,11 +1956,17 @@ function unreadStart(command: string, state: ShellTokenizerState, character: str
 }
 
 const AFTER_PROCESS_ID = /(?:\\\n)*([{(['])/uy;
+const PLAIN_PAIR = /^(?:\([^()'"`$\\]*\)|\{\w+\})/u;
 const UNCLEAR_PAIR_REASON = "GuardMe cannot tell what starts behind '$$' here: between double quotes, inside '${…}' and in the brackets of a word, bash 3.2 reads the '$' before a bracket or quote alone, and later versions read '$$', the process id. Write '\\$\\$' for two '$' signs, or put the process id in a variable first.";
 
 function consumeProcessId(command: string, state: ShellTokenizerState, separates: boolean): void {
   AFTER_PROCESS_ID.lastIndex = state.index + 2;
   const start = separates ? undefined : AFTER_PROCESS_ID.exec(command)?.[1];
+  if (start && state.quote === '"' && state.braces.length === 0 && PLAIN_PAIR.test(command.slice(state.index + 2))) {
+    state.current += "$";
+    state.index += 1;
+    return;
+  }
   if (start && (start !== "'" || !state.quote)) state.error = UNCLEAR_PAIR_REASON;
   state.current += "$$";
   state.index += 2;
@@ -2056,30 +2200,30 @@ interface InvocationEffects {
   readonly pendingArguments: boolean;
   readonly runtimeArguments?: RuntimeArguments;
   readonly splitsCommand: boolean;
+  readonly fileNamesPiped: boolean;
   readonly unresolvedWrapper?: string;
 }
 
-function classifyInvocation(command: string, unit: ProjectedSegment, effects: InvocationEffects): InvocationClassification {
-  const { source, startupReview, segmentId, child, runtimeArguments } = effects;
+function classifyInvocation(command: string, unit: ProjectedSegment, given: InvocationEffects): InvocationClassification {
+  const takesIds = takesProcessIds(unit);
+  const { runtimeArguments: _ids, ...withoutIds } = given;
+  const effects: InvocationEffects = takesIds ? withoutIds : given;
+  const { source, segmentId, child, runtimeArguments } = effects;
   const rawCommand = unit.originalText;
   const copyDestination = hasFixedCopyDestination(unit, runtimeArguments);
-  const context = createSegmentClassificationContext(rawCommand, unit.effectiveWords, source, copyDestination, command);
+  const context = createSegmentClassificationContext(rawCommand, unit, source, copyDestination, !child && unit.namesStay === true, command);
   const carrier = hasExecutableSegmentContext(context) ? classifyInvocationCarrier(context, effects.splitsCommand) : noExecutableClassification(rawCommand);
   const redirects = redirectClassification(unit, hasExecutableSegmentContext(context));
-  const uncertainWords = child ? uncertainArguments(command, unit, source, carrier.pathAccesses, effects) : [];
+  const uncertainWords = (child ? uncertainArguments(command, unit, source, carrier.pathAccesses, effects) : [])
+    .filter(({ runtimeOperand }) => !takesIds || runtimeOperand === undefined);
   const { kinds, blocksInspection } = unresolvedChildInputs(carrier, child ? redirects : undefined, effects, uncertainWords, copyDestination);
   const known = child ? knownChildOperandEffects(carrier, unit.effectiveWords, uncertainWords) : carrier;
   const owned = ownPathEffects(withFindReadScope(known, carrier, uncertainWords), segmentId, 0);
   const classified = redirects ? aggregateClassifications(rawCommand, [withPriority(owned), withPriority(ownPathEffects(redirects, segmentId, owned.pathAccesses.length))]) : owned;
-  const runtimeOperands = (runtimeArguments !== undefined && runtimeArguments !== "unresolved") || uncertainWords.some(({ runtimeOperand }) => runtimeOperand !== undefined);
-  const uncheckedRuntimeOperands = runtimeOperands && !runtimeOperandsAreOnlyData(unit, runtimeArguments);
-  const withInputs = kinds.length ? { ...classified, unresolvedChildren: kinds.map((kind) => ({ segmentId, kind })),
-    ...(uncheckedRuntimeOperands ? { uncheckedRuntimeOperands: true as const } : {}) } : classified;
+  const { classification: withInputs, counted } = classifyRuntimeInputs(classified, unit, effects, kinds, uncertainWords);
   const denial = childSourceDenial(withInputs, blocksInspection, effects);
   if (denial) return { classification: withPriority(denial) };
-  const capabilityReview = !effects.splitsCommand && context.capability?.kind === "review" ? context.capability.reason : undefined;
-  const reviewReason = startupReview ?? capabilityReview ?? (kinds.length ? RUNTIME_CHILD_REVIEW : undefined);
-  const review = invocationReview(source, reviewReason, classified.hardDenied);
+  const review = reviewInvocationEffects(context, effects, kinds.length > 0 && !counted, classified.hardDenied);
   const redirectOnlyDanger = redirects?.dangerous && !carrier.dangerous && !carrier.requiresUserDecision && !classified.hardDenied;
   return {
     classification: withPriority(review ? { ...withInputs, review } : withInputs),
@@ -2087,10 +2231,37 @@ function classifyInvocation(command: string, unit: ProjectedSegment, effects: In
   };
 }
 
+function reviewInvocationEffects(context: SegmentClassificationContext, effects: InvocationEffects, runtimeReview: boolean, hardDenied: boolean) {
+  const capability = context.capability;
+  const capabilityReview = !effects.splitsCommand && capability?.kind === "review" ? capability.reason : undefined;
+  const credentialReview = context.namesCredential ? NAMES_CREDENTIAL_REVIEW : undefined;
+  const reason = capabilityReview ?? effects.startupReview ?? credentialReview ?? (runtimeReview ? RUNTIME_CHILD_REVIEW : undefined);
+  const review = invocationReview(effects.source, reason, hardDenied);
+  return review && capabilityReview ? { ...review, reason: capabilityReview, needsPerson: true as const } : review;
+}
+
+function classifyRuntimeInputs(
+  classified: CommandClassification, unit: ProjectedSegment, effects: InvocationEffects,
+  kinds: ReturnType<typeof unresolvedChildInputs>["kinds"], uncertainWords: ReturnType<typeof uncertainArguments>,
+) {
+  const { runtimeArguments, segmentId } = effects;
+  const runtimeOperands = (runtimeArguments !== undefined && runtimeArguments !== "unresolved") || uncertainWords.some(({ runtimeOperand }) => runtimeOperand !== undefined);
+  const unchecked = runtimeOperands && !runtimeOperandsAreOnlyData(unit, runtimeArguments);
+  const counted = unchecked && countsListedFiles(unit, effects);
+  const uncheckedRuntimeOperands = counted ? "counted" as const : true as const;
+  const classification = kinds.length ? { ...classified, unresolvedChildren: kinds.map((kind) => ({ segmentId, kind })),
+    ...(unchecked ? { uncheckedRuntimeOperands } : {}) } : classified;
+  return { classification, counted };
+}
+
 function hasFixedCopyDestination(unit: ProjectedSegment, runtimeArguments: RuntimeArguments | undefined): boolean {
   const [name, terminator] = unit.argv;
   return runtimeArguments === "append-one" && name === "cp" && terminator === "--" &&
     unit.argv.length === 3 && !unit.effectiveWords[2]?.dynamic;
+}
+
+function takesProcessIds(unit: ProjectedSegment): boolean {
+  return unit.directExecutable && (unit.argv[0] === "kill" || unit.argv[0] === "/bin/kill");
 }
 
 function runtimeOperandsAreOnlyData(unit: ProjectedSegment, runtimeArguments: RuntimeArguments | undefined): boolean {
@@ -2102,6 +2273,11 @@ function runtimeOperandsAreOnlyData(unit: ProjectedSegment, runtimeArguments: Ru
   return unit.effectiveWords.every((word: ProgramWord, index) => index === 3 ? word.runtimeOperand !== undefined : !word.dynamic);
 }
 
+function countsListedFiles(unit: ProjectedSegment, { runtimeArguments, fileNamesPiped }: InvocationEffects): boolean {
+  const fromInput = runtimeArguments !== undefined || unit.effectiveWords.some(({ runtimeOperand }: ProgramWord) => runtimeOperand === "stdin");
+  return unit.directExecutable && onlyCounts(unit.effectiveWords) && (fileNamesPiped || !fromInput);
+}
+
 function childSourceDenial(classified: CommandClassification, blocksInspection: boolean, effects: InvocationEffects): CommandClassification | undefined {
   const { source, unresolvedWrapper } = effects;
   if (source.kind !== "error" && !blocksInspection) return undefined;
@@ -2110,10 +2286,7 @@ function childSourceDenial(classified: CommandClassification, blocksInspection: 
   if (source.kind !== "error" && classified.dangerous && !classified.hardDenied) {
     reason = `${reason} Visible command: ${classified.reason}`;
   }
-  return {
-    ...classified, kind: "hard-denied", risk: "hard-denied", hardDenied: true, dangerous: true, requiresUserDecision: false,
-    reason: classified.hardDenied ? classified.reason : reason, inspectionError: "source",
-  };
+  return classified.hardDenied ? { ...classified, inspectionError: "source" } : unresolvedSource(classified, reason);
 }
 
 function invocationReview(source: SelectedInspection, startupReview: string | undefined, hardDenied: boolean): CommandClassification["review"] {
@@ -2228,7 +2401,7 @@ function classifyInvocationCarrier(context: ExecutableSegmentClassificationConte
 }
 
 function listsEnvironment({ commandName, capability, envDumpLiteralAccess }: ExecutableSegmentClassificationContext): boolean {
-  return capability?.kind === "environment" || capability?.listsEnvironment === true || envDumpLiteralAccess || commandName === "env";
+  return capability?.kind === "environment" || envDumpLiteralAccess || commandName === "env";
 }
 
 function sedCallOf(words: readonly ShellWord[], sourceText?: string): SedCall {
@@ -2236,17 +2409,8 @@ function sedCallOf(words: readonly ShellWord[], sourceText?: string): SedCall {
     ({ value, dynamic, ...(sourceText !== undefined && end > start ? { raw: sourceText.slice(start, end) } : {}) })));
 }
 
-function sedCapability({ runsInput, unknown }: SedCall): CapabilityVerdict | undefined {
-  if (runsInput) return { kind: "review", reason: SED_RUNS_INPUT_REASON };
-  return unknown ? { kind: "review", reason: SED_UNKNOWN_REASON } : undefined;
-}
-
-function segmentCapability({ commandName = "", effectiveWords }: ExecutableCommandSegment): CapabilityVerdict | undefined {
-  return commandName === "sed" ? sedCapability(sedCallOf(effectiveWords.slice(1))) : commandCapability(commandName, effectiveWords.slice(1));
-}
-
-function createSegmentClassificationContext(rawCommand: string, words: readonly ShellWord[], source: SelectedInspection, runtimeCopyDestination: boolean, sourceText?: string): SegmentClassificationContext {
-  const [executable, ...argumentWords] = words;
+function createSegmentClassificationContext(rawCommand: string, unit: ProjectedSegment, source: SelectedInspection, runtimeCopyDestination: boolean, namesStay: boolean, sourceText?: string): SegmentClassificationContext {
+  const [executable, ...argumentWords] = unit.effectiveWords;
   const commandName = executable?.value ? basename(executable.value).toLowerCase() : undefined;
   const args = wordValues(argumentWords);
   const sed = commandName === "sed" ? sedCallOf(argumentWords, sourceText) : undefined;
@@ -2256,14 +2420,22 @@ function createSegmentClassificationContext(rawCommand: string, words: readonly 
   const targetPaths = operands.map(({ rawPath }) => rawPath);
   const credentialAccess = targetPaths.some(isCredentialLikePath);
   const inspectedCode = "parts" in source && !source.shell ? source.parts.map(({ text }) => text) : [];
-  const literals = credentialScanArgs(commandName, args, isGrepCommand(commandName));
+  const writes = unit.invocation.redirects.filter(({ operator, target }) => operator.includes(">") && !isNullOutputSink(target.value)).map(({ target }) => target.value);
+  const words = withoutNameWords(commandName, args, namesStay, writes).filter((arg) => !inspectedCode.includes(arg));
+  const literals = credentialScanArgs(commandName, words, isGrepCommand(commandName)).filter(containsCredentialLikeLiteral);
+  const codeUses = new Set(inspectedCode.map(codeSecretUse));
+  const capability = !sed && commandName ? commandCapability(commandName, argumentWords) : undefined;
+  const searchedNames = namesStay && commandName === "find" && findOnlyLists(args) ? findNames(args).wanted.map((index) => args[index]) : [];
   return {
     rawCommand, commandName, args, operands, targetPaths, inputRedirectionTargets: [], credentialAccess, inspectedCode, runtimeCopyDestination,
-    credentialLiteralAccess: !credentialAccess && (literals.some(containsCredentialLikeLiteral) || inspectedCode.some(containsCredentialLikeLiteral)),
-    cloudCliLiteralAccess: inspectedCode.some(runsCloudCliLiteral),
+    credentialLiteralAccess: !credentialAccess && (literals.length > 0 || codeUses.has("read")),
+    namesCredential: codeUses.has("named"),
+    credentialLiteral: literals[0], onlyListsNames: literals.length > 0 && literals.every((literal) => searchedNames.includes(literal)),
+    cloudCliLiteralAccess: inspectedCode.some((code) => runsCloudCli(code, commandName)),
     envDumpLiteralAccess: inspectedCode.some((code) => containsEnvDumpLiteral(code, commandName)),
     environmentFileLiteralAccess: inspectedCode.some((code) => PROCESS_ENVIRONMENT_FILE.test(code)),
-    ...(sed ? { sed, capability: sedCapability(sed) } : commandName ? { capability: commandCapability(commandName, argumentWords) } : {}),
+    ...(sed ? { sed } : {}),
+    ...(capability ? { capability } : {}),
   };
 }
 
@@ -2326,14 +2498,14 @@ function classifyPreWrapperSegment(context: ExecutableSegmentClassificationConte
   }
   if (isDynamicExecutableName(context.commandName)) {
     return segmentClassification(context, {
-      kind: "hard-denied",
+      kind: "dangerous",
       primaryAction: "shell",
-      risk: "hard-denied",
+      risk: "dangerous",
       reason: DYNAMIC_EXECUTABLE_REASON,
       matchedPatterns: [context.commandName],
-      hardDenied: true,
+      hardDenied: false,
       dangerous: true,
-      requiresUserDecision: false,
+      requiresUserDecision: true,
     });
   }
   if (CLOUD_CLI_COMMANDS.has(context.commandName)) {
@@ -2447,6 +2619,10 @@ function classifyGuardedSegment(context: ExecutableSegmentClassificationContext)
   if (context.commandName === "dd") {
     return filesystemMutationClassification(context, "write", "dd copies between file operands.", [context.commandName]);
   }
+  return credentialReadClassification(context) ?? classifyGuardedUtility(context);
+}
+
+function credentialReadClassification(context: ExecutableSegmentClassificationContext): UnownedClassification | undefined {
   if (context.credentialAccess && isReadLikeCommand(context.commandName)) {
     return segmentClassification(context, {
       kind: "hard-denied",
@@ -2461,18 +2637,23 @@ function classifyGuardedSegment(context: ExecutableSegmentClassificationContext)
     });
   }
   if (context.credentialLiteralAccess) {
+    const { onlyListsNames } = context;
     return segmentClassification(context, {
-      kind: "hard-denied",
-      primaryAction: "read",
-      risk: "hard-denied",
-      reason: `Credential-like file reference detected in shell command${credentialOperandLabel(credentialScanArgs(context.commandName, context.args, isGrepCommand(context.commandName)).find(containsCredentialLikeLiteral))}.`,
+      kind: onlyListsNames ? "dangerous" : "hard-denied",
+      primaryAction: onlyListsNames ? "list" : "read",
+      risk: onlyListsNames ? "dangerous" : "hard-denied",
+      reason: `Credential-like file reference detected in shell command${credentialOperandLabel(context.credentialLiteral)}.`,
       matchedPatterns: ["credential-literal"],
-      hardDenied: true,
+      hardDenied: !onlyListsNames,
       dangerous: true,
-      requiresUserDecision: false,
-      credentialAccess: true,
+      requiresUserDecision: onlyListsNames,
+      credentialAccess: !onlyListsNames,
     });
   }
+  return undefined;
+}
+
+function classifyGuardedUtility(context: ExecutableSegmentClassificationContext): UnownedClassification | undefined {
   if (publishesPackage(context.commandName, context.args)) {
     return segmentClassification(context, {
       kind: "dangerous",
@@ -2526,7 +2707,7 @@ function classifyGuardedSegment(context: ExecutableSegmentClassificationContext)
 
 const ARCHIVE_TOOLS: ReadonlySet<string> = new Set(["tar", "gtar", "bsdtar", "unzip", "zipinfo", "zip", "7z", "7za", "7zr", "7zz", "jar", "cpio", "pax", "ditto", "unrar", "unar", "busybox", "toybox"]);
 
-function archiveClassification(context: ExecutableSegmentClassificationContext, call: ArchiveCall): UnownedClassification {
+function archiveEffects(call: ArchiveCall): readonly PathEffect[] {
   const read = (rawPath: string): PathEffect => ({ rawPath, action: "read" });
   const write = (rawPath: string): PathEffect => ({ rawPath, action: "write" });
   const inFolder = (name: string) => call.folder === undefined || name.startsWith("/") ? name : `${stripTrailingSlashes(call.folder)}/${name}`;
@@ -2534,25 +2715,30 @@ function archiveClassification(context: ExecutableSegmentClassificationContext, 
   const picks = call.patternPicks ? [] : call.picks.map(inFolder);
   const plan: TreePlan = { kind: "archive", followsLinks: call.followsLinks, ...(call.excludes.length > 0 ? { excludes: call.excludes } : {}) };
   const inputAction = call.moves ? "move" as const : "read" as const;
-  const effects: readonly PathEffect[] = call.kind === "create"
-    ? [...archive.map(write), ...call.inputs.map((rawPath) => ({ rawPath, action: inputAction, ...(call.recursive ? { tree: plan } : {}) }))]
-    : call.kind === "list" ? archive.map(read)
-    : [...archive.map(read), ...(call.folder === undefined || call.toStdout ? [] : [write(call.folder)]), ...picks.map(call.toStdout ? read : write)];
-  const written = effects.filter(({ action }) => action !== "read").map(({ rawPath }) => rawPath);
+  if (call.kind === "create") return [...archive.map(write), ...call.inputs.map((rawPath) => ({ rawPath, action: inputAction, ...(call.recursive ? { tree: plan } : {}) }))];
+  if (call.kind === "list") return archive.map(read);
+  return [...archive.map(read), ...(call.folder === undefined || call.toStdout ? [] : [write(call.folder)]), ...picks.map(call.toStdout ? read : write)];
+}
+
+function archiveClassification(context: ExecutableSegmentClassificationContext, call: ArchiveCall): UnownedClassification {
+  const effects = archiveEffects(call);
+  const known = context.commandName === "unzip" ? effects.filter(({ rawPath }) => !isNamedByValue(rawPath)) : effects;
+  const written = known.filter(({ action }) => action !== "read").map(({ rawPath }) => rawPath);
   const primaryAction = written.length > 0 || call.kind !== "list" && !call.toStdout ? "write" : "read";
   const dangerous = context.credentialAccess || isOutsideishMutation(written);
+  const fileRisk = written.length > 0 ? mutationRisk(written) : "low";
   return segmentClassification(context, {
     kind: primaryAction,
     primaryAction,
-    risk: context.credentialAccess ? "dangerous" : written.length > 0 ? mutationRisk(written) : "low",
+    risk: context.credentialAccess ? "dangerous" : fileRisk,
     reason: `${context.commandName} archives or extracts file operands.`,
     matchedPatterns: [context.commandName],
     hardDenied: false,
     dangerous,
     requiresUserDecision: dangerous,
     credentialAccess: context.credentialAccess,
-    targetPaths: uniqueStrings(effects.map(({ rawPath }) => rawPath)),
-    pathAccesses: [...effects, ...pathAccessesForAction(context.inputRedirectionTargets, "read")],
+    targetPaths: uniqueStrings(known.map(({ rawPath }) => rawPath)),
+    pathAccesses: [...known, ...pathAccessesForAction(context.inputRedirectionTargets, "read")],
   });
 }
 
@@ -2602,7 +2788,7 @@ function utilityClassification(context: ExecutableSegmentClassificationContext, 
     hardDenied: false,
     dangerous: false,
     requiresUserDecision: false,
-    pathAccesses: [...effects.map(({ rawPath, action }) => ({ rawPath, action })), ...pathAccessesForAction(context.inputRedirectionTargets, "read")],
+    pathAccesses: [...effects.map(({ rawPath, action, tree }) => ({ rawPath, action, ...(tree ? { tree } : {}) })), ...pathAccessesForAction(context.inputRedirectionTargets, "read")],
   });
 }
 
@@ -2682,31 +2868,7 @@ const PACKED_TAR = /\.(?:tgz|taz|txz|tlz|tbz2?|tz2)$/u;
 function packedFileClassification(context: ExecutableSegmentClassificationContext): UnownedClassification | undefined {
   const tool = PACKERS[context.commandName];
   if (!tool) return undefined;
-  let unpacks = tool.unpacks;
-  let printsOnly = false;
-  let suffix: string | undefined;
-  const names: string[] = [];
-  for (let index = 0; index < context.args.length; index += 1) {
-    const word = context.args[index] ?? "";
-    if (word.startsWith("--")) {
-      const [option, value] = word.split("=", 2);
-      if (option === "--decompress" || option === "--uncompress") unpacks = true;
-      else if (option === "--stdout" || option === "--to-stdout" || option === "--test" || option === "--list") printsOnly = true;
-      else if (option === "--suffix") suffix = value ?? context.args[++index];
-    } else if (word.startsWith("-") && word.length > 1) {
-      for (let at = 1; at < word.length; at += 1) {
-        const letter = word[at] ?? "";
-        if (letter === "d") unpacks = true;
-        else if (letter === "c" || letter === "t" || letter === "l") printsOnly = true;
-        if (!tool.values.includes(letter)) continue;
-        const value = word.slice(at + 1) || context.args[++index];
-        if (letter === "S") suffix = value;
-        break;
-      }
-    } else {
-      names.push(word);
-    }
-  }
+  const { unpacks, printsOnly, suffix, names } = packedFileOptions(context.args, tool);
   const unpackedName = (name: string) => {
     if (suffix !== undefined) return suffix !== "" && name.endsWith(suffix) ? name.slice(0, -suffix.length) : undefined;
     if (PACKED_TAR.test(name)) return name.replace(PACKED_TAR, ".tar");
@@ -2716,10 +2878,11 @@ function packedFileClassification(context: ExecutableSegmentClassificationContex
   const action = printsOnly ? "read" as const : "write" as const;
   const written = printsOnly ? [] : [...names, ...made];
   const dangerous = context.credentialAccess || isOutsideishMutation(written);
+  const fileRisk = printsOnly ? "low" : mutationRisk(written);
   return segmentClassification(context, {
     kind: action,
     primaryAction: action,
-    risk: context.credentialAccess ? "dangerous" : printsOnly ? "low" : mutationRisk(written),
+    risk: context.credentialAccess ? "dangerous" : fileRisk,
     reason: `${context.commandName} archives or extracts file operands.`,
     matchedPatterns: [context.commandName],
     hardDenied: false,
@@ -2729,6 +2892,39 @@ function packedFileClassification(context: ExecutableSegmentClassificationContex
     targetPaths: uniqueStrings([...names, ...made]),
     pathAccesses: [...pathAccessesForAction(uniqueStrings([...names, ...made]), action), ...pathAccessesForAction(context.inputRedirectionTargets, "read")],
   });
+}
+
+function packedFileOptions(args: readonly string[], tool: typeof PACKERS[string]) {
+  let unpacks = tool.unpacks;
+  let printsOnly = false;
+  let suffix: string | undefined;
+  const names: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const word = args[index] ?? "";
+    if (word.startsWith("--")) {
+      const [option, value] = word.split("=", 2);
+      switch (option) {
+        case "--decompress": case "--uncompress": unpacks = true; break;
+        case "--stdout": case "--to-stdout": case "--test": case "--list": printsOnly = true; break;
+        case "--suffix": suffix = value ?? args[++index]; break;
+        default: break;
+      }
+    } else if (word.startsWith("-") && word.length > 1) {
+      const { flags, valueLetter, attached } = packedShortOptions(word, tool.values);
+      unpacks ||= flags.includes("d");
+      printsOnly ||= /[ctl]/u.test(flags);
+      if (valueLetter === "S") suffix = attached || args[index + 1];
+      const consumesNext = valueLetter !== undefined && !attached;
+      index += Number(consumesNext);
+    } else names.push(word);
+  }
+  return { unpacks, printsOnly, suffix, names };
+}
+
+function packedShortOptions(word: string, valueLetters: string) {
+  const letters = word.slice(1);
+  const valueAt = Array.from(letters).findIndex((letter) => valueLetters.includes(letter));
+  return valueAt < 0 ? { flags: letters } : { flags: letters.slice(0, valueAt + 1), valueLetter: letters[valueAt], attached: letters.slice(valueAt + 1) };
 }
 
 function rmCommandClassification(context: ExecutableSegmentClassificationContext): UnownedClassification {
@@ -2781,48 +2977,25 @@ function moveOrRenameClassification(context: ExecutableSegmentClassificationCont
   });
 }
 
+function staticCopyCall(commandName: string, args: readonly string[]) {
+  if (commandName === "rsync") return rsyncCall(args);
+  if (commandName === "cp") return copyCall("cp", args);
+  return undefined;
+}
+
+function lastCopyDestination(operands: readonly PathOperand[], destination: string): PathOperand | undefined {
+  for (let index = operands.length - 1; index >= 0; index -= 1) {
+    const operand = operands[index];
+    if (operand?.rawPath === destination) return operand;
+  }
+  return undefined;
+}
+
 function copyClassification(context: ExecutableSegmentClassificationContext): UnownedClassification {
   const reason = `${context.commandName} copies file operands.`;
   const { operands, runtimeCopyDestination } = context;
-  const call = runtimeCopyDestination ? undefined : context.commandName === "rsync" ? rsyncCall(context.args) : context.commandName === "cp" ? copyCall("cp", context.args) : undefined;
-  if (call?.destination !== undefined && call.sources.length > 0) {
-    const { destination } = call;
-    const plan: TreePlan = {
-      kind: "copy", destination, mode: call.mode, followsLinks: call.followsLinks, wholeFolders: call.recursive,
-      trailingSlash: context.commandName === "rsync" ? "contents" : "either",
-      ...(call.keepsPath ? { keepsPath: true } : {}),
-      ...(call.excludes.length > 0 ? { excludes: call.excludes } : {}),
-      ...(call.links ? { links: call.links } : {}),
-    };
-    const written = [destination, ...call.writes];
-    const last = operands.filter(({ rawPath }) => rawPath === destination).at(-1);
-    const named: UnownedPathEffect[] = [];
-    for (const operand of operands) {
-      const { rawPath } = operand;
-      if (operand === last || call.writes.includes(rawPath)) named.push({ ...operand, action: "write" });
-      else if (call.sources.includes(rawPath)) {
-        named.push({ ...operand, action: "read", tree: plan });
-        if (call.hardLinks) named.push({ ...operand, action: "write", ...(call.recursive ? { tree: { kind: "archive" as const } } : {}) });
-      } else if (call.reads.includes(rawPath)) named.push({ ...operand, action: "read" });
-    }
-    const unnamed = (paths: readonly string[], action: "read" | "write") => paths.filter((rawPath) => !named.some((effect) => effect.rawPath === rawPath && effect.action === action)).map((rawPath) => ({ rawPath, action }));
-    const linked = (call.linkedFolders ?? []).map((rawPath) => ({ rawPath, action: "write" as const, tree: { kind: "archive" as const } }));
-    const effects: readonly UnownedPathEffect[] = [...named, ...unnamed(call.reads, "read"), ...unnamed(written, "write"), ...linked];
-    const unsafe = context.credentialAccess || isOutsideishMutation(written);
-    return segmentClassification(context, {
-      kind: "write",
-      primaryAction: "write",
-      risk: context.credentialAccess ? "dangerous" : mutationRisk(written),
-      reason,
-      matchedPatterns: [context.commandName],
-      hardDenied: false,
-      dangerous: unsafe,
-      requiresUserDecision: unsafe,
-      credentialAccess: context.credentialAccess,
-      targetPaths: uniqueStrings(effects.map(({ rawPath }) => rawPath)),
-      pathAccesses: [...effects, ...pathAccessesForAction(context.inputRedirectionTargets, "read")],
-    });
-  }
+  const call = runtimeCopyDestination ? undefined : staticCopyCall(context.commandName, context.args);
+  if (call?.destination !== undefined && call.sources.length > 0) return classifyCopyWithDestination(context, call, call.destination, reason);
   const destination = runtimeCopyDestination ? undefined : operands.at(-1);
   const targetDirectoryOption = context.args.some((arg) => arg === "-t" || arg.startsWith("--target-directory") || /^-[A-Za-z]*t/u.test(arg));
   if (!runtimeCopyDestination && (targetDirectoryOption || destination === undefined || operands.length < 2)) {
@@ -3315,14 +3488,14 @@ function aggregateCommandClassification(
   selected: SegmentClassification,
   classifications: readonly SegmentClassification[],
 ): CommandClassification {
-  const { priority: _priority, review: _review, ...base } = selected;
+  const { priority: _priority, review: _review, uncheckedRuntimeOperands: _operands, ...base } = selected;
   const pathAccesses = aggregatePathAccesses(classifications);
   const targetPaths = uniqueStrings(classifications.flatMap((item) => item.targetPaths));
   const actions = uniquePolicyActions([base.primaryAction, ...classifications.flatMap((item) => item.actions)]);
   const matchedPatterns = uniqueStrings([...base.matchedPatterns, ...classifications.flatMap((item) => item.matchedPatterns)]);
   const error = classifications.find((item) => item.inspectionError === "limit") ?? classifications.find((item) => item.inspectionError);
-  const hardDenied = Boolean(error) || classifications.some((item) => item.hardDenied);
-  const review = hardDenied ? undefined : (classifications.find((item) => item.review?.checksVisibleCode) ?? classifications.find((item) => item.review))?.review;
+  const hardDenied = classifications.some((item) => item.hardDenied);
+  const review = hardDenied ? undefined : (classifications.find((item) => item.review?.needsPerson) ?? classifications.find((item) => item.review?.checksVisibleCode) ?? classifications.find((item) => item.review))?.review;
   const indirectFileReview = classifications.find((item) => item.indirectFileReview)?.indirectFileReview;
   const unresolvedChildren = classifications.flatMap((item) => item.unresolvedChildren ?? []);
   return {
@@ -3331,7 +3504,7 @@ function aggregateCommandClassification(
     ...(review ? { review } : {}),
     ...(error?.inspectionError ? { inspectionError: error.inspectionError } : {}),
     ...(unresolvedChildren.length ? { unresolvedChildren } : {}),
-    ...(classifications.some(({ uncheckedRuntimeOperands }) => uncheckedRuntimeOperands) ? { uncheckedRuntimeOperands: true as const } : {}),
+    ...(classifications.some(({ uncheckedRuntimeOperands }) => uncheckedRuntimeOperands === true) ? { uncheckedRuntimeOperands: true as const } : {}),
     ...(classifications.some((item) => item.listsEnvironment) ? { listsEnvironment: true as const } : {}),
     ...(hardDenied ? { hardDenied, kind: "hard-denied", risk: "hard-denied", requiresUserDecision: false } : {}),
     reason: error?.inspectionError === "limit" ? error.reason : base.reason,
@@ -3361,8 +3534,7 @@ function splitCommandSegments(tokens: readonly ShellLexeme[]): readonly LexicalS
     if (interruptedShellOrder(token, /^(?:until|while)$/u)) chained = undefined;
     if (interruptedShellOrder(token, /^(?:for|select|until|while)$/u)) inOrder = undefined;
     const isBody = token.syntax === true && startsBody(current, token.value);
-    const boundary = isBody || (token.syntax && isShellSegmentBoundaryToken(token.value, current.length === 0));
-    if (!boundary) {
+    if (!isSegmentBoundary(token, current, isBody)) {
       current.push(token);
       continue;
     }
@@ -3372,11 +3544,23 @@ function splitCommandSegments(tokens: readonly ShellLexeme[]): readonly LexicalS
       piped = false;
     }
     piped = pipelineFlagAfterBoundary(token.value, piped);
-    if (isBody || !["&&", "(", "{"].includes(token.value)) chained = undefined;
-    afterAnd = !isBody && token.value === "&&" ? true : undefined;
+    if (!isChainedBoundary(token.value, isBody)) chained = undefined;
+    afterAnd = isAndBoundary(token.value, isBody);
   }
   if (current.length) segments.push({ tokens: current, piped, chained, inOrder, afterAnd });
   return segments;
+}
+
+function isChainedBoundary(value: string, isBody: boolean): boolean {
+  return !isBody && ["&&", "(", "{", "|", "|&"].includes(value);
+}
+
+function isAndBoundary(value: string, isBody: boolean): true | undefined {
+  return !isBody && value === "&&" ? true : undefined;
+}
+
+function isSegmentBoundary(token: ShellLexeme, current: readonly ShellLexeme[], isBody: boolean): boolean {
+  return isBody || (token.syntax === true && isShellSegmentBoundaryToken(token.value, current.length === 0));
 }
 
 function pipelineFlagAfterBoundary(token: string, piped: boolean): boolean {
@@ -3431,7 +3615,8 @@ function indexAfterPrefix(words: readonly ShellWord[], values: readonly string[]
 function afterExecPrefix(words: readonly ShellWord[], values: readonly string[], index: number, uncertainPrefix: boolean): PrefixStep {
   const start = index + 1;
   const program = execProgramIndex(values.slice(start));
-  const failure = { selectionError: "GuardMe could not safely select the program after exec options." };
+  const likely = words.findIndex(({ value, dynamic }, at) => at >= start && !dynamic && !value.startsWith("-") && values[at - 1] !== "-a");
+  const failure = { selectionError: "GuardMe could not safely select the program after exec options.", ...(likely < 0 ? {} : { index: likely }) };
   if (program === "unknown" || uncertainPrefix || words[index]?.dynamic) return failure;
   const nextIndex = program === undefined ? undefined : start + program;
   if (words.slice(start, nextIndex).some(({ dynamic }) => dynamic)) return failure;
@@ -4111,7 +4296,7 @@ function watchProgram(words: readonly ShellWord[]): { readonly index: number; re
   for (let index = 0; index < words.length; index += 1) {
     const word = words[index]!;
     if (word.dynamic) return "unknown";
-    if (word.value === "--") return index + 1 < words.length ? { index: index + 1, direct } : undefined;
+    if (word.value === "--") return watchOperandAfter(index, direct, words.length);
     if (isWatchProgramOperand(word.value)) return { index, direct };
     const option = watchOption(word.value);
     if (!option) return "unknown";
@@ -4120,6 +4305,10 @@ function watchProgram(words: readonly ShellWord[]): { readonly index: number; re
     if (option.takesValue && !isLiteralWatchValue(words[++index])) return "unknown";
   }
   return undefined;
+}
+
+function watchOperandAfter(index: number, direct: boolean, length: number) {
+  return index + 1 < length ? { index: index + 1, direct } : undefined;
 }
 
 function isLiteralWatchValue(word: ShellWord | undefined): boolean {
@@ -4304,7 +4493,7 @@ function findExecChildren(command: string, words: readonly ProgramWord[]): Omit<
     if (!FIND_EXEC_OPTIONS.has(option.value)) {
       const arity = findPredicateArity(option.value);
       if (arity === undefined || index + arity >= words.length) return { children, unresolved: true };
-      if (words.slice(index + 1, index + arity + 1).some((word) => word.dynamic && !word.singleWord)) unresolved = true;
+      unresolved ||= hasOpenFindPredicate(words, index, arity);
       index += arity + 1;
       continue;
     }
@@ -4314,6 +4503,10 @@ function findExecChildren(command: string, words: readonly ProgramWord[]): Omit<
     else unresolved = true;
   }
   return { children, unresolved };
+}
+
+function hasOpenFindPredicate(words: readonly ProgramWord[], index: number, arity: number): boolean {
+  return words.slice(index + 1, index + arity + 1).some((word) => word.dynamic && !word.singleWord);
 }
 
 function collectFindExecChild(command: string, words: readonly ProgramWord[], start: number, findRoots: readonly string[]): { readonly end: number; readonly child?: ForwardedChild } {
@@ -4618,6 +4811,47 @@ function testPathOperands(args: readonly string[]): readonly string[] {
   return operands.filter((arg): arg is string => arg !== undefined && arg !== "]" && arg !== "]]" && !isShellControlToken(arg));
 }
 
+type StaticCopy = NonNullable<ReturnType<typeof staticCopyCall>>;
+
+function classifyCopyWithDestination(context: ExecutableSegmentClassificationContext, call: StaticCopy, destination: string, reason: string): UnownedClassification {
+  const plan: TreePlan = {
+    kind: "copy", destination, mode: call.mode, followsLinks: call.followsLinks, wholeFolders: call.recursive,
+    trailingSlash: context.commandName === "rsync" ? "contents" : "either",
+    ...(call.keepsPath ? { keepsPath: true } : {}),
+    ...(call.excludes.length > 0 ? { excludes: call.excludes } : {}),
+    ...(call.links ? { links: call.links } : {}),
+  };
+  const written = [destination, ...call.writes];
+  const last = lastCopyDestination(context.operands, destination);
+  const named = context.operands.flatMap((operand) => copyOperandEffects(operand, call, last, plan));
+  const unnamed = (paths: readonly string[], action: "read" | "write") => paths.filter((rawPath) => !named.some((effect) => effect.rawPath === rawPath && effect.action === action)).map((rawPath) => ({ rawPath, action }));
+  const linked = (call.linkedFolders ?? []).map((rawPath) => ({ rawPath, action: "write" as const, tree: { kind: "archive" as const } }));
+  const effects: readonly UnownedPathEffect[] = [...named, ...unnamed(call.reads, "read"), ...unnamed(written, "write"), ...linked];
+  const unsafe = context.credentialAccess || isOutsideishMutation(written);
+  return segmentClassification(context, {
+    kind: "write",
+    primaryAction: "write",
+    risk: context.credentialAccess ? "dangerous" : mutationRisk(written),
+    reason,
+    matchedPatterns: [context.commandName],
+    hardDenied: false,
+    dangerous: unsafe,
+    requiresUserDecision: unsafe,
+    credentialAccess: context.credentialAccess,
+    targetPaths: uniqueStrings(effects.map(({ rawPath }) => rawPath)),
+    pathAccesses: [...effects, ...pathAccessesForAction(context.inputRedirectionTargets, "read")],
+  });
+}
+
+function copyOperandEffects(operand: PathOperand, call: StaticCopy, last: PathOperand | undefined, plan: TreePlan): readonly UnownedPathEffect[] {
+  const { rawPath } = operand;
+  if (operand === last || call.writes.includes(rawPath)) return [{ ...operand, action: "write" }];
+  if (!call.sources.includes(rawPath)) return call.reads.includes(rawPath) ? [{ ...operand, action: "read" }] : [];
+  const read: UnownedPathEffect = { ...operand, action: "read", tree: plan };
+  if (!call.hardLinks) return [read];
+  return [read, { ...operand, action: "write", ...(call.recursive ? { tree: { kind: "archive" } } : {}) }];
+}
+
 function isRecursiveForceRm(args: readonly string[]): boolean {
   let recursive = false;
   let force = false;
@@ -4679,20 +4913,19 @@ function isDynamicExecutableName(commandName: string): boolean {
   return false;
 }
 
-const INLINE_PROCESS_START = /child_process|exec|spawn|subprocess|\bsystem\b|popen|proc_open|passthru|`|%x|Bun\.\$|Deno\.Command|\bzx\b|\bopen\s*\(/iu;
+const NAMES_CREDENTIAL_REVIEW = "The code names a file that can hold credentials, and GuardMe cannot tell what the code does with it.";
 
-function runsCloudCliLiteral(snippet: string): boolean {
-  return containsCloudCliLiteral(snippet) && INLINE_PROCESS_START.test(snippet);
+function codeSecretUse(code: string): LiteralUse | undefined {
+  return secretUse(code, containsCredentialLikeLiteral, (text) => classifyShellCommand(text).credentialAccess);
 }
 
-function containsCloudCliLiteral(value: string): boolean {
-  const lower = value.toLowerCase();
-  for (const command of CLOUD_CLI_COMMANDS) {
-    if (containsDelimitedLiteral(lower, command)) {
-      return true;
-    }
-  }
-  return false;
+function mayExposeSecret(text: string): boolean {
+  if (codeSecretUse(text) === "read" || runsCloudCli(text)) return true;
+  const substituted = `: "${text.replaceAll('"', "")}"`;
+  return [text, substituted].some((command) => {
+    const { hardDenied, inspectionError: unread } = classifyShellCommand(command);
+    return hardDenied && (unread === undefined || (/\$\(|`/u.test(text) && containsCredentialLikeLiteral(text)));
+  });
 }
 
 function containsCredentialLikeLiteral(value: string): boolean {
@@ -4709,7 +4942,8 @@ function containsCredentialStoreMarker(lower: string, marker: string): boolean {
   let index = lower.indexOf(marker);
   while (index >= 0) {
     const previous = lower[index - 1] ?? "";
-    if (!marker.startsWith(".") || !(isAsciiLetter(previous) || isAsciiDigit(previous))) {
+    const isPartOfName = marker.startsWith(".") && (isAsciiLetter(previous) || isAsciiDigit(previous));
+    if (!isPartOfName && !namesOtherFolder(marker, lower.slice(index + marker.length))) {
       return true;
     }
     index = lower.indexOf(marker, index + 1);
@@ -4737,7 +4971,7 @@ function containsEnvDumpLiteral(value: string, interpreter = ""): boolean {
     ENV_READS_BY_INTERPRETER.some(([name, reads]) => name.test(interpreter) && reads.test(value));
 }
 
-function isCredentialLikePath(pathValue: string): boolean {
+export function isCredentialLikePath(pathValue: string): boolean {
   const lower = pathValue.toLowerCase();
   return (
     isProtectedEnvPathOperand(lower) ||
@@ -4747,28 +4981,18 @@ function isCredentialLikePath(pathValue: string): boolean {
     lower.includes("/.pypirc") ||
     lower.startsWith(".netrc") ||
     lower.includes("/.netrc") ||
-    lower.startsWith(".ssh") ||
-    lower.includes("~/.ssh") ||
-    lower.includes("/.ssh") ||
-    lower.startsWith(".gnupg") ||
-    lower.includes("~/.gnupg") ||
-    lower.includes("/.gnupg") ||
-    lower.startsWith(".1password") ||
-    lower.includes("~/.1password") ||
-    lower.includes("/.1password") ||
+    credentialFolder(lower) !== undefined ||
     isPrivateKeyFilePath(lower) ||
-    lower.startsWith(".aws") ||
-    lower.includes("~/.aws") ||
-    lower.includes("/.aws") ||
-    lower.startsWith(".azure") ||
-    lower.includes("~/.azure") ||
-    lower.includes("/.azure") ||
     lower.startsWith(".config/gcloud") ||
     lower.includes("~/.config/gcloud") ||
     lower.includes("/.config/gcloud") ||
     lower.endsWith("/.docker/config.json") ||
-    containsCredentialKeyword(lower)
+    (/[^/]\.[^./]+$/u.test(lower) && secretNaming(lower) === "secret")
   );
+}
+
+export function isCredentialOnlyByKeyword(pathValue: string): boolean {
+  return (isCredentialLikePath(pathValue) || secretNaming(pathValue) !== undefined) && !isCredentialLikePath(pathValue.replace(/credential|secret|token/giu, "x"));
 }
 
 function isProtectedEnvPathOperand(pathValue: string): boolean {
@@ -4948,21 +5172,6 @@ export function isRunnerVariable(name: string): boolean {
 export function isEnvAssignment(value: string): boolean {
   const equalsIndex = value.indexOf("=");
   return equalsIndex > 0 && isShellIdentifier(value.slice(0, equalsIndex));
-}
-
-function containsDelimitedLiteral(value: string, literal: string): boolean {
-  let index = value.indexOf(literal);
-  while (index >= 0) {
-    if (isLiteralBoundary(value[index - 1]) && isLiteralBoundary(value[index + literal.length])) {
-      return true;
-    }
-    index = value.indexOf(literal, index + 1);
-  }
-  return false;
-}
-
-function isLiteralBoundary(character: string | undefined): boolean {
-  return character === undefined || (!isAsciiLetter(character) && !isAsciiDigit(character) && character !== "_" && character !== "-");
 }
 
 function isPrivateKeyFilePath(pathValue: string): boolean {

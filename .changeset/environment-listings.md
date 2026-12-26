@@ -1,5 +1,5 @@
 ---
-"@senad-d/guardme": patch
+"@senad-d/guardme": minor
 ---
 
 A listing of the environment runs, and GuardMe hides every value in its result that could be a secret.
@@ -9,7 +9,7 @@ Before, `env` and `printenv` were refused, also `printenv HOME`. Inline code tha
 Now these calls run:
 
 - `env`, `printenv`, `export -p`, a bare `set`, `declare -p`, `declare -x` and `typeset`.
-- A program that reads the environment: a jq filter with `env` or `$ENV`, an awk program with `ENVIRON`, `npm run env`, `yarn env`, inline code with `process.env`, `os.environ`, `os.getenv`, Ruby `ENV` or PHP `getenv()`, and a script file that prints the whole environment.
+- A program that reads the environment: a jq filter with `env` or `$ENV`, an awk program with `ENVIRON`, `envsubst`, `docker compose config --environment`, `npm run env`, `yarn env`, inline code with `process.env`, `os.environ`, `os.getenv`, Ruby `ENV` or PHP `getenv()`, and a script file that prints the whole environment.
 - Each of these inside another command: `bash -c 'env | sort'`, `echo "$(env)"`, `git rebase --exec env HEAD~1`.
 
 GuardMe marks such a call. In its result every value of the environment is replaced with `[hidden by GuardMe: $NAME]`, also the value of a variable with a plain name. A value stays visible only when it cannot be a secret:
@@ -34,4 +34,4 @@ Costs and limits:
 - A secret shorter than 8 characters stays visible.
 - A value that a command changes before it prints it (reversed, as hex) is not found, as before.
 
-Changed for existing commands: all 79 recorded commands that stopped for a listing now run, and each one is marked as a listing. No recorded command that ran before stops.
+Changed for existing commands: all 79 recorded commands that stopped for a listing now run, and each one is marked as a listing. `envsubst` and awk with `ENVIRON` ran before. Now the values in their result are hidden.

@@ -66,7 +66,11 @@ test("built-in default policy includes approved hard-protection sections", () =>
   assert.ok(defaults.dangerousCommands.some((rule) => rule.pattern === "git * core.hooksPath*"));
   assert.ok(defaults.dangerousCommands.some((rule) => rule.pattern === "npm pkg set*"));
   assert.ok(defaults.zeroAccessPaths.some((rule) => rule.pattern === "~/.pi/agent/auth.json"));
-  assert.ok(defaults.readOnlyPaths.some((rule) => rule.pattern === "**/.pi/**"));
+  for (const name of ["guardme*", "settings.json", "mcp.json", "SYSTEM.md", "APPEND_SYSTEM.md", "agent/**", "agents/**", "extensions/**", "skills/**", "prompts/**", "themes/**", "npm/**", "git/**"]) {
+    assert.deepEqual(defaults.readOnlyPaths.find((rule) => rule.pattern === `**/.pi/${name}`)?.actions, ["read", "list"], name);
+  }
+  assert.ok(!defaults.readOnlyPaths.some((rule) => rule.pattern === "**/.pi/**"));
+  assert.ok(defaults.noDeletePaths.some((rule) => rule.pattern === "**/.pi"));
   assert.ok(!defaults.readOnlyPaths.some((rule) => rule.pattern === "**.pi/**"));
   assert.ok(!defaults.allowCommands.some((rule) => rule.pattern === "if *"));
   assert.ok(defaults.protectedCredentialPaths.some((rule) => rule.pattern === "~/.aws/**"));

@@ -8,6 +8,8 @@ import {
   quoteCommandToken,
   type ProgramSource,
 } from "./commands.ts";
+import { isBelowUnknownFolder, secretUseAt } from "./code-words.ts";
+import { prepareShellHeredocs, type HeredocInput } from "./heredocs.ts";
 import type { ExtractedScriptCommand } from "./script-content.ts";
 import { collapseByCharacter } from "./text-utils.ts";
 
@@ -20,7 +22,7 @@ export interface InterpreterScriptExecution {
   readonly language: ScriptLanguage;
 }
 
-export type ScriptFindingSeverity = "hard" | "dangerous";
+export type ScriptFindingSeverity = "hard" | "dangerous" | "unclear";
 
 export interface ScriptFinding {
   readonly severity: ScriptFindingSeverity;
@@ -37,6 +39,7 @@ export interface ScriptPathAccess {
   readonly action: ScriptPathAction;
   readonly line: number;
   readonly preview: string;
+  readonly onlyClearDangers?: true;
 }
 
 export interface InterpreterScriptAnalysis {
@@ -44,6 +47,7 @@ export interface InterpreterScriptAnalysis {
   readonly commands: readonly ExtractedScriptCommand[];
   readonly pathAccesses: readonly ScriptPathAccess[];
   readonly relativeAccesses: readonly ScriptPathAccess[];
+  readonly changesFolder?: true;
 }
 
 interface SourceLine {
@@ -55,6 +59,7 @@ interface CallMatch {
   readonly api: string;
   readonly argsStart: number;
   readonly parenthesized: boolean;
+  readonly onlyClearDangers?: true;
 }
 
 const INTERPRETER_LANGUAGES: Readonly<Record<string, ScriptLanguage>> = {
@@ -78,6 +83,7 @@ const INLINE_OPTIONS = new Set(["-e", "-E", "-p", "--eval", "--print", "-m", "-r
 const RUN_SUBCOMMANDS = new Set(["run", "exec", "x"]);
 const MULTI_FILE_FLAGS = new Set(["--test"]);
 const EXTENSION_REQUIRED_INTERPRETERS = new Set(["bun"]);
+export const COMPUTED_ARGUMENT = "$ARG";
 const MAX_CALL_ARGUMENT_CHARS = 4000;
 const STRING_LITERAL = /(["'`])((?:\\.|(?!\1)[^\\\n])*)\1/gu;
 
@@ -104,6 +110,19 @@ export function detectInlineInterpreterPrograms(command: string): readonly Inlin
     const language = INTERPRETER_LANGUAGES[interpreter] ?? INTERPRETER_LANGUAGES[interpreter.replace(/(?<=[a-z])[\d.]+$/u, "")];
     if (source.kind !== "inline" || !language) return [];
     return [{ segmentId: segment.segmentId, code: source.words.map(({ value }) => value).join("\n"), invocation: argv.map(quoteCommandToken).join(" "), language }];
+  });
+}
+
+export function detectHeredocPrograms(command: string): readonly InlineInterpreterProgram[] {
+  if (!command.includes("<<")) return [];
+  const documents: HeredocInput[] = [];
+  prepareShellHeredocs(command, (document) => documents.push(document));
+  return extractExecutableCommandSegments(command).flatMap(({ segmentId, argv, invocation, programSource }) => {
+    const interpreter = basename(argv[0] ?? "").toLowerCase();
+    const language = INTERPRETER_LANGUAGES[interpreter] ?? INTERPRETER_LANGUAGES[interpreter.replace(/(?<=[a-z])[\d.]+$/u, "")];
+    const document = documents.find(({ markerStart }) => invocation.redirects.some(({ target }) => target.start === markerStart));
+    if (programSource.kind !== "stdin" || !language || !document) return [];
+    return [{ segmentId, code: document.text, invocation: argv.map(quoteCommandToken).join(" "), language }];
   });
 }
 
@@ -185,40 +204,43 @@ export function analyzeInterpreterScript(content: string, language: ScriptLangua
   const lines = codeLines(content, language);
   const findings: ScriptFinding[] = [];
   const commands: ExtractedScriptCommand[] = [];
-  const pathAccesses: ScriptPathAccess[] = [];
-  const relativeAccesses: ScriptPathAccess[] = [];
   const subprocessContext = hasSubprocessContext(content, language);
   for (const [index, line] of lines.entries()) {
-    findings.push(...envDumpFindings(lines, index, language), ...credentialFindings(line));
-    pathAccesses.push(...literalPathAccesses(line, language));
-    relativeAccesses.push(...relativePathAccesses(line, language));
+    findings.push(...envDumpFindings(lines, index, language), ...credentialFindings(line, content));
   }
   for (const call of subprocessCalls(content, language, subprocessContext)) {
     const line = lineNumberAt(content, call.argsStart);
     const resolved = subprocessCommand(content, call, language);
-    if (resolved === undefined) {
-      findings.push(finding("dangerous", `Script runs a command GuardMe cannot read (${call.api} with a computed argument)`, line, lineText(content, line), call.api));
-      continue;
-    }
-    commands.push(extractedCommand(resolved, line, sourcePath));
+    if (resolved !== undefined) commands.push({ ...extractedCommand(resolved, line, sourcePath), ...(call.onlyClearDangers ? { onlyClearDangers: true } : {}) });
   }
   for (const backtick of backtickCommands(content, language)) {
     commands.push(extractedCommand(backtick.command, lineNumberAt(content, backtick.offset), sourcePath));
   }
   findings.push(...obfuscatedExecutionFindings(content, language));
-  return { findings, commands, pathAccesses, relativeAccesses };
+  const changesFolder = FOLDER_CHANGES.some((pattern) => pattern.test(withoutCommentLines(content, language)));
+  return { findings, commands, ...changedPaths(content, language), ...(changesFolder ? { changesFolder: true as const } : {}) };
 }
+
+const FOLDER_CHANGES = [
+  /\bf?chdir\b|\b(?:FileUtils|shell|shelljs|sh|zx)\.cd\b|(?<![\w.$])cd\s*\(/u,
+  /\bcwd["']?\s*:|[{,]\s*cwd\s*[,}]/u,
+  /\bcwd\s*=(?![=>])(?!\s*(?:process\.cwd|os\.getcwd|Dir\.pwd|getcwd)\b)/u,
+];
 
 const COMMENT_PREFIXES: Readonly<Record<ScriptLanguage, readonly string[]>> = {
   javascript: ["//", "*", "/*"], php: ["//", "#", "*", "/*"], python: ["#"], ruby: ["#"], perl: ["#"],
 };
 
+function isCommentLine(text: string, language: ScriptLanguage): boolean {
+  return COMMENT_PREFIXES[language].some((prefix) => text.trimStart().startsWith(prefix));
+}
+
 function codeLines(content: string, language: ScriptLanguage): readonly SourceLine[] {
-  const commentPrefixes = COMMENT_PREFIXES[language];
-  return content
-    .split("\n")
-    .map((text, index) => ({ text, number: index + 1 }))
-    .filter((line) => !commentPrefixes.some((prefix) => line.text.trimStart().startsWith(prefix)));
+  return content.split("\n").map((text, index) => ({ text, number: index + 1 })).filter(({ text }) => !isCommentLine(text, language));
+}
+
+function withoutCommentLines(content: string, language: ScriptLanguage): string {
+  return content.split("\n").map((text) => (isCommentLine(text, language) ? "" : text)).join("\n");
 }
 
 const ENV_DUMP_SINKS: Readonly<Record<ScriptLanguage, readonly RegExp[]>> = {
@@ -250,13 +272,16 @@ const ENUMERATION_SINK_WINDOW = 2;
 
 function envDumpFindings(lines: readonly SourceLine[], index: number, language: ScriptLanguage): readonly ScriptFinding[] {
   const line = lines[index]!;
-  if (stringLiterals(line.text).some((literal) => PROCESS_ENVIRONMENT_FILE.test(literal))) {
-    return [finding("hard", "Script reads the file of a process environment, which may contain secrets", line.number, line.text, "environment-file")];
+  const namesFile = stringLiterals(line.text).some((literal) => PROCESS_ENVIRONMENT_FILE.test(literal));
+  if (namesFile && readsFile(line.text)) {
+    return [readsInCode(line.text)
+      ? finding("hard", "Script reads the file of a process environment, which may contain secrets", line.number, line.text, "environment-file")
+      : finding("unclear", NAMES_SECRET_FILE, line.number, line.text, "names-secret")];
   }
   const direct = ENV_DUMP_SINKS[language].some((pattern) => pattern.test(line.text.trimEnd()));
   const enumerated = ENV_ENUMERATIONS[language].some((pattern) => pattern.test(line.text))
     && lines.slice(index, index + ENUMERATION_SINK_WINDOW + 1).some((candidate) => OUTPUT_SINKS.test(candidate.text));
-  return direct || enumerated ? [finding("hard", "Script lists the process environment", line.number, line.text, "env-dump")] : [];
+  return namesFile || direct || enumerated ? [finding("hard", "Script lists the process environment", line.number, line.text, "env-dump")] : [];
 }
 
 const FILE_READ_MARKERS = [
@@ -264,116 +289,204 @@ const FILE_READ_MARKERS = [
   /config\(\s*\{\s*path|File\.read|IO\.read|File\.open|file_get_contents|fopen|parse_ini_file|copyFile|cpSync|shutil\.copy/u,
 ];
 
-function credentialFindings(line: SourceLine): readonly ScriptFinding[] {
-  const literals = stringLiterals(line.text);
-  const reads = FILE_READ_MARKERS.some((pattern) => pattern.test(line.text));
-  const anchored = literals.some((literal) => containsCredentialStoreLiteral(literal) && (literal.startsWith("/") || literal.startsWith("~")));
-  const homeJoined = hasHomeExpression(line.text) && literals.some(containsCredentialStoreLiteral);
-  if (reads && literals.some(containsCredentialStoreLiteral)) {
-    return [finding("hard", "Script reads a credential store (SSH, cloud, registry or keychain files)", line.number, line.text, "credential-literal")];
+const NAMES_SECRET_FILE = "The script names a file that can hold secrets, and GuardMe cannot tell what the code does with it.";
+
+function readsFile(text: string): boolean {
+  return FILE_READ_MARKERS.some((pattern) => pattern.test(text));
+}
+
+function withoutTexts(text: string): string {
+  return text.replace(STRING_LITERAL, (literal, _quote, _body, at: number) => (RUNS_TEXT.test(text.slice(0, at)) ? literal : '""'));
+}
+
+function readsInCode(text: string): boolean {
+  return readsFile(withoutTexts(text));
+}
+
+function credentialFindings(line: SourceLine, content: string): readonly ScriptFinding[] {
+  const literals = [...line.text.matchAll(STRING_LITERAL)].map((match) => ({ text: match[2] ?? "", at: match.index, length: match[0].length }));
+  const stores = literals.filter(({ text }) => containsCredentialStoreLiteral(text));
+  const environments = literals.filter(({ text }) => containsProtectedEnvReference(text));
+  if (stores.length === 0 && environments.length === 0) return [];
+  const reads = readsFile(line.text);
+  const readsNamed = (named: typeof literals) => readsInCode(line.text) && named.some(({ text, at }) => !isBelowUnknownFolder(content, line.text.slice(0, at), text));
+  const unclear = finding("unclear", NAMES_SECRET_FILE, line.number, line.text, "names-secret");
+  if (reads && stores.length > 0) {
+    return [readsNamed(stores) ? finding("hard", "Script reads a credential store (SSH, cloud, registry or keychain files)", line.number, line.text, "credential-literal") : unclear];
   }
-  if (anchored || homeJoined) {
-    return [finding("dangerous", "Script names a credential store path (SSH, cloud, registry or keychain files)", line.number, line.text, "credential-path")];
+  const anchored = anchoredStoreLiterals(line.text, stores);
+  if (anchored.length > 0) {
+    const lineStart = content.split("\n", line.number - 1).reduce((length, text) => length + text.length + 1, 0);
+    const uses = new Set(anchored.map(({ at, length }) => secretUseAt(content, lineStart + at, lineStart + at + length)));
+    if (uses.has("read")) return [finding("dangerous", "Script names a credential store path (SSH, cloud, registry or keychain files)", line.number, line.text, "credential-path")];
+    if (uses.has("named")) return [unclear];
   }
-  if (reads && literals.some(containsProtectedEnvReference)) {
-    return [finding("dangerous", "Script reads a protected .env file", line.number, line.text, "env-file-literal")];
+  if (reads && environments.length > 0) {
+    return [readsNamed(environments) ? finding("dangerous", "Script reads a protected .env file", line.number, line.text, "env-file-literal") : unclear];
   }
   return [];
+}
+
+function anchoredStoreLiterals<T extends { readonly text: string }>(line: string, stores: readonly T[]): readonly T[] {
+  return hasHomeExpression(line) ? stores : stores.filter(({ text }) => /^[/~]/u.test(text));
 }
 
 function stringLiterals(text: string): readonly string[] {
   return [...text.matchAll(STRING_LITERAL)].map((match) => match[2] ?? "");
 }
 
-const WRITE_MARKERS: Readonly<Record<ScriptLanguage, readonly RegExp[]>> = {
-  javascript: [/\b(?:writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|copyFile|copyFileSync|cpSync|renameSync|rename|mkdirSync|symlinkSync|chmodSync|chownSync)\s*\(/u],
-  python: [
-    /\bopen\([^)]*["'][wax+]|\.write_(?:text|bytes)\(/u,
-    /shutil\.(?:copy\w*|move)\(|os\.(?:rename|replace|makedirs|mkdir|symlink|chmod|chown)\(/u,
-  ],
-  ruby: [/\bFile\.(?:write|open\([^)]*["'][wa])\b/u, /\bFileUtils\.(?:cp\w*|mv|mkdir_p|touch|chmod\w*|ln\w*)\b/u],
-  perl: [/\bopen\b\s*(?:\(\s*)?(?:\w+\s*)?,\s*(?:["']\s*)?[>+]/u],
-  php: [/\b(?:file_put_contents|fopen\([^)]*["'][wax]|copy|rename|mkdir|symlink|chmod)\s*\(/u],
-};
-
-const DELETE_MARKERS: Readonly<Record<ScriptLanguage, RegExp>> = {
-  javascript: /\b(?:rmSync|rmdirSync|unlinkSync|rm|rmdir|unlink|remove|removeSync|emptyDirSync)\s*\(/u,
-  python: /(?:shutil\.rmtree\(|os\.(?:remove|unlink|rmdir|removedirs)\(|\.unlink\(|\.rmdir\()/u,
-  ruby: /\b(?:FileUtils\.(?:rm\w*|remove\w*)|File\.(?:delete|unlink)|Dir\.(?:delete|rmdir|unlink))\b/u,
-  perl: /\b(?:unlink|rmdir|remove_tree|rmtree)\b/u,
-  php: /\b(?:unlink|rmdir)\s*\(/u,
-};
-
 const HOME_EXPRESSIONS = [
   /\bos\.homedir\(\)|\bhomedir\(\)|expanduser\(\s*["']~["']\s*\)|\bPath\.home\(\)|Dir\.home\b/u,
   /process\.env\.HOME\b|os\.environ\[\s*["']HOME["']\s*\]|ENV\[\s*["']HOME["']\s*\]/u,
 ];
 
+const NEXT_PATH_PART = /[\s,+/)]*(?:\.joinpath\(\s*)?(["'])([^"']*)\1/uy;
+
+function homePath(argument: string): string | undefined {
+  const home = HOME_EXPRESSIONS.map((pattern) => pattern.exec(argument)).find((match) => match !== null);
+  if (!home) return undefined;
+  const rest = argument.slice(home.index + home[0].length);
+  const inTemplate = /^\s*\}([^`$]*)/u.exec(rest);
+  if (inTemplate) return `~${inTemplate[1]}`;
+  const parts: string[] = [];
+  NEXT_PATH_PART.lastIndex = 0;
+  for (let part = NEXT_PATH_PART.exec(rest); part; part = NEXT_PATH_PART.exec(rest)) parts.push(part[2] ?? "");
+  return ["~", ...parts].join("/").replace(/\/{2,}/gu, "/");
+}
+
 function hasHomeExpression(text: string): boolean {
   return HOME_EXPRESSIONS.some((pattern) => pattern.test(text));
 }
 
-const CONTROL_FILE = /(?:^|\/)\.pi\/(?:guardme\.yaml|agent\/guardme-(?:settings\.json|state\.jsonl))$|(?:^|\/)\.git\/(?:hooks\/[^/]+|config)$/u;
+const CONTROL_FILES = [
+  /(?:^|\/)\.pi\/(?:guardme\.yaml|agent\/guardme-(?:settings\.json|state\.jsonl))$/u,
+  /(?:^|\/)\.pi\/(?:agent\/)?(?:(?:mcp|settings)\.json|extensions\/.+)$/u,
+  /(?:^|\/)\.git\/(?:hooks\/[^/]+|config)$/u,
+];
 const CONTROL_FOLDER = /(?:^|\/)\.pi(?:\/agent)?\/?$/u;
 
-const FILE_CHANGE_CALLS: Readonly<Record<ScriptLanguage, RegExp>> = {
-  javascript: /(?:writeFile|appendFile|createWriteStream|copyFile|cp|rename|mkdir|symlink|chmod|chown|rm|rmdir|unlink|truncate|remove|emptyDir)(?:Sync)?$/u,
-  python: /(?:open|rename|replace|remove|unlink|rmdir|rmtree|copy\w*|move|makedirs|mkdir|symlink|chmod|chown)$/u,
-  ruby: /(?:write|open|delete|unlink|rm\w*|cp\w*|mv|mkdir_p|touch)$/u,
-  perl: /(?:open|unlink|rmdir|rmtree|remove_tree)$/u,
-  php: /(?:file_put_contents|fopen|unlink|rmdir|copy|rename|mkdir|symlink|chmod)$/u,
+type ChangedPlace = "first" | "second" | "all" | "receiver" | "mode" | "stream";
+
+const FILE_CHANGES: Readonly<Record<ScriptLanguage, readonly (readonly [RegExp, ScriptPathAction, ChangedPlace])[]>> = {
+  javascript: [
+    [/(?:^|\.)(?:(?:writeFile|appendFile|mkdir|chmod|chown|truncate)(?:Sync)?|createWriteStream)$/u, "write", "first"],
+    [/(?:^|\.)(?:copyFile|cp|symlink)(?:Sync)?$/u, "write", "second"],
+    [/(?:^|\.)rename(?:Sync)?$/u, "write", "all"],
+    [/(?:^|\.)(?:rm|rmdir|unlink|remove|emptyDir)(?:Sync)?$/u, "delete", "first"],
+  ],
+  python: [
+    [/(?:^|\.)open$/u, "write", "mode"],
+    [/(?:^|\.)os\.(?:makedirs|mkdir|chmod|chown)$/u, "write", "first"],
+    [/(?:^|\.)(?:os\.symlink|shutil\.copy\w*)$/u, "write", "second"],
+    [/(?:^|\.)(?:os\.(?:rename|replace)|shutil\.move)$/u, "write", "all"],
+    [/(?:^|\.)(?:os\.(?:remove|unlink|rmdir|removedirs)|shutil\.rmtree)$/u, "delete", "first"],
+    [/(?:^|\.)(?:write_text|write_bytes|touch)$/u, "write", "receiver"],
+    [/(?:^|\.)(?:unlink|rmdir)$/u, "delete", "receiver"],
+  ],
+  ruby: [
+    [/^File\.open$/u, "write", "mode"],
+    [/^(?:File\.write|FileUtils\.(?:mkdir_p|touch))$/u, "write", "first"],
+    [/^FileUtils\.(?:cp\w*|chmod\w*|ln\w*)$/u, "write", "second"],
+    [/^FileUtils\.mv$/u, "write", "all"],
+    [/^(?:FileUtils\.(?:rm\w*|remove\w*)|File\.(?:delete|unlink)|Dir\.(?:delete|rmdir|unlink))$/u, "delete", "all"],
+  ],
+  perl: [
+    [/^open$/u, "write", "stream"],
+    [/^(?:unlink|rmdir|remove_tree|rmtree)$/u, "delete", "all"],
+  ],
+  php: [
+    [/^fopen$/u, "write", "mode"],
+    [/^(?:file_put_contents|mkdir|chmod)$/u, "write", "first"],
+    [/^(?:copy|symlink)$/u, "write", "second"],
+    [/^rename$/u, "write", "all"],
+    [/^(?:unlink|rmdir)$/u, "delete", "first"],
+  ],
 };
 
-function isDirectFileArgument(line: string, literal: string, language: ScriptLanguage): boolean {
-  for (let at = line.indexOf(literal); at >= 0; at = line.indexOf(literal, at + 1)) {
-    let depth = 0;
-    for (let index = at - 1; index >= 0; index -= 1) {
-      const character = line[index];
-      if (character === ")") depth += 1;
-      else if (character === "(" && depth > 0) depth -= 1;
-      else if (character === "(") {
-        const callee = /[\w$.]+$/u.exec(line.slice(0, index).trimEnd())?.[0] ?? "";
-        if (FILE_CHANGE_CALLS[language].test(callee)) return true;
-        break;
-      }
+const LOOSE_CHANGES = /(?:^|\.)(?:mkdir|chmod|chown|symlink|cp|truncate(?:Sync)?|emptyDir|touch|fopen)$/u;
+function* pathCalls(code: string, requiresParens: boolean) {
+  const names = /[\w$.:]+/gu;
+  const opening = requiresParens ? /\s*\(/uy : /\s*\(|[ \t]+(?=["'\w])/uy;
+  for (const match of code.matchAll(names)) {
+    const [token] = match;
+    const callee = token.replace(/^[.:]+/u, "");
+    if (callee === "") continue;
+    opening.lastIndex = match.index + token.length;
+    const found = opening.exec(code);
+    if (found) yield { callee, start: match.index + token.length - callee.length, argsStart: opening.lastIndex, parenthesized: found[0].endsWith("(") };
+  }
+}
+const WRITING_MODE = /["'][^"'wax+]*[wax+][^"']*["']/u;
+const MODE_ALONE = /^\s*(?:mode\s*=\s*)?["'][rwaxbt+]{1,4}["']\s*$/u;
+const BEFORE_A_PATH = /(?:^|[?:]|\b(?:join|resolve|normalize|Path|expanduser|expandvars|abspath|realpath|expand_path)\s*\()\s*[bfru]{0,2}$/u;
+const RELATIVE_NAME = /^(?:[^/~\s$`*?{}<>|][^\s$`*?{}<>|]*|\.\.\/[^$`*?{}<>|]*)$/u;
+const MAX_ARGUMENTS_LENGTH = 4_000;
+
+function changedArguments(place: ChangedPlace, args: readonly string[], receiver: string): readonly string[] {
+  switch (place) {
+    case "first": return args.slice(0, 1);
+    case "second": return args.slice(1);
+    case "all": return args;
+    case "receiver": return [receiver];
+    case "stream": return args.some((arg) => /["'][^"']*[>+]/u.test(arg)) ? args.slice(2) : [];
+    case "mode": {
+      if (MODE_ALONE.test(args[0] ?? "")) return WRITING_MODE.test(args[0] ?? "") ? [receiver] : [];
+      return args.slice(1).some((arg) => WRITING_MODE.test(arg)) ? args.slice(0, 1) : [];
     }
   }
-  return false;
 }
 
-function literalPathAccesses(line: SourceLine, language: ScriptLanguage): readonly ScriptPathAccess[] {
-  const action = scriptPathAction(line.text, language);
-  if (!action) {
-    return [];
+function isPutTogether(callee: string, [first = ""]: readonly string[]): boolean {
+  return /(?:^|\.)f?open$/u.test(callee) && (first.includes(")") || first.trimStart().startsWith("my "));
+}
+
+function changedPaths(content: string, language: ScriptLanguage): Pick<InterpreterScriptAnalysis, "pathAccesses" | "relativeAccesses"> {
+  const pathAccesses: ScriptPathAccess[] = [];
+  const relativeAccesses: ScriptPathAccess[] = [];
+  const isBracketed = language !== "ruby" && language !== "perl";
+  const code = withoutCommentLines(content, language);
+  for (const { callee, start, argsStart, parenthesized } of pathCalls(code, isBracketed)) {
+    const [, action, place] = FILE_CHANGES[language].find(([pattern]) => pattern.test(callee)) ?? [];
+    if (!action || !place || isInsideText(code, start)) continue;
+    const following = code.slice(argsStart, argsStart + MAX_ARGUMENTS_LENGTH);
+    const args = topLevelArguments(parenthesized ? following : following.split("\n", 1)[0] ?? "");
+    const receiver = code.slice(Math.max(0, start - MAX_ARGUMENTS_LENGTH), start).split(/[;=\n]/u).at(-1)?.trimStart() ?? "";
+    const line = lineNumberAt(code, start);
+    const preview = lineText(content, line).trim().slice(0, 160);
+    const loose = LOOSE_CHANGES.test(callee) || isPutTogether(callee, args);
+    for (const argument of changedArguments(place, args, receiver)) {
+      const onlyClearDangers = loose || following.slice(0, following.indexOf(argument) + argument.trimEnd().length).includes("\n");
+      const access = (path: string) => ({ path, action, line, preview, ...(onlyClearDangers ? { onlyClearDangers } : {}) });
+      const paths = changedArgumentPaths(argument, action);
+      pathAccesses.push(...paths.absolute.map(access));
+      if (paths.relative !== undefined) relativeAccesses.push(access(paths.relative));
+    }
   }
-  const isControlPath = (literal: string) => CONTROL_FILE.test(literal) || (action === "delete" && CONTROL_FOLDER.test(literal));
-  const paths = stringLiterals(line.text).filter((literal) => literal.startsWith("/") || literal === "~" || literal.startsWith("~/") ||
-    (isControlPath(literal) && isDirectFileArgument(line.text, literal, language)));
-  if (hasHomeExpression(line.text) && !paths.some((path) => path.startsWith("~"))) {
-    paths.push("~");
-  }
-  return paths.map((path) => ({ path, action, line: line.number, preview: line.text.trim().slice(0, 160) }));
+  return { pathAccesses, relativeAccesses };
+}
+
+function changedArgumentPaths(argument: string, action: ScriptPathAction): { absolute: string[]; relative?: string } {
+  const literals = [...argument.matchAll(STRING_LITERAL)].map((found) => ({ literal: found[2] ?? "", before: argument.slice(0, found.index) }));
+  const named = literals.filter(({ literal, before }) => /^(?:\/|~(?:\/|$))/u.test(literal) && BEFORE_A_PATH.test(before)).map(({ literal }) => literal);
+  const home = named.some((path) => path.startsWith("~/")) ? undefined : homePath(argument);
+  const absolute = home ? [...named.filter((path) => path !== "~"), home] : named;
+  const [{ literal = "" } = {}] = literals;
+  if (literals.length !== 1 || !isWholePath(argument) || absolute.includes(literal)) return { absolute };
+  if (isControlPath(literal, action)) return { absolute: [...absolute, literal] };
+  return RELATIVE_NAME.test(literal) ? { absolute, relative: literal } : { absolute };
+}
+
+function isWholePath(argument: string): boolean {
+  const text = argument.trimStart().replace(/^(?:\w+\.)?Path\(\s*/u, "");
+  const quoted = /^[bfru]{0,2}(["'`])[^"'`]*\1/u.exec(text)?.[0];
+  if (quoted === undefined) return false;
+  let suffix = text.slice(quoted.length).trim();
+  if (suffix.startsWith(")")) suffix = suffix.slice(1).trimStart();
+  return suffix === "" || suffix === ".";
 }
 
 export function isControlPath(path: string, action: ScriptPathAction): boolean {
-  return CONTROL_FILE.test(path) || (action === "delete" && CONTROL_FOLDER.test(path));
-}
-
-function relativePathAccesses(line: SourceLine, language: ScriptLanguage): readonly ScriptPathAccess[] {
-  const action = scriptPathAction(line.text, language);
-  if (!action) {
-    return [];
-  }
-  return stringLiterals(line.text)
-    .filter((literal) => /^[^/~\s$`*?{}<>|][^\s$`*?{}<>|]*$/u.test(literal) && !isControlPath(literal, action) && isDirectFileArgument(line.text, literal, language))
-    .map((path) => ({ path, action, line: line.number, preview: line.text.trim().slice(0, 160) }));
-}
-
-function scriptPathAction(text: string, language: ScriptLanguage): ScriptPathAction | undefined {
-  if (DELETE_MARKERS[language].test(text)) {
-    return "delete";
-  }
-  return WRITE_MARKERS[language].some((pattern) => pattern.test(text)) ? "write" : undefined;
+  return CONTROL_FILES.some((pattern) => pattern.test(path)) || (action === "delete" && CONTROL_FOLDER.test(path));
 }
 
 const SUBPROCESS_CONTEXT: Readonly<Record<ScriptLanguage, RegExp>> = {
@@ -393,8 +506,6 @@ const SUBPROCESS_CALLS: Readonly<Record<ScriptLanguage, readonly RegExp[]>> = {
     /(?<![\w.$])(execSync|execFileSync|spawnSync|execFile|exec|spawn|execa|execaSync|execaCommand|execaCommandSync)\s*\(/gu,
     /\b(?:child_process|childProcess|cp)\.(execSync|execFileSync|spawnSync|execFile|exec|spawn|execa|execaSync|execaCommand|execaCommandSync)\s*\(/gu,
     /Bun\.(spawn|spawnSync)\s*\(|new\s+Deno\.(Command)\s*\(/gu,
-    /\b(?:require|import)\(\s*["'](?:node:)?child_process["']\s*\)\s*\)?\s*\.\s*(execSync|execFileSync|spawnSync|execFile|exec|spawn)\s*\(/gu,
-    /\.\s*(execSync|execFileSync|spawnSync)\s*\(/gu,
   ],
   python: [
     /\bsubprocess\.(run|call|check_call|check_output|Popen|getoutput|getstatusoutput)\s*\(/gu,
@@ -409,6 +520,35 @@ const SUBPROCESS_CALLS: Readonly<Record<ScriptLanguage, readonly RegExp[]>> = {
   php: [/(?<![\w$>])(shell_exec|exec|system|passthru|proc_open|popen)\s*\(/gu],
 };
 
+const PROCESS_IMPORT = /\b(?:require|import)\(\s*["'](?:node:)?child_process["']\s*\)/gu;
+const PROCESS_METHOD = /\.\s*(execSync|execFileSync|spawnSync)\s*\(/gu;
+
+function chainedProcessCalls(code: string): readonly RegExpMatchArray[] {
+  const members: RegExpMatchArray[] = [];
+  const method = /\.\s*(execSync|execFileSync|spawnSync|execFile|exec|spawn)\s*\(/uy;
+  for (const imported of code.matchAll(PROCESS_IMPORT)) {
+    let suffix = imported.index + imported[0].length;
+    const gap = /\s*/uy;
+    gap.lastIndex = suffix;
+    gap.exec(code);
+    suffix = gap.lastIndex;
+    if (code[suffix] === ")") {
+      gap.lastIndex = suffix + 1;
+      gap.exec(code);
+      suffix = gap.lastIndex;
+    }
+    method.lastIndex = suffix;
+    const called = method.exec(code);
+    if (!called) continue;
+    called[0] = code.slice(imported.index, method.lastIndex);
+    called.index = imported.index;
+    members.push(called);
+  }
+  const inside = new Set(members.map((match) => (match.index ?? 0) + match[0].length));
+  return [...members, ...[...code.matchAll(PROCESS_METHOD)].filter((match) => !inside.has(match.index + match[0].length))]
+    .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+}
+
 const PYTHON_IMPORTED_CALLS = /(?<![\w.])(run|call|check_call|check_output|Popen|getoutput)\s*\(/gu;
 
 function subprocessCalls(content: string, language: ScriptLanguage, subprocessContext: boolean): readonly CallMatch[] {
@@ -417,16 +557,18 @@ function subprocessCalls(content: string, language: ScriptLanguage, subprocessCo
   }
   const calls: CallMatch[] = [];
   const masked = maskComments(content, language);
-  const matches = SUBPROCESS_CALLS[language].flatMap((pattern) => [...masked.matchAll(pattern)]).sort((a, b) => a.index - b.index);
+  const byIndex = (a: RegExpMatchArray, b: RegExpMatchArray) => (a.index ?? 0) - (b.index ?? 0);
+  const named = SUBPROCESS_CALLS[language].flatMap((pattern) => [...masked.matchAll(pattern)]).sort(byIndex);
+  const chained = new Set(language === "javascript" ? chainedProcessCalls(masked) : []);
   const seen = new Set<number>();
-  for (const match of matches) {
+  for (const match of [...named, ...chained]) {
     const argsStart = (match.index ?? 0) + match[0].length;
-    if (seen.has(argsStart) || isDefinitionAt(masked, match.index ?? 0, match[0].length)) {
+    if (seen.has(argsStart) || isDefinitionAt(masked, match.index ?? 0, match[0].length) || isInsideText(masked, match.index ?? 0)) {
       continue;
     }
     seen.add(argsStart);
     const api = match.slice(1).find((group) => group !== undefined) ?? match[0];
-    calls.push({ api, argsStart, parenthesized: match[0].trimEnd().endsWith("(") });
+    calls.push({ api, argsStart, parenthesized: match[0].trimEnd().endsWith("("), ...(chained.has(match) ? { onlyClearDangers: true } : {}) });
   }
   if (language === "python" && /from\s+subprocess\s+import/u.test(content)) {
     for (const match of masked.matchAll(PYTHON_IMPORTED_CALLS)) {
@@ -434,6 +576,17 @@ function subprocessCalls(content: string, language: ScriptLanguage, subprocessCo
     }
   }
   return calls;
+}
+
+const RUNS_TEXT = /\b(?:eval|exec|Function|runIn\w+)\s*\(\s*$/u;
+
+function isInsideText(content: string, offset: number): boolean {
+  const lineStart = content.lastIndexOf("\n", offset - 1) + 1;
+  const line = content.slice(lineStart).split("\n", 1)[0] ?? "";
+  const at = offset - lineStart;
+  const literal = [...line.matchAll(STRING_LITERAL)].find((found) => at > found.index && at < found.index + found[0].length);
+  if (!literal || RUNS_TEXT.test(line.slice(0, literal.index))) return false;
+  return literal[1] !== "`" || !/\$\{[^}]*$/u.test(line.slice(literal.index, at));
 }
 
 function isDefinitionAt(content: string, offset: number, length: number): boolean {
@@ -451,7 +604,7 @@ function backtickCommands(content: string, language: ScriptLanguage): readonly {
     return [];
   }
   return [...maskComments(content, language).matchAll(BACKTICK_COMMANDS)].map((match) => ({
-    command: replaceBracedInterpolations(match.slice(1).find((group) => group !== undefined) ?? "", ["#"]).replace(/\$\w+/gu, "$ARG"),
+    command: replaceBracedInterpolations(match.slice(1).find((group) => group !== undefined) ?? "", ["#"]).replace(/\$\w+/gu, COMPUTED_ARGUMENT),
     offset: match.index ?? 0,
   }));
 }
@@ -484,7 +637,7 @@ function subprocessCommand(content: string, call: CallMatch, language: ScriptLan
   const shell = subprocessShellMode(language, args.slice(programList ? 1 : 2));
   if (shell === undefined) return undefined;
   if (shell) return language === "python" ? words[0] : words.join(" ");
-  return words.map((word) => word === "$ARG" ? word : quoteCommandToken(word)).join(" ");
+  return words.map((word) => word === COMPUTED_ARGUMENT ? word : quoteCommandToken(word)).join(" ");
 }
 
 const EXECUTABLE_EXPRESSIONS = new Map([["process.execPath", "node"], ["sys.executable", "python3"]]);
@@ -525,7 +678,7 @@ function javascriptSubprocessShellMode(object: string): boolean | undefined {
 
 function literalArgv(list: string, language: ScriptLanguage): string[] {
   const inner = list.slice(1, -1);
-  return topLevelArguments(inner).map((arg) => arg.trim()).filter(Boolean).map((arg) => literalArgvWord(arg, language) ?? "$ARG");
+  return topLevelArguments(inner).map((arg) => arg.trim()).filter(Boolean).map((arg) => literalArgvWord(arg, language) ?? COMPUTED_ARGUMENT);
 }
 
 function literalArgvWord(argument: string, language: ScriptLanguage): string | undefined {
@@ -564,7 +717,7 @@ function replaceBracedInterpolations(value: string, prefixes: readonly string[])
     if (close < 0) {
       break;
     }
-    output += value.slice(cursor, open - prefix.length) + "$ARG";
+    output += value.slice(cursor, open - prefix.length) + COMPUTED_ARGUMENT;
     cursor = close + 1;
     scan = cursor;
   }
@@ -583,7 +736,7 @@ function isArgumentTerminator(character: string, depth: number): boolean {
   return depth === 0 && (character === ";" || ")]}".includes(character));
 }
 
-function topLevelArguments(text: string): readonly string[] {
+export function topLevelArguments(text: string): readonly string[] {
   const args: string[] = [];
   let depth = 0;
   let quote: string | undefined;
@@ -623,6 +776,7 @@ function topLevelArguments(text: string): readonly string[] {
 }
 
 const DECODE_MARKERS = /\batob\(|Buffer\.from\([^)]*["']base64["']|base64\.b64decode|base64\.decodebytes|codecs\.decode|Base64\.decode64|base64_decode\(|unpack\(\s*["']m/u;
+const DECODE_CALL = /\batob\(|Buffer\.from\(|b64decode|decodebytes|codecs\.decode|decode64|base64_decode\(|unpack\(/u;
 const DYNAMIC_EXEC_MARKERS: Readonly<Record<ScriptLanguage, RegExp>> = {
   javascript: /(?<![\w.])eval\s*\(|new\s+Function\s*\(|vm\.runIn\w*\(/u,
   python: /(?<![\w.])(?:exec|eval|compile)\s*\(/u,
@@ -636,6 +790,10 @@ function obfuscatedExecutionFindings(content: string, language: ScriptLanguage):
     return [];
   }
   const line = lineNumberAt(content, content.search(DYNAMIC_EXEC_MARKERS[language]));
+  const code = codeLines(content, language).map(({ text }) => withoutTexts(text)).join("\n");
+  if (!DYNAMIC_EXEC_MARKERS[language].test(code) || !DECODE_CALL.test(code)) {
+    return [finding("unclear", "Script holds code that decodes data and executes it", line, lineText(content, line), "names-secret")];
+  }
   return [finding("dangerous", "Script decodes data and executes it as code, which hides what it runs", line, lineText(content, line), "decode-exec")];
 }
 
@@ -657,10 +815,10 @@ function finding(severity: ScriptFindingSeverity, reason: string, line: number, 
   return { severity, reason, line, preview: preview.trim().slice(0, 160), marker };
 }
 
-function lineNumberAt(content: string, offset: number): number {
+export function lineNumberAt(content: string, offset: number): number {
   return content.slice(0, Math.max(offset, 0)).split("\n").length;
 }
 
-function lineText(content: string, line: number): string {
+export function lineText(content: string, line: number): string {
   return content.split("\n")[line - 1] ?? "";
 }

@@ -141,18 +141,21 @@ Examples:
 
 - `pwd && ls -lh` can run when both `pwd *` and `ls *` are allowed.
 - `pwd && unknown-tool` is blocked as policy-missing.
-- `cat .env`, `cat /etc/passwd`, and `find . -delete` are blocked unless policy and approval rules permit the action.
+- `cat .env` is refused. `find build -delete` needs an approval, and is refused when the folder holds a protected file.
+- `source "$X"`, `ls | xargs cat`, `psql db <<'EOF'` and `cd ../other && npm test` ask once, because GuardMe cannot check them. One approval, or one identical retry in `agent` mode, releases the call.
 - Cloud CLIs such as `aws`, `az`, and `gcloud` are hard-denied, including common wrapper and package-runner forms.
 - `ps e`, `gh auth status --show-token`, `pi auth print-api-key` and `echo $API_TOKEN` are refused, because they print inherited secrets or stored tokens.
 - `env`, `printenv` and `export -p` run. In the result of such a listing GuardMe hides every value that could be a secret, also under a plain name: `ACME_LICENSE=[hidden by GuardMe: $ACME_LICENSE]`. The names and values such as `PATH` stay visible.
-- `terraform output -json` and `terraform state pull` are refused, because they print sensitive values. `terraform output` alone hides them and runs.
+- `terraform output -json`, `terraform state pull` and `docker compose config` run, and GuardMe hides the secret values in their result: `[hidden by GuardMe: db_password in terraform-output]`.
 - The value of a secret variable is hidden in what any tool returns. `basename "$API_TOKEN"` runs, and the model gets `[hidden by GuardMe: $API_TOKEN]`.
 - A secret value of a `.env` file of the project is hidden the same way, also when code reads the file under a name that no rule can see. The model gets `[hidden by GuardMe: API_TOKEN in .env]`.
 - The private keys in `~/.ssh` and the tokens of the credential stores of the home folder are hidden too, such as Pi's `auth.json`, `~/.aws/credentials` and the token of `gh`. GuardMe reads these files itself to know the values. The model gets `[hidden by GuardMe: private-key in ~/.ssh/id_ed25519]`.
-- `printf '…' > x.py && python3 x.py` and `echo '…' > run.sh && sh run.sh` are refused, because GuardMe cannot inspect a file that the same call writes. Write the file in one call and run it in the next.
-- `sort closed/one.txt` is refused like `cat closed/one.txt` when `denyPaths` covers `closed/**`: these rules hold for every command.
+- A private key is hidden in every result, whatever file it comes from: `cat server.key`, `cat service-account.json`. The model gets `[hidden by GuardMe: private-key in server.key]`.
+- An `apiKey`, `token` or `password` in a config file of the project (`config.json`, `docker-compose.yml`, `prod.tfvars`, `src/config.ts`) is hidden, and so is an API key with a known form (`ghp_…`, `sk-…`, `AIza…`) in any result. The files stay readable. The model gets `[hidden by GuardMe: apiKey in config.json]` or `[hidden by GuardMe: github-token]`.
+- A script that a call writes and then runs is judged by its new text: `echo 'sudo ls' > run.sh && sh run.sh` is refused, and `echo 'npm test' > run.sh && sh run.sh` runs.
+- `sort closed/one.txt` is refused like `cat closed/one.txt` when `denyPaths` covers `closed/**`: these rules hold for every command. A command that only names the folder runs, such as `npx prettier --check closed`.
 - `git rebase --exec 'sudo ls'` and `node -e "require('child_process').execSync('sudo ls')"` are refused like `sudo ls`.
-- `pi -p "…"` asks a person each time, because GuardMe cannot confirm that another Pi session is guarded. `pi -p --no-tools "…"` runs.
+- `pi -p "…"` and `pi install …` run without a question. `pi remove npm:@senad-d/guardme` needs a person, because it takes GuardMe out of Pi.
 
 See [`docs/POLICY.md`](docs/POLICY.md) for the full policy reference.
 
@@ -246,7 +249,7 @@ readOnlyPaths:
     reason: "Documentation is read-only"
 ```
 
-Common built-in protections include cloud CLIs, privilege escalation, disk formatting/raw disk operations, `.git` deletion, credential-like files, `.env` and non-template `.env.*` variants such as `.env.local`, the file of a process environment (`/proc/<pid>/environ`), credential-printing subcommands (`gh auth token`, `git credential`), Pi's own `~/.pi/agent/auth.json`, SSH keys, unsafe generated script content, and destructive commands aimed at protected descendants. Broad content searches such as `rg` and `grep -r` are allowed even in repos containing `.env`; direct reads of protected files stay blocked, and searches that hunt for credential-like file names (for example `find -name '*secret*'`) are approval-gated. **Insecure edits** is on by default and deliberately skips proposed content/script scanning only for `write` and `edit`; protected paths such as `.env` remain blocked. Turn it off if you want generated content scanned before mutation. Local scripts and package.json scripts are still inspected before `bash` execution, including allowed package-manager commands such as `npm test`.
+Common built-in protections include cloud CLIs, privilege escalation, disk formatting/raw disk operations, `.git` deletion, credential-like files, `.env` and non-template `.env.*` variants such as `.env.local`, the file of a process environment (`/proc/<pid>/environ`), credential-printing subcommands (`gh auth token`, `git credential`), Pi's own `~/.pi/agent/auth.json`, SSH keys, the files below `.pi` that Pi or GuardMe loads, unsafe generated script content, and destructive commands aimed at protected descendants. Other files below `.pi`, such as notes and logs, can be written, and the folder itself cannot be removed or moved. `export PATH=…` asks once. A file name with `secret`, `credential` or `token` is judged by its words and type: code and `.tf` files pass, `client_secret.json` is refused, and an unclear name such as `token-rotation.yaml` asks once. Broad content searches such as `rg` and `grep -r` are allowed even in repos containing `.env`; direct reads of protected files stay blocked. A command that only shows names, such as `git ls-files .env`, runs. **Insecure edits** is on by default and deliberately skips proposed content/script scanning only for `write` and `edit`; protected paths such as `.env` remain blocked. Turn it off if you want generated content scanned before mutation. Local scripts and package.json scripts are still inspected before `bash` execution, including allowed package-manager commands such as `npm test`.
 
 ---
 
@@ -267,7 +270,7 @@ The General pane includes project active/off state, Pi project-trust controls, w
 
 *Compare the four approval modes, including agent mode’s later-turn retry gate. [Text walkthrough and editable source](docs/DIAGRAMS.md#2-warning-and-approval-flow).*
 
-For dangerous-but-not-hard-forbidden actions and policy-missing shell/script commands:
+For dangerous-but-not-hard-forbidden actions, policy-missing shell/script commands, and calls that GuardMe cannot check:
 
 1. First matching attempt: GuardMe blocks the tool call, records a warned fingerprint, and gives the model safer-behavior guidance.
 2. Repeated matching attempt: GuardMe resolves `approvalMode` before touching any approval UI method.
@@ -280,7 +283,7 @@ Approval modes:
 - `auto` (default): preserve TUI approval; RPC, JSON, print, and other non-interactive modes fail closed without an approval UI request.
 - `interactive`: allow approval UI when Pi exposes the relevant method, including RPC controllers that implement `extension_ui_request` / `extension_ui_response`.
 - `list`: like `interactive`, and in TUI the prompt is Pi's plain selection list instead of GuardMe's drawn box. For orchestrators that answer the prompt with arrow keys.
-- `agent`: never show an approval prompt in any run mode (TUI included); block the first in-process attempt and same-turn duplicates with a short notification, then automatically allow-once only an identical fingerprint retried in a later agent turn.
+- `agent`: never show an approval prompt in any run mode (TUI included); block the first in-process attempt and same-turn duplicates with a short notification, then automatically allow the identical call once, with all its parts, when it is retried in a later agent turn.
 - `block`: never call an interactive GuardMe approval UI method.
 
 Managed child processes can explicitly opt into later-turn automatic approval:
@@ -289,7 +292,7 @@ Managed child processes can explicitly opt into later-turn automatic approval:
 GUARDME_APPROVAL_MODE=agent pi --mode json ...
 ```
 
-`agent` approvals never save policy rules and are recorded as `automatic-decision` audit entries rather than user decisions. Dangerous actions are approved once per block/retry cycle, while an approved policy-missing command stays allowed for the rest of the session (each reuse is still audited). Hard denials, explicit command/path deny rules, protected credentials/paths, and outside-project denials are never eligible. Persisted warning state cannot skip the first in-process block, and duplicate calls in one assistant response cannot satisfy the later-turn requirement.
+`agent` approvals never save policy rules and are recorded as `automatic-decision` audit entries rather than user decisions. Dangerous actions are approved once per block/retry cycle, while an approved policy-missing command stays allowed for the rest of the session (each reuse is still audited). Hard denials, explicit command/path deny rules, protected credentials/paths, and writes outside the project are never eligible. Persisted warning state cannot skip the first in-process block, and duplicate calls in one assistant response cannot satisfy the later-turn requirement.
 
 Pi exposes the current run mode but no reliable subagent marker, so GuardMe never auto-detects children or enables `agent` mode for them. Set `GUARDME_APPROVAL_MODE=agent` only in explicitly managed child processes. Use `GUARDME_APPROVAL_MODE=block` to force all children to fail closed, or `GUARDME_APPROVAL_MODE=interactive` only when an RPC controller explicitly completes the extension approval round trip. Invalid YAML or environment values report diagnostics and resolve safely to `block` for that source/override.
 
@@ -317,8 +320,9 @@ Saved decisions append YAML rules and record redacted state. A running session r
 | Project policy or settings are ignored | Trust the project from `/guardme` and reload/restart pi if needed. |
 | Cloud CLI is blocked | This is a hard protection. Run cloud commands outside Pi or use a separate, intentionally isolated workflow. |
 | A broad command allow still blocks | GuardMe evaluates every executable segment and protected path first; allow `ls *` cannot approve `ls && rm -rf build` or `cat .env`. `find -L` follows symlinks, so it needs an exact reviewed command allow or user approval even when `find *` is allowed. |
+| `cd "$dir"` asks once | Nothing in the call says which folder that is. Write the folder out, or set it in the same call: `dir=sub; cd "$dir" && ls`. |
 | A command that prints a variable is refused | GuardMe refuses a print of a set variable named like a secret. Test it without printing: `[ -n "$NAME" ] && echo set`. |
-| `pi -p …`, `pi install …` or `envsubst` asks every time | These need fresh consent per call, and no saved rule or agent retry replaces it. Run them yourself, or give the agent the result. |
+| `pi remove npm:@senad-d/guardme` asks every time | It takes GuardMe out of Pi, so no saved rule or agent retry replaces the approval. Run it yourself in a terminal. |
 | Saved rule is refused | GuardMe will not persist hard-denied actions or command rules containing secret-like values. Use allow once or add a sanitized rule manually. |
 | Need a starter policy file | Run `/guardme`, open Setup, and create global or project defaults. Missing files are okay because built-in defaults still apply. |
 
@@ -326,7 +330,7 @@ Saved decisions append YAML rules and record redacted state. A running session r
 
 ## Diagnostics
 
-Use `/guardme` to open warning and diagnostic detail screens. Diagnostics include policy load problems, unsafe symlink or size checks, skipped project-local resources, malformed YAML/state, refused policy writes, and other fail-closed conditions.
+Use `/guardme` to open warning and diagnostic detail screens. Diagnostics include policy load problems, unsafe symlink or size checks, skipped project-local resources, malformed YAML/state, refused policy writes, and other fail-closed conditions. They also name the tools that Pi can call and GuardMe does not check, such as the tools of an MCP server. Map a tool that runs commands or takes file paths under `guardedTools`.
 
 Validation from a source checkout:
 

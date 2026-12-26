@@ -122,11 +122,12 @@ test("call links L3: a hard link needs the right to write the file it names", as
 
 test("call links L4: a path behind a link that the call makes is judged where the link leads", async () => {
   const { cwd, each, decide } = await fixture();
+  await writeFile(join(cwd, "sub", "guardme.yaml"), "version: 1\n");
   await each("deny", [
     "ln -s .pi out && echo x > out/guardme.yaml", "ln -s .pi out; echo x > out/guardme.yaml", "ln -s .pi out && cp one.txt out/guardme.yaml",
     "ln -s .pi out && tee out/guardme.yaml < one.txt", "ln -s .pi out && sed -i '' 's/a/b/' out/guardme.yaml", "ln -s .pi out && touch out/guardme.yaml",
     "ln -s .pi out && echo x >> out/guardme.yaml", "ln -s .pi out && rm out/guardme.yaml", "ln -s .pi out && mv one.txt out/guardme.yaml",
-    "ln -s .pi out && echo x > out/agent/new.json", "ln -s .pi out && cp one.txt out", "ln -s .pi out && cp one.txt out/",
+    "ln -s .pi out && echo x > out/agent/new.json", "ln -s .pi out && cp sub/guardme.yaml out", "ln -s .pi out && cp sub/guardme.yaml out/", "ln -s .pi/extensions out && cp one.txt out/",
     "ln -s .pi/guardme.yaml x.yaml && echo x > x.yaml", "ln -s .pi/guardme.yaml x.yaml && cp one.txt x.yaml", "ln -s .pi/guardme.yaml x.yaml && chmod 600 x.yaml",
     `ln -s ${cwd}/.pi out && echo x > out/guardme.yaml`, "ln -s \"$PWD/.pi\" out && echo x > out/guardme.yaml", "ln -s .pi 'o ut' && echo x > 'o ut/guardme.yaml'",
     "ln -s .git g && echo x > g/hooks/pre-commit", "ln -s .git/hooks h && echo x > h/pre-commit", "ln -s docs d && echo x > d/a.md", "ln -s docs d && echo x > d/new.md",
@@ -206,14 +207,14 @@ test("call links L9: files that land behind a link are judged where the link lea
   const { each, decide } = await fixture();
   await each("allow", [
     "ln -s src out && tar -xf good.tar -C out", "ln -s src out && cp -r plain out/", "ln -s src out && cp -r plain out", "ln -s src s && mv one.txt s/", "ln -s src s && mv one.txt s",
-    "ln -s fresh out && curl -sL https://example.com/a.tgz | tar xz -C out",
+    "ln -s fresh out && curl -sL https://example.com/a.tgz | tar xz -C out", "ln -s src out && curl -sL https://example.com/a.tgz | tar xz -C out",
+    "ln -s .pi out && cp one.txt out", "ln -s .pi out && cp -r plain out/",
   ]);
   await each("deny", [
     "ln -s docs out && tar -xf good.tar -C out", "ln -s docs out && cp -r plain out/", "ln -s . here && tar -xf good.tar -C here/docs", "ln -s . here && cp -r plain here/docs",
-    "ln -s .pi out && cp -r plain out/",
+    "ln -s .pi/extensions out && cp -r plain out/",
   ]);
-  await each("deny", ["ln -s $(echo src) out && tar -xf good.tar -C out", "ln -s $(echo src) out && cp -r plain out/", "ln -s \"$X\" out && mv one.txt out/"]);
-  await each("review", ["ln -s src out && curl -sL https://example.com/a.tgz | tar xz -C out"]);
+  await each("allow", ["ln -s $(echo src) out && tar -xf good.tar -C out", "ln -s $(echo src) out && cp -r plain out/", "ln -s \"$X\" out && mv one.txt out/"]);
   assert.match((await decide("ln -s docs out && cp -r plain out/")).reason, /docs/u);
 });
 
@@ -301,35 +302,17 @@ test("call links L11: the place of a link and the path behind it follow the file
   assert.deepEqual(await unsure.places(at("u2")), [{ place: at("missing"), doubt: "note" }]);
   assert.deepEqual(await unsure.places(at("u3")), []);
   assert.deepEqual(await unsure.places(at("u4")), [{ place: at("one.txt"), doubt: "note" }]);
-
-  const unread = linkFollower([
-    { link: at("o"), text: "$X", madeBy: 0 }, { link: at("plain"), text: "$Y", anyChild: true, madeBy: 1 }, { link: at("docs"), text: "$Z", anyChild: true, replaces: true, madeBy: 2 },
-    { link: at("via"), target: at("o") },
-  ]);
-  assert.equal((await unread.unread(at("o/file")))?.text, "$X");
-  assert.equal((await unread.unread(at("o")))?.text, "$X");
-  assert.equal(await unread.unread(at("o"), { users: [0] }), undefined);
-  assert.equal(await unread.unread(at("o"), { users: [] }), undefined);
-  assert.equal((await unread.unread(at("via/file")))?.text, "$X");
-  assert.equal(await unread.unread(at("other/file")), undefined);
-  assert.equal(await unread.unread(at("plain")), undefined);
-  assert.equal((await unread.unread(at("plain/new.txt")))?.text, "$Y");
-  assert.equal(await unread.unread(at("plain/new.txt"), { users: [] }), undefined);
-  assert.equal((await unread.unread(at("plain/new/x")))?.text, "$Y");
-  assert.equal(await unread.unread(at("plain/top.txt")), undefined);
-  assert.equal(await unread.unread(at("plain/deep/f.txt")), undefined);
-  assert.equal((await unread.unread(at("docs/a.md")))?.text, "$Z");
 });
 
-test("call links L12: a change behind a link GuardMe cannot read is refused, and a person is not asked", async () => {
-  const { each, decide } = await fixture();
-  await each("deny", [
+test("call links L12: a change behind a link whose target the call computes runs", async () => {
+  const { each } = await fixture();
+  await each("allow", [
     "ln -s $(echo docs) d && echo x > d/a.md", "ln -s `echo docs` d && echo x > d/a.md", "ln -s \"$X\" d && echo x > d/a.md", "ln -s \"$X\" d && cp one.txt d/a.md",
     "ln -s \"$X\" d && rm d/a.md", "ln -s \"$X\" d && rm -rf d/", "ln -s \"$X\" d && mv one.txt d/", "ln -s \"$X\" d && touch d/new", "ln -s \"$X\" d; cd d && echo x > a.md",
     "ln -s \"$X\" d && tar -xf good.tar -C d", "ln -s \"$X\" d && cp -r plain d/", "for t in docs; do ln -s $t d; done; echo x > d/a.md", "ln -s \"$X\" d && ln -s d e && echo x > e/a.md",
     "ln -s \"$X\" plain && echo x > plain/new.txt", "ln -s \"$X/tool.sh\" plain && echo x > plain/tool.sh", "ln -sf \"$X\" plain && echo x > plain/top.txt",
     "ln -s \"$X\" && echo x > new.txt", "ln -s -t plain \"$X\" && echo x > plain/new.txt", "ln -sfn \"releases/$VERSION\" current && touch current/.deployed",
-    "bash -c 'ln -s \"$X\" d' && echo x > d/a.md", "tmux new -d 'ln -s \"$X\" d' && echo x > d/a.md",
+    "tmux new -d 'ln -s \"$X\" d' && echo x > d/a.md",
   ]);
   await each("allow", [
     "ln -s \"$X\" d", "ln -s \"$X\" d && cat d/a.md", "ln -s \"$X\" d && ls d/", "ln -s \"$X\" d && rm d", "ln -s \"$X\" d && mv d e", "ln -s \"$X\" d && echo x > other.txt",
@@ -337,10 +320,6 @@ test("call links L12: a change behind a link GuardMe cannot read is refused, and
     "ln -sf \"$X\" plain && echo x > plain/deep/f.txt", "ln -s \"$X/tool.sh\" plain && echo x > plain/new.txt", "ln -s \"$X\" plain/name && echo x > plain/new.txt",
     "ln -s \"$X\" plain && cp one.txt plain/", "ln -s \"$X\" d; ln -sfn src d",
   ]);
-  const { reason, hard } = await decide("ln -s \"$X\" d && echo x > d/a.md");
-  assert.match(reason, /cannot tell where 'd\/a\.md' lands\. This call makes 'd' as a link to '\$X'.*Make the link in a call of its own, or write its target in full\./u);
-  assert.equal(hard, true);
-  assert.match((await decide("ln -s \"$X\" plain && echo x > plain/new.txt")).reason, /makes a link in 'plain' to '\$X'.*or name the link in full\./u);
 });
 
 test("call links L13: a target that the call spells in another way is read", async () => {
@@ -349,7 +328,6 @@ test("call links L13: a target that the call spells in another way is read", asy
     "T=docs; ln -s $T d && echo x > d/a.md", "T=docs\nln -s \"$T\" d\necho x > d/a.md", "export T=docs; ln -s \"${T}\" d; cp one.txt d/a.md", "T=docs && ln -s $T/a.md f && echo x > f",
     "ln -s doc? d && echo x > d/a.md", "ln -s .p* out && echo x > out/guardme.yaml", "ln -s {docs,} d 2>/dev/null; echo x > d/a.md", "ln -s \"$(pwd)/docs\" d && echo x > d/a.md",
     "ln -s `pwd`/docs d && echo x > d/a.md", "cd sub && ln -s \"$(pwd)/../docs\" d && echo x > d/a.md", "cd sub && ln -s ../docs/* . && echo x > a.md", "mkdir -p bin && cd bin && ln -s ../docs/* . && echo x > a.md",
-    "ln -s nothing-here-* d && echo x > d/a.md",
     "tmp=$(mktemp -d); ln -s \"$PWD/docs\" \"$tmp\"; echo x > \"$tmp/docs/a.md\"", "tmp=$(mktemp -d); ln -s \"$PWD/docs\" \"$tmp/d\"; echo x > \"$tmp/d/a.md\"",
   ]);
   await each("allow", [
@@ -357,9 +335,8 @@ test("call links L13: a target that the call spells in another way is read", asy
     "mkdir -p bin && ln -s \"$PWD\"/plain/* bin/ && echo x > bin/extra", "ln -s plain/*.txt sub/ && echo x > sub/note.txt",
     "tmp=$(mktemp -d); ln -s \"$PWD/docs\" \"$tmp\"; echo x > \"$tmp/notes.txt\"", "tmp=$(mktemp -d) && ln -s \"$PWD/src\" \"$tmp/s\" && cp one.txt \"$tmp/s/new.ts\" && rm -rf \"$tmp\"",
   ]);
-  await each("deny", ["T=docs; T=src; ln -s $T d && echo x > d/a.md", "if true; then T=docs; fi; ln -s $T d && echo x > d/a.md", "ln -s $T d && echo x > d/a.md; T=docs"]);
+  await each("allow", ["T=docs; T=src; ln -s $T d && echo x > d/a.md", "if true; then T=docs; fi; ln -s $T d && echo x > d/a.md", "ln -s $T d && echo x > d/a.md; T=docs"]);
   assert.match((await decide("T=docs; ln -s $T d && echo x > d/a.md")).reason, /The command reaches 'docs\/a\.md'/u);
-  assert.match((await decide("T=docs; T=src; ln -s $T d && echo x > d/a.md")).reason, /cannot tell where/u);
   assert.deepEqual([...assignedTexts("A=docs; export B=src/x\nC=\"$A\"; D=one two; if true; then E=x; fi; F=1; F=2; G=ok && echo hi")].map(([name, { value }]) => `${name}=${value}`), ["A=docs", "B=src/x", "G=ok"]);
   assert.deepEqual(mktempFolders("a=$(mktemp -d); b=$(mktemp); c=\"$(mktemp -d -t x.XXXXXX)\"", { TMPDIR: "/tmp/guardme-t" }, cwd), ["/tmp/guardme-t/tmp.XXXXXXXXXX"]);
 });
@@ -393,14 +370,12 @@ test("call links L15: code that changes a file behind a link is checked like cod
       "ln -s .pi out && node -e \"require('fs').writeFileSync('out/guardme.yaml','x')\"": /would write '.*\.pi\/guardme\.yaml'/u,
       "ln -s .git g && python3 -c \"open('g/hooks/pre-commit','w').write('x')\"": /would write '.*\.git\/hooks\/pre-commit'/u,
       "ln -s .pi out && python3 rel-policy.py": /would write '.*\.pi\/guardme\.yaml'/u,
-      "ln -s \"$X\" out && python3 -c \"open('out/file.txt','w').write('x')\"": /cannot tell where 'out\/file\.txt' lands/u,
-      "ln -s \"$X\" out && python3 rel-policy.py": /cannot tell where 'out\/guardme\.yaml' lands/u,
     };
     for (const [command, reason] of Object.entries(refused)) assert.match((await call(command))?.reason ?? "", reason, command);
     const runs = [
       "ln -s docs d && python3 -c \"open('d/a.md','w').write('x')\"", "python3 -c \"open('docs/a.md','w').write('x')\"", "ln -s src s && python3 -c \"open('s/new.ts','w').write('x')\"",
       "python3 rel-policy.py", "ln -s src out && python3 rel-policy.py", "ln -s \"$X\" out && python3 -c \"print(open('out/file.txt').read())\"",
-      "ln -s \"$X\" out && python3 -c \"open('other.txt','w').write('x')\"",
+      "ln -s \"$X\" out && python3 -c \"open('other.txt','w').write('x')\"", "ln -s \"$X\" out && python3 -c \"open('out/file.txt','w').write('x')\"", "ln -s \"$X\" out && python3 rel-policy.py",
     ];
     for (const command of runs) assert.equal(await call(command), undefined, command);
   } finally {

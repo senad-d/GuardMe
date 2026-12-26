@@ -192,14 +192,15 @@ test("secret stores K4: the stores of the home folder are read, each under its n
   await writeFile(join(moved, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "synthetic-moved-agent-Value-0063" } }));
   await writeFile(join(moved, "settings.json"), JSON.stringify({ token: "synthetic-moved-settings-Value-0064" }));
   assert.deepEqual(labels(await projectFileValues(project, { PI_CODING_AGENT_DIR: moved }, {})), ["Authorization in .pi/mcp.json", `key in ${join(moved, "auth.json")}`]);
-  await mkdir(join(project, "agent-here"));
-  await writeFile(join(project, "agent-here", "models.json"), JSON.stringify({ providers: { local: { apiKey: "synthetic-relative-agent-Value-0065" } } }));
-  assert.deepEqual(labels(await projectFileValues(project, { PI_CODING_AGENT_DIR: "agent-here" }, {})), ["Authorization in .pi/mcp.json", "apiKey in agent-here/models.json"]);
+  const beside = join(dirname(project), "agent-beside");
+  await mkdir(beside);
+  await writeFile(join(beside, "models.json"), JSON.stringify({ providers: { local: { apiKey: "synthetic-relative-agent-Value-0065" } } }));
+  assert.deepEqual(labels(await projectFileValues(project, { PI_CODING_AGENT_DIR: "../agent-beside" }, {})), ["Authorization in .pi/mcp.json", `apiKey in ${join(beside, "models.json")}`]);
   assert.deepEqual(labels(await projectFileValues(project, { PI_CODING_AGENT_DIR: "" }, {})), ["Authorization in .pi/mcp.json"]);
   assert.equal(await hidden("synthetic-sk-ant-api03-Value-0001", {}), "synthetic-sk-ant-api03-Value-0001");
 
   await writeFile(join(home, ".vault-token"), "hvs.synthetic0051ChangedValueBBBB\n");
-  assert.equal(await hidden("hvs.synthetic0020TokenValueAAAA hvs.synthetic0051ChangedValueBBBB", { homeDir: home }), `hvs.synthetic0020TokenValueAAAA ${hiddenMarker("token", "~/.vault-token")}`);
+  assert.equal(await hidden("hvs.synthetic0020TokenValueAAAA hvs.synthetic0051ChangedValueBBBB", { homeDir: home }), `[hidden by GuardMe: vault-token] ${hiddenMarker("token", "~/.vault-token")}`);
   await Promise.all(Array.from({ length: MAX_STORE_FOLDER_FILES + 8 }, (_, index) => writeFile(join(home, ".ssh", `a-key-${String(index).padStart(3, "0")}`), `${PRIVATE_KEY}\n`)));
   const publicKeys = Array.from({ length: MAX_STORE_FOLDER_FILES }, (_, index) => `a-key-${String(index).padStart(3, "0")}.pub`);
   await Promise.all(publicKeys.map((name) => writeFile(join(home, ".ssh", name), `${keyOf("in-public")}\n`)));

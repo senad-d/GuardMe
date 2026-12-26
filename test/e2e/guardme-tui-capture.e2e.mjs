@@ -8,12 +8,12 @@ import { DEFAULT_TUI_ARTIFACT_PATH, captureGuardMeTuiPanels } from "./helpers/tu
 
 const DEFAULT_POLICY = createBuiltInDefaultPolicy();
 const DEFAULT_POLICY_RULE_COUNT = countPolicyRules(DEFAULT_POLICY);
-const MERGED_DEFAULT_POLICY_RULE_COUNT = countPolicyRules(
-  mergePolicyConfigs([
-    sourcePolicyConfig("builtin", DEFAULT_POLICY),
-    sourcePolicyConfig("local", DEFAULT_POLICY),
-  ]).config,
-);
+const MERGED_DEFAULT_POLICY = mergePolicyConfigs([
+  sourcePolicyConfig("builtin", DEFAULT_POLICY),
+  sourcePolicyConfig("local", DEFAULT_POLICY),
+]).config;
+const MERGED_DEFAULT_POLICY_RULE_COUNT = countPolicyRules(MERGED_DEFAULT_POLICY);
+const PROTECTED_POLICY_RULE_COUNT = MERGED_DEFAULT_POLICY.readOnlyPaths.filter(({ pattern }) => pattern.includes("guardme")).length;
 
 test("GuardMe TUI capture writes one sanitized panel artifact", { timeout: 60_000 }, async () => {
   const { artifactPath } = await captureGuardMeTuiPanels({ artifactPath: DEFAULT_TUI_ARTIFACT_PATH });
@@ -65,7 +65,8 @@ test("GuardMe TUI capture writes one sanitized panel artifact", { timeout: 60_00
   assert.match(artifact, /Project state\s+\.pi\/agent\/guardme-state\.jsonl/);
   assert.match(artifact, /RULES/);
   assert.match(artifact, /CATEGORY MATCHES\s+COUNT/);
-  assert.match(artifact, /Protected policy files\s+3 matching rules/);
+  assert.ok(PROTECTED_POLICY_RULE_COUNT > 0);
+  assert.match(artifact, new RegExp(`Protected policy files\\s+${PROTECTED_POLICY_RULE_COUNT} matching rules`));
   assert.match(artifact, new RegExp(`Project policy file\\s+${DEFAULT_POLICY_RULE_COUNT} rules in file`));
   assert.match(artifact, /SOURCE \/ TOTAL\s+RULES/);
   assert.match(artifact, new RegExp(`Merged active policy\\s+${MERGED_DEFAULT_POLICY_RULE_COUNT} active rules`));

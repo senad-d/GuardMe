@@ -1,5 +1,5 @@
 ---
-"@senad-d/guardme": patch
+"@senad-d/guardme": minor
 ---
 
 A `dangerousCommands` or `denyCommands` rule holds when an option stands before the subcommand.

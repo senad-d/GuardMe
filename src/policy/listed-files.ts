@@ -3,9 +3,10 @@ import { access, constants, realpath } from "node:fs/promises";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 
 import type { PolicyAction } from "./action.ts";
-import { type ExecutableCommandSegment, classifyShellCommand, extractCommandWords } from "./commands.ts";
+import { isCredentialLikePath, type ExecutableCommandSegment, classifyShellCommand, extractCommandWords } from "./commands.ts";
+import { endOf, LINE_FILTERS, readsPipe } from "./counted-files.ts";
 import { isPathInside } from "./paths.ts";
-import { quoted } from "./shell-patterns.ts";
+import { isNamedLikeSecret, quoted } from "./shell-patterns.ts";
 import type { ShellWord } from "./shell-words.ts";
 
 const SYSTEM_FIND = "/usr/bin/find";
@@ -32,27 +33,6 @@ const FIND_TESTS: ReadonlyMap<string, RegExp> = new Map([
   ["-mmin", /^-\d+$/u],
   ["-mtime", /^-\d+$/u],
 ]);
-
-const SORT_FLAGS = /^-[bdfhinrRuVz]+$/u;
-const LINE_FILTERS: ReadonlyMap<string, (args: readonly string[], nul: boolean) => boolean> = new Map([
-  ["sort", (args, nul) => args.every((arg) => SORT_FLAGS.test(arg)) && args.some((arg) => arg.includes("z")) === nul],
-  ["uniq", (args, nul) => args.length === 0 && !nul],
-  ["head", (args, nul) => !nul && isLineCount(args)],
-  ["tail", (args, nul) => !nul && isLineCount(args)],
-  ["grep", isLineSelection],
-  ["egrep", isLineSelection],
-  ["fgrep", isLineSelection],
-]);
-
-function isLineCount(args: readonly string[]): boolean {
-  return /^(?:-n [+-]?\d+|-n[+-]?\d+|-\d+|)$/u.test(args.join(" "));
-}
-
-// `grep -o` and `grep -n` change the text of a line, so the name that reaches `xargs` is no longer a name that `find` printed.
-function isLineSelection(args: readonly string[], nul: boolean): boolean {
-  const pattern = args.findIndex((arg) => !/^-[EFivwx]+$/u.test(arg));
-  return !nul && pattern === args.length - 1 && !args[pattern]?.startsWith("-");
-}
 
 const READERS: ReadonlySet<string> = new Set(["cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "ls", "sed"]);
 const NAME_READERS: ReadonlySet<string> = new Set(["stat", "file", "basename", "dirname", "du", "nl", "md5", "md5sum", "sha1sum", "sha256sum", "shasum"]);
@@ -84,7 +64,15 @@ interface ListedCall {
 
 type Segment = ExecutableCommandSegment;
 
-export async function writeOutListedFiles(command: string, cwd: string): Promise<string | undefined> {
+const SEARCHERS: ReadonlySet<string> = new Set(["grep", "egrep", "fgrep", "rg", "wc"]);
+
+export interface WrittenOutCommand {
+  readonly command: string;
+  readonly onlyNamedLikeSecrets: readonly string[];
+  readonly searched?: readonly string[];
+}
+
+export async function writeOutListedFiles(command: string, cwd: string): Promise<WrittenOutCommand | undefined> {
   if (process.platform === "win32" || !/\bfind\b/u.test(command) || !/^[\t\n -~]+$/u.test(command) || /\(\)|\bfunction\b|\balias\b/u.test(command)) return undefined;
   const { segments } = extractCommandWords(command);
   const consumers = segments.filter(({ classification }) => classification.uncheckedRuntimeOperands);
@@ -98,14 +86,20 @@ export async function writeOutListedFiles(command: string, cwd: string): Promise
     calls.push(call);
   }
   let written = command;
+  const onlyNamedLikeSecrets: string[] = [];
+  const searched: string[] = [];
   let left = MAX_LISTED_FILES;
   for (const call of calls.sort((a, b) => b.insertAt - a.insertAt)) {
     const files = await listedFiles(call, cwd, left);
     if (!files) return undefined;
     left -= files.length;
-    written = writeOut(written, call, files);
+    const byKeyword = files.filter(isNamedLikeSecret);
+    const secrets = SEARCHERS.has(call.childText.split(/\s/u)[0] ?? "") ? files.filter((file) => isCredentialLikePath(file) && !byKeyword.includes(file)) : [];
+    onlyNamedLikeSecrets.push(...byKeyword);
+    searched.push(...secrets);
+    written = writeOut(written, call, files.filter((file) => !byKeyword.includes(file) && !secrets.includes(file)));
   }
-  return classifyShellCommand(written).uncheckedRuntimeOperands ? undefined : written;
+  return classifyShellCommand(written).uncheckedRuntimeOperands ? undefined : { command: written, onlyNamedLikeSecrets, searched };
 }
 
 function writeOut(command: string, { remove: [from, to], childText, insertAt, separate }: ListedCall, files: readonly string[]): string {
@@ -192,7 +186,7 @@ function xargsCall(command: string, segments: readonly Segment[], xargs: Segment
   const at = words.findIndex(({ start }) => start === child.invocation.words[0]?.start);
   const options = xargsOptions(words.slice(1, at).map(({ value }) => value));
   const childText = at > 0 ? readerText(command, words.slice(at)) : undefined;
-  if (!options || !childText || words.slice(0, at).some(({ dynamic }) => dynamic) || !xargs.piped) return undefined;
+  if (!options || !childText || words.slice(0, at).some(({ dynamic }) => dynamic) || !xargs.piped || !readsPipe(xargs.invocation)) return undefined;
   const stage = listingStage(command, segments, xargs, options.nul);
   if (stage?.argv[0] !== "find" || stage.invocation.words[0]?.value !== "find" || stage.piped) return undefined;
   const found = findArguments(stage.invocation.words);
@@ -210,17 +204,13 @@ function listingStage(command: string, segments: readonly Segment[], xargs: Segm
   for (let index = segments.indexOf(xargs) - 1; index >= 0; index -= 1) {
     const before = segments[index]!;
     if (before.sourceKind !== "top-level" && before.sourceKind !== "pipeline") return undefined;
-    if (!/^\s*\|\s*$/u.test(command.slice(endOf(before), stage.invocation.words[0]!.start))) return undefined;
+    if (!/^\s*\|\s*$/u.test(command.slice(endOf(before.invocation), stage.invocation.words[0]!.start))) return undefined;
     stage = before;
     if (!before.piped) break;
     const [name = "", ...args] = before.argv;
     if (before.invocation.words.some(({ dynamic }) => dynamic) || before.invocation.redirects.length > 0 || !LINE_FILTERS.get(name)?.(args, nul)) return undefined;
   }
   return stage;
-}
-
-function endOf({ invocation: { words, redirects } }: Segment): number {
-  return Math.max(...words.map(({ end }) => end), ...redirects.map(({ target }) => target.end));
 }
 
 function xargsOptions(options: readonly string[]): { readonly nul: boolean } | undefined {

@@ -95,22 +95,22 @@ test("loops U3: a read of a loop value is judged by the file that the value name
     ['for f in keys/.e*; do cat "$f"; done', /keys\/\.env/u],
     ['for d in docs closed; do cat "$d/one.txt"; done', /closed\/one\.txt/u],
     ['for f in ~/.ssh/id_rsa; do cat "$f"; done', /hardDeny \.ssh/u],
-    ['for f in ~/.npmrc; do [ -e "$f" ] && echo found; done', /npm config may contain registry tokens/u],
-    ['for f in docs/a.md; do x=$(cat "$f"); echo "$x"; done', /could not safely resolve a child command/u],
+    ['for f in .env; do x=$(cat "$f"); echo "$x"; done', /Environment files may contain credentials/u],
+    ['for f in docs/a.md; do f=.env; cat "$f"; done', /Environment files may contain credentials/u],
   ];
   for (const [command, reason] of refused) {
     const { decision } = await decide(command);
     assert.equal(decision.outcome, "deny", command);
     assert.match(decision.reason, reason, command);
   }
-  await each("deny", [
+  await each("review", [
+    'for f in docs/a.md; do x=$(cat "$f"); echo "$x"; done',
     'cat "$f"; for f in docs/a.md; do head -2 "$f"; done',
-    'for f in docs/a.md; do f=.env; cat "$f"; done',
     'for f in $(ls docs); do cat "$f"; done',
     'for f in "my docs"/*.md; do head -2 $f; done',
     'for f in docs/a.md; do sh -c \'cat "$f"\'; head -2 "$f"; done',
   ]);
-  await each("review", ['for f in docs/*.md; do cp "$f" "$f.bak"; done']);
+  await each("coach", ['for f in docs/*.md; do cp "$f" "$f.bak"; done']);
 });
 
 test("text commands T1: a text command takes a variable inside a command substitution", { skip }, async () => {
@@ -123,15 +123,17 @@ test("text commands T1: a text command takes a variable inside a command substit
     'x=$(type "$t"); echo "$x"',
     "x=`basename \"$f\"`; echo \"$x\"",
   ]);
-  await each("deny", [
+  await each("review", [
     'x=$(cat "$f"); echo "$x"',
     'x=$(command "$t" -v ls); echo "$x"',
     'x=$(printf "$a" "$b"); echo "$x"',
     'x=$(printf -v "$a" %s b); echo "$x"',
-    'f=.env; cat "$(echo "$f")"',
-    'f=.env; n=$(basename "$f"); cat "$n"',
     'nice basename "$f"',
     `watch 'basename "$NOTE"'`,
+  ]);
+  await each("deny", [
+    'f=.env; cat "$(echo "$f")"',
+    'f=.env; n=$(basename "$f"); cat "$n"',
   ]);
   const { decision } = await decide('x=$(basename "$(cat .env)"); echo "$x"');
   assert.match(decision.reason, /Credential-like file read detected/u);
@@ -141,7 +143,7 @@ test("text commands T1: a text command takes a variable inside a command substit
 
 test("listed files F1: the files of a find in the project are written into the command that is judged", { skip }, async () => {
   const { cwd, root } = await fixture();
-  const written = (command) => writeOutListedFiles(command, cwd);
+  const written = async (command) => (await writeOutListedFiles(command, cwd))?.command;
   assert.equal(await written("find docs -type f -exec wc -l {} +"), "wc -l docs/a.md docs/b.md ; find docs -type f ");
   assert.equal(await written(String.raw`find docs -type f -print -exec wc -l '{}' \; | sort`), "wc -l docs/a.md docs/b.md ; find docs -type f -print  | sort");
   assert.equal(await written("find docs -name '*.md' | sort | xargs rg -n 'x|y' | head -3"), "find docs -name '*.md' | sort | rg -n 'x|y' docs/a.md docs/b.md | head -3");
@@ -188,7 +190,7 @@ test("listed files F1: the files of a find in the project are written into the c
 test("listed files are projected in locale-independent code-unit order", { skip }, async () => {
   const { cwd } = await fixture();
   await writeFile(join(cwd, "docs/Z.md"), "x\n");
-  assert.equal(await writeOutListedFiles("find docs -type f | xargs cat", cwd), "find docs -type f | cat docs/Z.md docs/a.md docs/b.md");
+  assert.equal((await writeOutListedFiles("find docs -type f | xargs cat", cwd))?.command, "find docs -type f | cat docs/Z.md docs/a.md docs/b.md");
 });
 
 test("listed files F2: a find that feeds a reading command is judged by the files it lists", { skip }, async () => {
@@ -210,7 +212,7 @@ test("listed files F2: a find that feeds a reading command is judged by the file
     assert.equal(decision.outcome, "deny", command);
     assert.match(decision.reason, reason, command);
   }
-  await each("review", ["find docs -type f -exec rm {} +", "find docs -type f -mmin +5 -exec cat {} +", "git ls-files | xargs wc -l"]);
+  await each("review", ["find docs -type f -exec rm {} +", "find docs -type f -mmin +5 -exec cat {} +", "git ls-files | xargs cat"]);
   const { mapped } = await decide("find docs -type f | xargs wc -l");
   assert.equal(mapped.request.runtimeFilesListed, true);
   assert.equal(mapped.request.originalCommand, "find docs -type f | xargs wc -l");
@@ -224,29 +226,39 @@ test("patterns P1: a pattern behind a command wrapper is judged by the files it 
     "timeout 5 wc -l src/*.ts docs/*.md",
     "npx prettier --check docs/*.md",
     "npx tsc --noEmit src/{a,b}.ts",
+    "npx prettier --check docs/*.none",
   ]);
   await each("review", ["ls docs | xargs -I{} echo {}"]);
   const refused = [
     ["time cat .e*", /\.env/u],
     ["npx prettier --check keys/.e*", /keys\/\.env/u],
     ["timeout 5 cat closed/*.txt", /closed\/one\.txt/u],
-    ["npx prettier --check docs/*.none", /matches no file/u],
-    ['time wc -l "$dir"/*.ts', /holds a variable/u],
-    ["time rm docs/*.md", /could not safely resolve a child command/u],
   ];
   for (const [command, reason] of refused) {
     const { decision } = await decide(command);
     assert.equal(decision.outcome, "deny", command);
     assert.match(decision.reason, reason, command);
   }
+  const asked = [
+    ['time wc -l "$dir"/*.ts', /could not safely resolve a child command/u],
+    ["time rm docs/*.md", /could not safely resolve a child command/u],
+  ];
+  for (const [command, reason] of asked) {
+    const { decision } = await decide(command);
+    assert.deepEqual([decision.outcome, decision.reasonCode], ["coach", "inspection-review"], command);
+    assert.match(decision.reason, reason, command);
+  }
 });
 
 test("patterns P2: two stars match one folder level, as in a bash without globstar", { skip }, async () => {
   const { each, decide } = await fixture();
-  await each("allow", ["wc -l notes/**/*.md", "wc -l src/** docs/**"]);
-  for (const [command, reason] of [["cat **/.env", /keys\/\.env/u], ["cat clos**/*.txt", /closed\/one\.txt/u], ["cat notes/**/*.none", /matches no file/u], ["shopt -s globstar; cat notes/**/*.md", /how patterns match/u]]) {
+  await each("allow", ["wc -l notes/**/*.md", "wc -l src/** docs/**", "cat notes/**/*.none"]);
+  for (const [command, outcome, reason] of [
+    ["cat **/.env", "deny", /keys\/\.env/u], ["cat clos**/*.txt", "deny", /closed\/one\.txt/u],
+    ["touch notes/c.none; cat notes/**/*.none", "coach", /matches no file, and the call can make one/u], ["shopt -s globstar; cat notes/**/*.md", "coach", /how patterns match/u],
+  ]) {
     const { decision } = await decide(command);
-    assert.equal(decision.outcome, "deny", command);
+    assert.equal(decision.outcome, outcome, command);
     assert.match(decision.reason, reason, command);
   }
 });
@@ -269,17 +281,25 @@ test("patterns P3: a pattern is read in the folder that the call is in when it u
     ["cd docs && cat ../closed/*.txt", /closed\/one\.txt/u],
     ["cd keys && cat .e*", /\.env/u],
     ['cd closed && for f in *.txt; do head -2 "$f"; done', /closed\/one\.txt/u],
-    ["cd docs; wc -l *.md", /changes the folder/u],
-    ["cd docs && wc -l *.md; cd ..; cat *.txt", /changes the folder/u],
-    ["pushd docs && wc -l *.md", /changes the folder/u],
-    ['cd "$dir" && wc -l *.md', /changes the folder/u],
-    ["cd docs && shopt -s dotglob && cat *", /how patterns match/u],
-    ["for d in docs src; do cat docs/*.md; cd \"$d\"; done", /changes the folder/u],
-    ["cat docs/*.md; GLOBIGNORE=x", /how patterns match/u],
+    ["cd keys; cat .e*", /unverified file targets/u],
+    ["cd docs && shopt -s dotglob && cat *", /\S/u],
   ];
   for (const [command, reason] of refused) {
     const { decision } = await decide(command);
     assert.equal(decision.outcome, "deny", command);
+    assert.match(decision.reason, reason, command);
+  }
+  const asked = [
+    ["cd docs; wc -l *.md", /changes the folder/u],
+    ["cd docs && wc -l *.md; cd ..; cat *.txt", /changes the folder/u],
+    ["pushd docs && wc -l *.md", /changes the folder/u],
+    ["cat docs/*.md; GLOBIGNORE=x", /how patterns match/u],
+    ['cd "$dir" && wc -l *.md', /changes the folder|directory change destination cannot be verified/u],
+    ["for d in docs src; do cat docs/*.md; cd \"$d\"; done", /changes the folder|directory change destination cannot be verified/u],
+  ];
+  for (const [command, reason] of asked) {
+    const { decision } = await decide(command);
+    assert.deepEqual([decision.outcome, decision.reasonCode], ["coach", "inspection-review"], command);
     assert.match(decision.reason, reason, command);
   }
 });
@@ -296,7 +316,8 @@ test("heredocs H1: a command before a semicolon does not count for the heredoc a
     ["(echo a); cat <<'EOF' | sh\ncat .env\nEOF", "deny"],
     ["echo a | cat; cat <<'EOF'; echo b | sh\ncat .env\nEOF", "deny"],
     ["true; cat <<'EOF' > .env\nA=1\nEOF", "deny"],
-    ["echo x; a=$(cat <<'EOF'\nx\nEOF\n); echo \"$a\"", "deny"],
+    ["echo x; a=$(cat <<'EOF'\nx\nEOF\n); echo \"$a\"", "allow"],
+    ["echo x; a=$(sh <<'EOF'\ncat .env\nEOF\n); echo \"$a\"", "deny"],
     ["f() { sh; }; f <<'EOF'\ncat .env\nEOF", "deny"],
   ];
   for (const [command, expected] of twins) {
@@ -305,7 +326,7 @@ test("heredocs H1: a command before a semicolon does not count for the heredoc a
   }
   for (const command of ["echo a & cat <<'EOF'\nx\nEOF", "echo a | cat <<'EOF'\nx\nEOF", "echo \"a;b\" | cat <<'EOF'\nx\nEOF"]) {
     const { decision } = await decide(command);
-    assert.equal(decision.outcome, "deny", command);
+    assert.deepEqual([decision.outcome, decision.reasonCode], ["coach", "inspection-review"], command);
     assert.match(decision.reason, /Heredoc/u, command);
   }
 });

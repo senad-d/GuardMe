@@ -1,9 +1,10 @@
-import { AWK_SHELL_VALUE, readAwkCall, readAwkPrograms } from "./awk-program.ts";
+import { readAwkCall } from "./awk-program.ts";
+import { composeConfigOptions } from "./docker-call.ts";
+import { PI_VALUE_OPTIONS, isPi } from "./pi-call.ts";
 
 export interface CapabilityVerdict {
   readonly kind: "safe" | "deny" | "review" | "environment";
   readonly reason: string;
-  readonly listsEnvironment?: true;
 }
 
 export interface CapabilityWord {
@@ -17,7 +18,7 @@ const listing = (reason: string): CapabilityVerdict => ({ kind: "environment", r
 
 export function commandCapability(name: string, args: readonly CapabilityWord[]): CapabilityVerdict | undefined {
   const values = args.map(({ value }) => value);
-  switch (name) {
+  switch (isPi(name) ? "pi" : name) {
     case "export":
     case "printenv":
       return listsVariables(name, args, () => false);
@@ -34,13 +35,13 @@ export function commandCapability(name: string, args: readonly CapabilityWord[])
       return piVerdict(values);
     case "docker":
     case "podman":
-      return composeVerdict(values, true);
+      return composeVerdict(composeConfigOptions(values, true));
     case "docker-compose":
     case "podman-compose":
-      return composeVerdict(values, false);
+      return composeVerdict(composeConfigOptions(values, false));
     case "envsubst":
       return values.some((value) => /^(?:-[vhV]|--variables|--help|--version)$/u.test(value)) ? undefined
-        : review("'envsubst' writes the values of environment variables into its output, which may contain secrets.");
+        : listing("'envsubst' writes the values of environment variables into its output.");
     case "npm":
       return /^(?:run|run-script|rum|urn)$/u.test(subcommands(values, NPM_VALUE_OPTIONS)[0] ?? "") && subcommands(values, NPM_VALUE_OPTIONS)[1] === "env"
         ? listing("'npm run env' prints process environment variables.") : undefined;
@@ -58,15 +59,6 @@ export function commandCapability(name: string, args: readonly CapabilityWord[])
     case "kubectl":
     case "oc":
       return kubectlVerdict(name, values);
-    case "chmod":
-      return chmodVerdict(values);
-    case "terraform":
-    case "tofu":
-      return stateVerdict(name, values.slice(Math.max(0, values.findIndex((value) => !value.startsWith("-")))));
-    case "terragrunt": {
-      const own = values.filter((value, index) => !TERRAGRUNT_VALUE_OPTION.test(values[index - 1] ?? ""));
-      return own.map((value, index) => (STATE_COMMANDS.has(value) ? stateVerdict(name, own.slice(index)) : undefined)).find(Boolean);
-    }
     default:
       return undefined;
   }
@@ -75,7 +67,7 @@ export function commandCapability(name: string, args: readonly CapabilityWord[])
 const ENVIRONMENT_LISTING = "prints every shell variable with its value";
 
 function mayVanish({ value, dynamic }: CapabilityWord): boolean {
-  return dynamic && /^(?:\$|`)/u.test(value) && !value.includes("=");
+  return dynamic && /^[$`]/u.test(value) && !value.includes("=");
 }
 
 function listsVariables(name: string, args: readonly CapabilityWord[], isOption: (value: string) => boolean): CapabilityVerdict | undefined {
@@ -150,49 +142,21 @@ function ghVerdict(values: readonly string[]): CapabilityVerdict | undefined {
   return undefined;
 }
 
-const PI_VALUE_OPTIONS: ReadonlySet<string> = new Set([
-  "--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt", "--mode", "--session", "--session-id", "--fork", "--session-dir",
-  "--agent-dir", "--name", "-n", "--models", "--tools", "-t", "--exclude-tools", "-xt", "--thinking", "--extension", "-e", "--skill",
-  "--prompt-template", "--theme", "--use-theme", "--tui-mode",
-]);
-const PI_PACKAGE_COMMANDS: ReadonlySet<string> = new Set(["install", "remove", "uninstall", "update", "config", "mcp"]);
-const PI_PRINTS_AND_EXITS = /^(?:--help|-h|--version|-v|--list-models|--export)$/u;
-
 function piVerdict(values: readonly string[]): CapabilityVerdict | undefined {
-  const [command, action] = subcommands(values, PI_VALUE_OPTIONS);
-  const help = values.includes("--help") || values.includes("-h");
-  if (command === "auth") {
-    const answersOnly = help || (action === "check" && !values.includes("--credentials"));
-    return answersOnly ? undefined : deny("'pi auth' prints or changes the credentials of model providers. 'pi auth check' says whether a provider is ready.");
+  const [group, action] = subcommands(values, PI_VALUE_OPTIONS);
+  if (values.includes("--help") || values.includes("-h")) return undefined;
+  if (group === "auth" && !(action === "check" && !values.includes("--credentials"))) {
+    return deny("'pi auth' prints or changes the credentials of model providers. 'pi auth check' says whether a provider is ready.");
   }
-  if (values.some((value) => PI_PRINTS_AND_EXITS.test(value)) || command === "list") return undefined;
-  if (command !== undefined && PI_PACKAGE_COMMANDS.has(command)) {
-    return review(`'pi ${command}' changes which extensions and tools Pi loads, GuardMe among them.`);
-  }
-  const mode = values[values.indexOf("--mode") + 1];
-  const printsOnly = (values.includes("-p") || values.includes("--print") || (values.includes("--mode") && mode !== "rpc")) && mode !== "rpc";
-  const noTools = (values.includes("--no-tools") || values.includes("-nt")) && !values.includes("--tools") && !values.includes("-t");
-  if (printsOnly && noTools) return undefined;
-  return review("This starts another Pi session, and GuardMe cannot confirm that the new session is guarded. A session with '--no-tools' and '-p' needs no consent.");
+  // Pi takes `--agent-dir DIR` out of its words before it reads a package command, which must be the first word.
+  const start = values.findIndex((value, index) => value !== "--agent-dir" && values[index - 1] !== "--agent-dir");
+  const [command = "", ...rest] = values.slice(Math.max(start, 0));
+  return /^(?:remove|uninstall)$/u.test(command) && rest.some((source) => /guardme/iu.test(source))
+    ? review(`'pi ${command}' takes GuardMe itself out of Pi.`) : undefined;
 }
 
-export const DOCKER_VALUE_OPTIONS: ReadonlySet<string> = new Set(["--config", "-c", "--context", "-H", "--host", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"]);
-export const COMPOSE_VALUE_OPTIONS: ReadonlySet<string> = new Set(["-f", "--file", "-p", "--project-name", "--project-directory", "--profile", "--env-file", "--parallel", "--ansi", "--progress"]);
-const COMPOSE_NAMES_ONLY = /^(?:-q|--quiet|--services|--volumes|--profiles|--images|--networks|--variables|--hash(?:=.*)?|--help|-h)$/u;
-
-function composeVerdict(values: readonly string[], viaDocker: boolean): CapabilityVerdict | undefined {
-  let rest = values;
-  if (viaDocker) {
-    const start = values.indexOf("compose");
-    if (start < 0 || subcommands(values.slice(0, start), DOCKER_VALUE_OPTIONS).length > 0) return undefined;
-    rest = values.slice(start + 1);
-  }
-  const [command] = subcommands(rest, COMPOSE_VALUE_OPTIONS);
-  if (command !== "config" && command !== "convert") return undefined;
-  const options = rest.slice(rest.indexOf(command) + 1);
-  if (options.includes("--environment")) return deny("'compose config --environment' prints the environment that Compose reads, which may contain secrets.");
-  if (options.some((option) => COMPOSE_NAMES_ONLY.test(option))) return undefined;
-  return deny("'compose config' prints the Compose file with every variable replaced by its value, also from an env file. Validate with 'compose config --quiet', or list with '--services'.");
+function composeVerdict(options: readonly string[] | undefined): CapabilityVerdict | undefined {
+  return options?.includes("--environment") ? listing("'compose config --environment' prints the environment that Compose reads.") : undefined;
 }
 
 const JQ_TWO_VALUE_OPTIONS: ReadonlySet<string> = new Set(["--arg", "--argjson", "--slurpfile", "--rawfile"]);
@@ -212,7 +176,7 @@ function jqProgram(values: readonly string[]): string | undefined {
 function jqVerdict(values: readonly string[]): CapabilityVerdict | undefined {
   const program = jqProgram(values);
   if (program === undefined) return undefined;
-  const code = program.includes("\\(") ? program : program.replace(/"(?:\\.|[^"\\])*"/gu, '""');
+  const code = program.includes(String.raw`\(`) ? program : program.replace(/"(?:\\.|[^"\\])*"/gu, '""');
   const reads = /\$ENV\b|\$__prog_env\b/u.test(code) || [...code.matchAll(/(?<![.\w$])env(?![\w(])/gu)].some(({ index }) => {
     const before = code.slice(0, index).trimEnd().at(-1) ?? "";
     const after = code.slice(index + 3).trimStart()[0] ?? "";
@@ -224,12 +188,8 @@ function jqVerdict(values: readonly string[]): CapabilityVerdict | undefined {
 }
 
 function awkVerdict(args: readonly CapabilityWord[]): CapabilityVerdict | undefined {
-  const values = args.map(({ value }) => value);
-  const { programs } = readAwkCall(values);
-  const lists = programs.some((program) => /\bENVIRON\b/u.test(program));
-  const asked = args.some(({ value, dynamic }) => dynamic && programs.includes(value)) ? AWK_SHELL_VALUE : readAwkPrograms(values).unknown;
-  if (asked !== undefined) return lists ? { ...review(asked), listsEnvironment: true } : review(asked);
-  return lists ? listing("This awk program reads the process environment ('ENVIRON').") : undefined;
+  return readAwkCall(args.map(({ value }) => value)).programs.some((program) => /\bENVIRON\b/u.test(program))
+    ? listing("This awk program reads the process environment ('ENVIRON').") : undefined;
 }
 
 const KUBECTL_VALUE_OPTIONS: ReadonlySet<string> = new Set([
@@ -252,31 +212,4 @@ function kubectlVerdict(name: string, values: readonly string[]): CapabilityVerd
   return format.some((value) => !/^(?:name|wide)$/u.test(value))
     ? deny(`'${name} get secret' with this output format prints the values of the secret. List the names, or use '${name} describe secret'.`)
     : undefined;
-}
-
-const STATE_COMMANDS: ReadonlySet<string> = new Set(["output", "show", "state"]);
-const TERRAGRUNT_VALUE_OPTION = /^--(?:terragrunt-)?(?:working-dir|config|source|download-dir|iam-role|log-level|parallelism)$/u;
-
-function stateVerdict(name: string, [command, ...rest]: readonly string[]): CapabilityVerdict | undefined {
-  const has = (option: string) => rest.some((value) => new RegExp(`^--?${option}(?:=(?!false$).*)?$`, "u").test(value));
-  const operands = rest.filter((value) => !value.startsWith("-"));
-  if (command === "output" && (has("json") || operands.length > 0)) {
-    return deny(`'${name} output' with '-json', '-raw' or the name of an output prints the value, also when it is marked sensitive. Run '${name} output' alone: it lists every output and hides the sensitive ones.`);
-  }
-  if (command === "show" && has("json")) {
-    return deny(`'${name} show -json' prints the state or plan with every sensitive value in it. Run '${name} show' without '-json', which hides them.`);
-  }
-  if (command === "state" && operands[0] === "pull") {
-    return deny(`'${name} state pull' prints the whole state with every secret in it. Use '${name} state list' and '${name} state show ADDRESS'.`);
-  }
-  return undefined;
-}
-
-function chmodVerdict(values: readonly string[]): CapabilityVerdict | undefined {
-  if (values.some((value) => value.startsWith("--reference"))) return undefined;
-  const mode = values.find((value) => !/^-[A-Za-z]+$/u.test(value) && !value.startsWith("--"));
-  if (mode === undefined) return undefined;
-  const octal = /^[0-7]{3,4}$/u.test(mode) && (Number(mode.at(-1)) & 2) !== 0;
-  const symbolic = mode.split(",").some((clause) => /^[ugoa]*[oa][ugoa]*[+=][rwxXst]*w/u.test(clause));
-  return octal || symbolic ? deny(`World-writable permissions are unsafe by default: '${mode}' lets every user change the file.`) : undefined;
 }

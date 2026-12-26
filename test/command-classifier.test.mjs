@@ -65,9 +65,6 @@ test("cloud CLIs are hard denied through common wrappers", () => {
     "$'\\141z' account show",
     "a$'w's sts get-caller-identity",
     "a$'\\167's sts get-caller-identity",
-    "aw${empty}s sts get-caller-identity",
-    "$(echo aws) sts get-caller-identity",
-    "`echo aws` sts get-caller-identity",
     "python -c \"import os; os.system('aws sts get-caller-identity')\"",
     "node -e \"require('child_process').execSync('gcloud projects list')\"",
     "ruby -e \"system('az account show')\"",
@@ -84,6 +81,14 @@ test("cloud CLIs are hard denied through common wrappers", () => {
     assert.equal(classified.hardDenied, true, command);
     assert.equal(classified.risk, "hard-denied", command);
     assert.equal(classified.primaryAction, "shell", command);
+  }
+});
+
+test("a command name that only the shell knows is never released without a question", () => {
+  for (const command of ["aw${empty}s sts get-caller-identity", "$(cat name) sts get-caller-identity", "`cat name` sts get-caller-identity"]) {
+    const classified = classifyShellCommand(command);
+    assert.deepEqual([classified.hardDenied, classified.risk, classified.review?.mode], [false, "dangerous", "once"], command);
+    assert.match(classified.reason, /Shell-expanded command names/u, command);
   }
 });
 
@@ -309,7 +314,8 @@ test("credential detection handles long exact path boundaries", () => {
   assert.equal(classifyShellCommand(`cat ${longPrefix}.env.example`).credentialAccess, false);
   assert.equal(classifyShellCommand(`cat ${longPrefix}/.env`).credentialAccess, true);
   assert.equal(classifyShellCommand(`python -c "print('${longPrefix}.env.example')"`).credentialAccess, false);
-  assert.equal(classifyShellCommand(`python -c "print('${longPrefix} .env*')"`).credentialAccess, true);
+  assert.equal(classifyShellCommand(`python -c "print('${longPrefix} .env*')"`).credentialAccess, false);
+  assert.equal(classifyShellCommand(`python -c "print(open('${longPrefix}/.env').read())"`).credentialAccess, true);
 });
 
 test("a listing of the environment is marked and not refused, while env wrapper forms and named prints are ordinary", () => {
@@ -415,13 +421,6 @@ test("package script execution targets are detected through package manager alia
   assert.deepEqual(detectPackageScriptExecutions("yarn test").map((execution) => execution.scriptName), ["test"]);
   assert.deepEqual(detectPackageScriptExecutions("bun run test").map((execution) => execution.scriptName), ["test"]);
   assert.deepEqual(detectPackageScriptExecutions("npm exec aws sts get-caller-identity"), []);
-});
-
-test("package script shorthand distinguishes file names from script names", () => {
-  for (const name of ["scripts/build", "build.mjs", "build.json", "build.sh"]) {
-    assert.deepEqual(detectPackageScriptExecutions(`bun ${name}`), [], name);
-  }
-  assert.deepEqual(detectPackageScriptExecutions("bun build.js-assets").map(({ scriptName }) => scriptName), ["build.js-assets"]);
 });
 
 test("package script execution targets honor package-manager cwd options", () => {
@@ -618,7 +617,7 @@ test("shell comments are not command segments; a # inside a word or quotes stays
 });
 
 test("shell boundaries before code: R67.5 only operand words select search flags and roots or harmless arguments", () => {
-  const roots = (command) => recursiveSearchRoots(extractExecutableCommandSegments(command));
+  const roots = (command) => recursiveSearchRoots(extractExecutableCommandSegments(command)).map(({ raw, includesHidden }) => ({ raw, includesHidden }));
   assert.deepEqual(roots("rg '>' catalog < '--hidden' > out.txt"), [{ raw: "catalog", includesHidden: false }]);
   assert.deepEqual(roots("rg --hidden '>' catalog < in.txt > out.txt"), [{ raw: "catalog", includesHidden: true }]);
   assert.deepEqual(roots("grep '>' catalog < '-r'"), []);

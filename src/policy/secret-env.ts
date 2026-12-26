@@ -3,6 +3,7 @@ import { basename } from "node:path";
 import { extractCommandWords, type CommandWords, type ExecutableCommandSegment } from "./commands.ts";
 import { curlShowsRequest } from "./curl.ts";
 import type { ShellWord } from "./shell-words.ts";
+import { loopsOf } from "./variable-programs.ts";
 
 export interface SecretPrint {
   readonly name: string;
@@ -80,13 +81,21 @@ export function isSecretEnvName(name: string): boolean {
   return !PLAIN_ENDINGS.has(last) && parts.some((part, index) => (SECRET_PARTS.has(part) || endsInSecretWord(part)) && !isPublicKey(part, index));
 }
 
+// git reads the name of a setting from each GIT_CONFIG_KEY_<n>, and the name of a "url" setting can hold a login.
+const GIT_SETTING_NAME = /^GIT_CONFIG_KEY_\d+$/u;
+const ADDRESS_LOGIN = /:\/\/[^/\s]*@/u;
+
+export function namesGitSetting(name: string, value: string): boolean {
+  return GIT_SETTING_NAME.test(name) && !ADDRESS_LOGIN.test(value);
+}
+
 const PRINTERS: ReadonlySet<string> = new Set(["echo", "printf", "print"]);
 const FILTERS: ReadonlySet<string> = new Set([
   "awk", "base32", "base64", "bat", "cat", "column", "cut", "fmt", "fold", "grep", "ggrep", "head", "hexdump", "jq", "less", "more", "nl", "od", "paste",
   "rev", "rg", "sed", "sort", "strings", "tac", "tail", "tee", "tr", "uniq", "xargs", "xxd", "yq",
 ]);
 const SHOWN_TARGETS: ReadonlySet<string> = new Set(["/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/fd/1", "/dev/fd/2"]);
-const REFERENCE = /\$(?:([A-Za-z_]\w*)|\{(!?)([A-Za-z_]\w*)([^}]*)\})/gu;
+const REFERENCE_NAME = /\$(?:([A-Za-z_]\w*)|\{(!?)([A-Za-z_]\w*))/gu;
 const ASSIGNMENT = /^([A-Za-z_]\w*)\+?=(.*)$/su;
 const DECLARERS: ReadonlySet<string> = new Set(["export", "local", "declare", "typeset", "readonly"]);
 const READERS: ReadonlySet<string> = new Set(["read", "mapfile", "readarray"]);
@@ -104,7 +113,8 @@ export const SECRET_VARIABLES_ENV = "GUARDME_SECRET_VARIABLES";
 
 export function printedSecretVariable(command: string, environment: Readonly<Record<string, string | undefined>>, startedBy?: string): SecretPrint | undefined {
   const declared = new Set((environment[SECRET_VARIABLES_ENV] ?? "").split(/[\s,]+/u).filter(Boolean));
-  const inherited = Object.keys(environment).filter((name) => environment[name] && (declared.has(name) || isSecretEnvName(name)));
+  const inherited = Object.entries(environment).flatMap(([name, value]) =>
+    value && (declared.has(name) || (isSecretEnvName(name) && !namesGitSetting(name, value))) ? [name] : []);
   if (inherited.length === 0) return undefined;
   const words = extractCommandWords(command);
   const carried = carriedSecrets(command, words, inherited);
@@ -121,19 +131,29 @@ export function printedSecretVariable(command: string, environment: Readonly<Rec
 
   for (const [index, segment] of words.segments.entries()) {
     const printer = basename(segment.argv[0] ?? "");
-    const next = words.segments[index + 1];
-    const receiver = next?.piped ? basename(next.argv[0] ?? "") : undefined;
-    const shown = receiver === undefined ? !writesToFile(segment) : FILTERS.has(receiver);
-    const printed = PRINTERS.has(printer) && shown && !segment.argv[1]?.startsWith("-v") ? segment.effectiveWords.slice(1) : [];
-    const fed = FILTERS.has(printer) ? segment.invocation.redirects.filter(({ operator }) => operator.endsWith("<<<")).map(({ target }) => target) : [];
-    const printsNames = printer === "printenv" || (/^(?:declare|typeset)$/u.test(printer) && segment.argv.some((arg) => /^-\w*p/u.test(arg)));
-    const named = printsNames ? segment.argv.slice(1).find((arg) => carried.has(arg)) : undefined;
-    const name = named ?? carriedIn([...printed, ...fed]);
+    const name = printedSecretIn(segment, words.segments[index + 1], printer, carried, carriedIn);
     if (name) return found(name, printer);
     const sent = REQUEST_PRINTERS.get(printer)?.(segment.argv.slice(1)) ? carriedIn(wordsOf(segment)) : undefined;
     if (sent) return found(sent, printer, "request");
   }
   return undefined;
+}
+
+function printedSecretIn(
+  segment: ExecutableCommandSegment,
+  next: ExecutableCommandSegment | undefined,
+  printer: string,
+  carried: ReadonlyMap<string, string>,
+  carriedIn: (shown: readonly ShellWord[]) => string | undefined,
+): string | undefined {
+  const printsNames = printer === "printenv" || (/^(?:declare|typeset)$/u.test(printer) && segment.argv.some((arg) => /^-\w*p/u.test(arg)));
+  const named = printsNames ? segment.argv.slice(1).find((arg) => carried.has(arg)) : undefined;
+  if (named !== undefined) return named;
+  const receiver = next?.piped ? basename(next.argv[0] ?? "") : undefined;
+  const shown = receiver === undefined ? !writesToFile(segment) : FILTERS.has(receiver);
+  const printed = PRINTERS.has(printer) && shown && !segment.argv[1]?.startsWith("-v") ? segment.effectiveWords.slice(1) : [];
+  const fed = FILTERS.has(printer) ? segment.invocation.redirects.filter(({ operator }) => operator.endsWith("<<<")).map(({ target }) => target) : [];
+  return carriedIn([...printed, ...fed]);
 }
 
 export function secretPrintReason({ name, printer, source, way }: SecretPrint): string {
@@ -204,29 +224,34 @@ function outsideSubstitutions(text: string): string {
     if (char === "\\") {
       if (depth === 0 && !backticks) kept += text.slice(index, index + 2);
       index += 1;
-    } else if (char === "`") {
+      continue;
+    }
+    if (char === "`") {
       backticks = !backticks;
-    } else if (!backticks && depth === 0 && char === "$" && text[index + 1] === "(" && text[index + 2] !== "(") {
+      continue;
+    }
+    if (depth > 0) {
+      depth += parenChange(char);
+      continue;
+    }
+    if (backticks) continue;
+    if (startsCommandSubstitution(text, index)) {
       depth = 1;
       index += 1;
-    } else if (depth > 0) {
-      depth += char === "(" ? 1 : char === ")" ? -1 : 0;
-    } else if (!backticks) {
-      kept += char;
+      continue;
     }
+    kept += char;
   }
   return kept;
 }
 
-function loopsOf(idleWords: readonly ShellWord[]): readonly (readonly [string, readonly ShellWord[]])[] {
-  const loops: (readonly [string, readonly ShellWord[]])[] = [];
-  for (const [index, word] of idleWords.entries()) {
-    if (word.dynamic || !/^(?:for|select)$/u.test(word.value) || idleWords[index + 2]?.value !== "in") continue;
-    const rest = idleWords.slice(index + 3);
-    const end = rest.findIndex(({ value, dynamic }) => !dynamic && /^(?:for|select)$/u.test(value));
-    loops.push([idleWords[index + 1]?.value ?? "", end < 0 ? rest : rest.slice(0, end)]);
-  }
-  return loops;
+function parenChange(char: string): number {
+  if (char === "(") return 1;
+  return char === ")" ? -1 : 0;
+}
+
+function startsCommandSubstitution(text: string, index: number): boolean {
+  return text.startsWith("$(", index) && text[index + 2] !== "(";
 }
 
 function wordsOf(segment: ExecutableCommandSegment): readonly ShellWord[] {
@@ -255,17 +280,33 @@ function shellTracing(name: string, args: readonly string[]): string | undefined
 export function scriptTracing(invocation: string, content: string): string | undefined {
   const shells = extractCommandWords(invocation).segments.filter(({ effectiveWords }) => /^(?:bash|sh|zsh|dash|ksh|source|\.)$/u.test(basename(effectiveWords[0]?.value ?? "")));
   if (shells.length > 0) return shells.map(tracing).find(Boolean);
-  const [, shell, options = ""] = /^#!\s*\S*?(?:env\s+(?:-S\s+)?)?(?:\S*\/)?(bash|sh|zsh|dash|ksh)\b([^\n]*)/u.exec(content) ?? [];
-  return shell ? shellTracing(shell, options.trim().split(/\s+/u).filter(Boolean)) : undefined;
+  if (!content.startsWith("#!")) return undefined;
+  const line = content.slice(2).split("\n", 1)[0]?.trim() ?? "";
+  const [interpreter = "", ...args] = line.split(/\s+/u);
+  if (basename(interpreter) !== "env") return shellTracing(basename(interpreter), args);
+  const [shell = "", ...options] = args[0] === "-S" ? args.slice(1) : args;
+  return shellTracing(basename(shell), options);
 }
 
 function expandedNames({ value, dynamic }: ShellWord, words: CommandWords): readonly string[] {
   if (!dynamic) return [];
-  return [...value.matchAll(REFERENCE)].flatMap(([, plain, indirect, braced, rest = ""]) => {
-    if (plain) return [plain];
-    if (indirect) return namedBy(braced ?? "", words);
-    return braced && !/^:?\+/u.test(rest) ? [braced] : [];
-  });
+  const names: string[] = [];
+  const lastBrace = value.lastIndexOf("}");
+  let end = 0;
+  for (const match of value.matchAll(REFERENCE_NAME)) {
+    if (match.index < end) continue;
+    const [opening, plain, indirect, braced] = match;
+    if (plain) {
+      names.push(plain);
+      continue;
+    }
+    const suffix = match.index + opening.length;
+    if (braced === undefined || lastBrace < suffix) continue;
+    end = value.indexOf("}", suffix) + 1;
+    if (indirect) names.push(...namedBy(braced, words));
+    else if (!value.startsWith("+", suffix) && !value.startsWith(":+", suffix)) names.push(braced);
+  }
+  return names;
 }
 
 function namedBy(variable: string, { idleWords }: CommandWords): readonly string[] {
@@ -275,7 +316,7 @@ function namedBy(variable: string, { idleWords }: CommandWords): readonly string
   });
 }
 
-function writesToFile(segment: ExecutableCommandSegment): boolean {
+export function writesToFile(segment: ExecutableCommandSegment): boolean {
   return segment.invocation.redirects.some(({ operator, target }) =>
     /^(?:1?>[>|]?|&>>?)$/u.test(operator) && !SHOWN_TARGETS.has(target.value));
 }
@@ -285,27 +326,4 @@ function assignedIn(command: string, name: string): boolean {
   return set.test(command);
 }
 
-const STATE_TOOLS: ReadonlySet<string> = new Set(["terraform", "tofu", "terragrunt"]);
-
-export function consoleExpressionReason(command: string): string | undefined {
-  if (!command.includes("console")) return undefined;
-  const { segments } = extractCommandWords(command);
-  for (const [index, segment] of segments.entries()) {
-    const [first, ...rest] = segment.effectiveWords.map(({ value }) => value);
-    const tool = basename(first ?? "");
-    const operands = rest.filter((value) => !value.startsWith("-"));
-    if (!STATE_TOOLS.has(tool) || (tool === "terragrunt" ? !operands.includes("console") : operands[0] !== "console")) continue;
-    const feeder = segment.piped ? segments[index - 1] : undefined;
-    const typed = feeder && PRINTERS.has(basename(feeder.argv[0] ?? ""))
-      ? feeder.effectiveWords.slice(1)
-      : segment.invocation.redirects.filter(({ operator }) => operator.endsWith("<<<")).map(({ target }) => target);
-    if (typed.length === 0 || typed.some(({ dynamic }) => dynamic)) {
-      return `'${tool} console' reads its expressions from a place GuardMe does not see, and an expression can print a value that ${tool} keeps hidden. ` +
-        `Pass the expression as text in the call: echo 'EXPRESSION' | ${tool} console.`;
-    }
-    if (typed.some(({ value }) => /\bnonsensitive\b/u.test(value))) {
-      return `'nonsensitive' in a '${tool} console' expression prints a value that ${tool} marks as sensitive.`;
-    }
-  }
-  return undefined;
-}
+export const STATE_TOOLS: ReadonlySet<string> = new Set(["terraform", "tofu", "terragrunt"]);

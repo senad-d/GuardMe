@@ -1,3 +1,5 @@
+import type { SecretNaming } from "./sensitive-paths.ts";
+
 export const POLICY_ACTIONS = ["read", "list", "write", "edit", "delete", "move", "rename", "shell"] as const;
 export type PolicyAction = (typeof POLICY_ACTIONS)[number];
 
@@ -83,6 +85,11 @@ export interface PolicyDiagnostic {
   readonly ruleIndex?: number;
 }
 
+export interface FolderContents {
+  readonly naming?: SecretNaming;
+  readonly file?: string;
+}
+
 export interface PathTarget {
   readonly kind: "path";
   readonly raw: string;
@@ -100,17 +107,24 @@ export interface PathTarget {
   readonly searchIncludesHidden?: boolean;
   readonly action?: PolicyAction;
   readonly fromEnteredFolder?: true;
+  readonly startFolder?: string;
   readonly behindLink?: readonly number[];
   readonly linkDoubt?: string;
   readonly loopValue?: true;
   readonly bulk?: true;
   readonly fresh?: string;
   readonly landsAt?: readonly string[];
+  readonly byPlace?: true;
+  readonly byVariable?: true;
   readonly wholeProject?: true;
+  readonly contents?: FolderContents;
+  readonly nameSearch?: true;
+  readonly reads?: { readonly folder: (relativePath: string) => boolean; readonly file: (relativePath: string) => boolean };
 }
 
 export interface ShellArgument extends PathTarget {
   readonly folderAllowed?: true;
+  readonly folderNamed?: true;
 }
 
 export interface CommandTarget {
@@ -148,8 +162,11 @@ export interface PolicyRequest {
   readonly nativeExecutables?: readonly string[];
   readonly scratchRoots?: readonly string[];
   readonly shellDirectory?: string;
+  readonly codeFolders?: readonly string[];
+  readonly passesUnreadCode?: true;
   readonly links?: readonly MadeLink[];
   readonly runtimeFilesListed?: true;
+  readonly scriptPath?: string;
 }
 
 export interface TrackedPath {
@@ -159,13 +176,19 @@ export interface TrackedPath {
 
 export interface MadeLink {
   readonly link: string;
-  readonly target?: string;
-  readonly text?: string;
-  readonly anyChild?: true;
-  readonly replaces?: true;
+  readonly target: string;
   readonly doubt?: string;
   readonly needsTarget?: true;
   readonly madeBy?: number;
+}
+
+export interface UnapprovedSegment {
+  readonly fingerprint: string;
+  readonly action: PolicyAction;
+  readonly risk: RiskLevel;
+  readonly command: string;
+  readonly reason: string;
+  readonly matchedRules: readonly MatchedRule[];
 }
 
 interface PolicyDecisionBase {
@@ -180,6 +203,7 @@ interface PolicyDecisionBase {
   readonly suggestedCommandRule?: string;
   readonly commandSegment?: string;
   readonly additionalCommandRules?: readonly string[];
+  readonly otherSegments?: readonly UnapprovedSegment[];
 }
 
 export interface AllowPolicyDecision extends PolicyDecisionBase {

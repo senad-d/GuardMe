@@ -120,6 +120,21 @@ export function formatDiagnostics(diagnostics: readonly PolicyDiagnostic[]): rea
   return lines;
 }
 
+export function formatUnguardedTools(names: readonly string[] | undefined): readonly string[] {
+  if (names === undefined) {
+    return [];
+  }
+  if (names.length === 0) {
+    return ["", "GuardMe checks every tool that Pi can call."];
+  }
+  return [
+    "",
+    `Tools that GuardMe does not check: ${names.length}`,
+    ...names.map((name) => `  ${name}`),
+    "  Action   Map a tool that runs commands or takes file paths under guardedTools in guardme.yaml.",
+  ];
+}
+
 function formatDiagnosticSource(diagnostic: PolicyDiagnostic): string | undefined {
   if (diagnostic.source) {
     return [diagnostic.source.kind, diagnostic.source.path ?? diagnostic.path].filter(Boolean).join(" ");

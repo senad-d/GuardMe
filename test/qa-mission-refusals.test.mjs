@@ -78,7 +78,7 @@ test("a cloud CLI name in inline code counts only where the code starts a proces
   ]);
 });
 
-test("a code heredoc may be piped on, a data heredoc may not", async () => {
+test("a code heredoc may be piped on, a heredoc behind a pipe asks once, and neither hides a refused command", async () => {
   await assertOutcomes("allow", [
     `python3 - <<'PY' | tee "$TMPDIR/x.txt"\nprint(1)\nPY`,
     "echo hi && python3 - <<'PY'\nprint(1)\nPY",
@@ -86,6 +86,9 @@ test("a code heredoc may be piped on, a data heredoc may not", async () => {
   await assertOutcomes("deny", [
     `python3 - <<'PY' | tee "$TMPDIR/x.txt"\nimport os\nos.system("aws s3 ls")\nPY`,
     "cat <<'EOF' | sh\naws s3 ls\nEOF",
+    "cat x | python3 - <<'PY'\nprint(open('.env').read())\nPY",
+  ]);
+  await assertOutcomes("coach", [
     "cat x | python3 - <<'PY'\nprint(1)\nPY",
     "cat <<'A' | python3 - <<'PY'\nx\nA\nprint(1)\nPY",
   ]);
@@ -114,11 +117,11 @@ test("coaching tells the agent to ask the user by retrying the identical call", 
   assert.match(decision.guidance, /retry this exact call unchanged/);
 });
 
-test("an outside-project refusal of an unresolved variable says how to write the path", async () => {
+test("a question about an unresolved variable says how to write the path", async () => {
   const command = `for tag in a b; do dest="${T}/args-$tag.js"; curl -fsSL https://example.org -o "$dest"; done`;
   const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command } }, cwd);
   const decision = evaluatePolicyRequest({ policy, ...mapped });
-  assert.equal(decision.outcome, "deny");
+  assert.deepEqual([decision.outcome, decision.reasonCode], ["coach", "inspection-review"]);
   assert.match(decision.reason, /write the path literally/);
 });
 

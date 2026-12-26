@@ -53,7 +53,7 @@ export default async function scriptedProvider(pi: ExtensionAPI): Promise<void> 
   });
 }
 
-async function loadPiAi(): Promise<{ createAssistantMessageEventStream: () => any }> {
+export async function loadPiAi(): Promise<{ createAssistantMessageEventStream: () => any }> {
   try {
     return (await import("@earendil-works/pi-ai")) as { createAssistantMessageEventStream: () => any };
   } catch {
@@ -251,7 +251,7 @@ function toolCallForScenario(scenario: string): ScriptedToolCall | undefined {
   }
 }
 
-async function streamAssistantResponse(stream: any, model: any, response: ScriptedResponse): Promise<void> {
+export async function streamAssistantResponse(stream: any, model: any, response: ScriptedResponse): Promise<void> {
   if (response.kind === "text") {
     const message = createAssistantMessage(model, [{ type: "text", text: response.text }], "stop");
     stream.push({ type: "start", partial: { ...message, content: [] } });

@@ -163,13 +163,22 @@ function nextWordValue(args: readonly string[], index: number, name: string): Op
   return { name, value: next, valueIndex: index + 1, consumedNext: true };
 }
 
+const SSH_COMMANDS: ReadonlySet<string> = new Set(["ssh", "scp", "sftp"]);
+
+// ssh prints no part of the key that it logs in with.
+function isSshLogin(args: readonly string[], index: number): boolean {
+  const arg = args[index] ?? "";
+  const option = args[index - 1];
+  return option === "-i" || /^-i./u.test(arg) || (option === "-F" && arg.endsWith("/.ssh/config")) || (option === "-o" && /^IdentityFile[= ]/iu.test(arg));
+}
+
 export function credentialScanArgs(commandName: string | undefined, args: readonly string[], isGrep: boolean): readonly string[] {
   const skipped = isGrep ? splitGrepArgs(args, commandName === "rg").nonPathIndexes : new Set<number>();
   const kept: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? "";
     const isFile = args[index - 1] === "--ignore" && IGNORE_FLAG_COMMANDS.has(commandName ?? "");
-    if (!isFile && isGenericExclusionValue(args, index)) {
+    if ((!isFile && isGenericExclusionValue(args, index)) || (SSH_COMMANDS.has(commandName ?? "") && isSshLogin(args, index))) {
       continue;
     }
     if (skipped.has(index) && !arg.startsWith("/") && !arg.startsWith("~")) {

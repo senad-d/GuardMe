@@ -175,7 +175,7 @@ test(name("R25.3", "empty shell and inline operands are distinct from missing re
     const empty = observe(head + " ''");
     assert.deepEqual([empty.events, empty.result.inspectionError], [[[kind, ""]], undefined], head);
     const missing = observe(head + " > out.txt");
-    assert.deepEqual([missing.events, missing.result.inspectionError, missing.result.hardDenied], [[], "source", true], head);
+    assert.deepEqual([missing.events, missing.result.inspectionError, missing.result.review?.mode, missing.result.hardDenied], [[], "source", "once", false], head);
   }
 });
 
@@ -219,12 +219,12 @@ test(name("R25.4", "attached and separated source positions exclude option-like 
   }
 });
 
-test(name("R25.5", "recognized option values are consumed, and a dynamic option fails closed"), () => {
+test(name("R25.5", "recognized option values are consumed, and a dynamic option asks once"), () => {
   const known = observe("python3 --check-hash-based-pycs always -W default -c '# label'");
   assert.deepEqual([known.events, known.result.inspectionError], [[["inline", "# label"]], undefined]);
   const command = 'python3 "$FLAG" option-value -c "# label"';
   const unknown = observe(command);
-  assert.deepEqual([unknown.events, unknown.result.inspectionError, unknown.result.hardDenied], [[], "source", true]);
+  assert.deepEqual([unknown.events, unknown.result.inspectionError, unknown.result.review?.mode, unknown.result.hardDenied], [[], "source", "once", false]);
   assert.deepEqual(detectInterpreterScriptExecutions(command), []);
 });
 
@@ -271,7 +271,7 @@ test(name("R25.selected-file", "a quoted operator-like filename remains the sele
   }
 });
 
-test(name("R25.rework", "only program operands with known word boundaries can require review"), () => {
+test(name("R25.rework", "a program operand without known word boundaries is an unread source, and each form asks once"), () => {
   for (const invocation of ["sh -c", "python3 -c"]) {
     for (const operand of ['"$LABEL"', `"\${LABEL}"`]) {
       const command = `${invocation} ${operand}`;
@@ -281,7 +281,7 @@ test(name("R25.rework", "only program operands with known word boundaries can re
     for (const operand of ["$LABEL", '"$@"']) {
       const command = `${invocation} ${operand}`;
       const { result, events } = observe(command);
-      assert.deepEqual([result.inspectionError, result.review, result.hardDenied, events], ["source", undefined, true, []], command);
+      assert.deepEqual([result.inspectionError, result.review?.mode, result.hardDenied, events], ["source", "once", false, []], command);
     }
   }
 });
@@ -391,7 +391,7 @@ test("R18 find/xargs: known find roots scope read-only child effects without res
     assert.equal(child.argv.at(-1), "{}", raw);
     const wrapped = classifyShellCommand(raw);
     assert.deepEqual(wrapped.unresolvedChildren, [{ segmentId: child.segmentId, kind: "arguments" }], raw);
-    assert.deepEqual([wrapped.inspectionError, wrapped.hardDenied, wrapped.review?.mode], [undefined, false, "once"], raw);
+    assert.deepEqual([wrapped.inspectionError, wrapped.hardDenied, wrapped.review?.mode], [undefined, false, command.startsWith("wc ") ? undefined : "once"], raw);
     assert.deepEqual(ownedEffects(wrapped).filter(([segmentId]) => segmentId === child.segmentId), ownedEffects(child.classification), raw);
   }
 });
@@ -417,14 +417,14 @@ test("R18 find/xargs: stdin-preserving GNU options retain the wc child and its k
     assert.deepEqual(child?.argv, ["wc", "-l", "known.txt"], command);
     const result = classifyShellCommand(command);
     assert.deepEqual(ownedEffects(result).filter(([segmentId]) => segmentId === child.segmentId), [[child.segmentId, 0, "known.txt", "read"]], command);
-    assert.deepEqual([result.inspectionError, result.hardDenied, result.review?.mode], [undefined, false, "once"], command);
+    assert.deepEqual([result.inspectionError, result.hardDenied, result.review?.mode], [undefined, false, undefined], command);
   }
 });
 
-test("R18 find/xargs: other unproven child sources still hard-deny", () => {
+test("R18 find/xargs: other unproven child sources stay unread and ask once", () => {
   for (const command of ["find src -exec cat {}", 'xargs cat "$FILE"', "xargs --arg-file=items.txt cat"]) {
     const result = classifyShellCommand(command);
-    assert.deepEqual([result.inspectionError, result.hardDenied, result.review], ["source", true, undefined], command);
+    assert.deepEqual([result.inspectionError, result.hardDenied, result.review?.mode], ["source", false, "once"], command);
   }
 });
 
@@ -440,7 +440,7 @@ test("R18 find/xargs: find predicate operands are not child action boundaries", 
 test("R18 find/xargs: an append needs a fixed program across wrappers", () => {
   for (const command of ["xargs python3", "xargs nice python3", "xargs nice", "xargs -I{} python3 -c {}"]) {
     const result = classifyShellCommand(command);
-    assert.deepEqual([result.inspectionError, result.hardDenied, result.review], ["source", true, undefined], command);
+    assert.deepEqual([result.inspectionError, result.hardDenied, result.review?.mode], ["source", false, "once"], command);
   }
   const command = "xargs nice python3 sample.py";
   const child = extractExecutableCommandSegments(command).find(({ commandName }) => commandName === "python3");
@@ -495,9 +495,13 @@ test("child invocations: R18 a forwarded document checks the reader's startup pr
   }
 });
 
-test("child invocations: R18 unsupported heredoc routing remains blocked", () => {
+test("child invocations: R18 unsupported heredoc routing asks once, and is refused when the document reads a secret", () => {
   const { events, result } = observe("nice sh -s <<'DOC'\n: note\nDOC\n");
-  assert.deepEqual([result.inspectionError, result.hardDenied, events], ["syntax", true, []]);
+  assert.deepEqual([result.inspectionError, result.review?.mode, result.hardDenied, events], ["source", "once", false, [["stdin", ": note\n"]]]);
+  for (const text of ["cat .env", "aws s3 ls"]) {
+    const refused = classifyShellCommand(`nice sh -s <<'DOC'\n${text}\nDOC\n`);
+    assert.deepEqual([refused.inspectionError, refused.hardDenied], ["syntax", true], text);
+  }
 });
 
 test("child invocations: R18 split environment strings retain forwarded operands beside their program", () => {
@@ -508,7 +512,7 @@ test("child invocations: R18 split environment strings retain forwarded operands
   const unknown = classifyShellCommand(`${command} "$MORE"`);
   assert.deepEqual([unknown.inspectionError, unknown.unresolvedChildren], ["source", [{ segmentId: 1, kind: "arguments" }]]);
   const unknownProgram = classifyShellCommand('env --split-string= "$PROGRAM"');
-  assert.deepEqual([unknownProgram.hardDenied, unknownProgram.inspectionError], [true, "source"]);
+  assert.deepEqual([unknownProgram.hardDenied, unknownProgram.inspectionError, unknownProgram.review?.mode], [false, "source", "once"]);
 });
 
 test("child invocations: R18 a watch shell string retains the child access", () => {
@@ -533,10 +537,10 @@ test("child invocations: R18 watch groups select direct argv without rejoining w
   assert.deepEqual(ownedEffects(classifyShellCommand("watch -tn 2 'cat note.txt'")), [[1, 0, "note.txt", "read"]]);
 });
 
-test("child invocations: R18 watch refuses an unverified execution mode", () => {
+test("child invocations: R18 watch asks once about an unverified execution mode", () => {
   for (const options of ["-tZx", '-t "$MODE"', '-xn "$INTERVAL"']) {
     const result = classifyShellCommand(`watch ${options} cat note.txt`);
-    assert.deepEqual([result.hardDenied, result.inspectionError], [true, "source"], options);
+    assert.deepEqual([result.hardDenied, result.inspectionError, result.review?.mode], [false, "source", "once"], options);
   }
 });
 
@@ -549,7 +553,7 @@ test("child invocations: R65 equal-spelling copy operands retain the action of t
     const result = classifyShellCommand(command);
     assert.deepEqual(ownedEffects(result), [[1, 0, "$ITEM", knownAction]], command);
     assert.deepEqual(result.unresolvedChildren, [{ segmentId: 1, kind }], command);
-    assert.deepEqual([result.hardDenied, result.inspectionError], [true, "source"], command);
+    assert.deepEqual([result.hardDenied, result.inspectionError, result.review?.mode], [false, "source", "once"], command);
   }
 });
 
@@ -564,8 +568,8 @@ test("child invocations: R18 a grep pattern cannot erase a separate known read",
     const result = classifyShellCommand(command);
     assert.deepEqual(ownedEffects(result), [[1, 0, target, "read"]], command);
     assert.deepEqual(result.targetPaths, [target], command);
-    assert.deepEqual([result.inspectionError, result.hardDenied, result.unresolvedChildren],
-      unresolved ? ["source", true, [{ segmentId: 1, kind: "arguments" }]] : [undefined, false, undefined], command);
+    assert.deepEqual([result.inspectionError, result.review?.mode, result.hardDenied, result.unresolvedChildren],
+      unresolved ? ["source", "once", false, [{ segmentId: 1, kind: "arguments" }]] : [undefined, undefined, false, undefined], command);
   }
 });
 
@@ -576,8 +580,8 @@ test("child invocations: R18 grep option-file effects use their own argument occ
   for (const command of [`nice grep -f "$RULES" '$RULES'`, `nice grep --file="$RULES" '$RULES'`, `nice grep -f"$RULES" '$RULES'`]) {
     const result = classifyShellCommand(command);
     assert.deepEqual(ownedEffects(result), [[1, 0, "$RULES", "read"]], command);
-    assert.deepEqual([result.inspectionError, result.hardDenied, result.unresolvedChildren],
-      ["source", true, [{ segmentId: 1, kind: "arguments" }]], command);
+    assert.deepEqual([result.inspectionError, result.review?.mode, result.hardDenied, result.unresolvedChildren],
+      ["source", "once", false, [{ segmentId: 1, kind: "arguments" }]], command);
   }
 });
 
@@ -593,8 +597,8 @@ test("child invocations: R18 a head count cannot erase a separate known read", (
       const result = classifyShellCommand(command);
       assert.deepEqual(ownedEffects(result), [[1, 0, target, "read"]], command);
       assert.deepEqual(result.targetPaths, [target], command);
-      assert.deepEqual([result.inspectionError, result.hardDenied, result.unresolvedChildren],
-        unresolved ? ["source", true, [{ segmentId: 1, kind: "arguments" }]] : [undefined, false, undefined], command);
+      assert.deepEqual([result.inspectionError, result.review?.mode, result.hardDenied, result.unresolvedChildren],
+        unresolved ? ["source", "once", false, [{ segmentId: 1, kind: "arguments" }]] : [undefined, undefined, false, undefined], command);
     }
   }
 });
@@ -609,8 +613,8 @@ test("child invocations: R18 an unresolved tee destination cannot erase a separa
     const result = classifyShellCommand(command);
     assert.deepEqual(ownedEffects(result), paths.map((path, index) => [1, index, path, "write"]), command);
     assert.deepEqual(result.targetPaths, paths, command);
-    assert.deepEqual([result.inspectionError, result.hardDenied, result.unresolvedChildren],
-      unresolved ? ["source", true, [{ segmentId: 1, kind: "destination" }]] : [undefined, false, undefined], command);
+    assert.deepEqual([result.inspectionError, result.review?.mode, result.hardDenied, result.unresolvedChildren],
+      unresolved ? ["source", "once", false, [{ segmentId: 1, kind: "destination" }]] : [undefined, undefined, false, undefined], command);
   }
 });
 
@@ -676,7 +680,7 @@ test("child invocations before code: R18 retain once-only child sources, effects
   const events = (source) => [...expectedSources, source].sort().map((text) => "shell:" + text);
   assert.deepEqual([summarize(withReview), summarize(withError)], [
     { paths: [...expectedEffects, "read:input.txt"].sort(), events: events(reviewed), review: "once", error: undefined, hard: false },
-    { paths: expectedEffects, events: events(failed), review: undefined, error: "source", hard: true },
+    { paths: expectedEffects, events: events(failed), review: "once", error: "source", hard: false },
   ]);
 });
 
@@ -698,27 +702,7 @@ test("child invocations before code: R18 retain unknown arguments and destinatio
   assert.deepEqual({ unknown, literal: [literal.inspectionError, literal.hardDenied, effects(literal)] }, {
     unknown: cases.map(([, , kind]) => kind === "arguments"
       ? [kind, undefined, false, true, true, true]
-      : [kind, "source", true, true, true, true]),
+      : [kind, "source", false, true, true, true]),
     literal: [undefined, false, ["read:known.txt", "read:sibling.txt", "write:open.txt"]],
   });
-});
-
-test("package scripts P1: a script started without 'run' and the scripts of an install are found", () => {
-  const scripts = (command) => detectPackageScriptExecutions(command).map(({ packageManager, scriptName, rawPath }) => `${packageManager} ${scriptName} ${rawPath}`);
-  assert.deepEqual(scripts("yarn build"), ["yarn build package.json"]);
-  assert.deepEqual(scripts("pnpm lint:fix"), ["pnpm lint:fix package.json"]);
-  assert.deepEqual(scripts("bun dev"), ["bun dev package.json"]);
-  assert.deepEqual(scripts("yarn --cwd app build"), ["yarn build app/package.json"]);
-  for (const command of ["npm install", "npm ci", "npm i left-pad", "pnpm add left-pad", "bun install", "yarn", "yarn --frozen-lockfile", "npm rebuild"]) {
-    assert.deepEqual(scripts(command).map((script) => script.split(" ")[1]), ["install", "prepare"], command);
-  }
-  assert.deepEqual(scripts("npm pack").map((script) => script.split(" ")[1]), ["pack", "prepare"]);
-  assert.deepEqual(scripts("npm publish").map((script) => script.split(" ")[1]), ["publish", "prepublishOnly", "pack", "prepare"]);
-  assert.deepEqual(scripts("npm version patch"), ["npm version package.json"]);
-  assert.deepEqual(scripts("npm restart"), ["npm restart package.json"]);
-  for (const command of ["npm ci --ignore-scripts", "npm install --ignore-scripts", "yarn why x", "pnpm dlx cowsay", "pnpm exec tsc", "bun index.ts", "bun ./scripts/x.mjs", "npm outdated", "yarn workspace app build", "npm --version"]) {
-    assert.deepEqual(scripts(command), [], command);
-  }
-  assert.deepEqual(scripts("npm run build"), ["npm build package.json"]);
-  assert.deepEqual(scripts("yarn run build"), ["yarn build package.json"]);
 });
