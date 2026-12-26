@@ -177,22 +177,41 @@ test("capabilities D13: the built-in rules keep more credential stores from ever
   const { join } = await import("node:path");
   const root = outsideRoot("guardme-credential-stores-");
   const { mkdir } = await import("node:fs/promises");
-  await mkdir(join(root, "project"));
+  const cwd = join(root, "project");
+  await mkdir(cwd);
+  const sudoersEntry = "/etc/sudoers.d/extra";
+  const category = (decision) => decision.outcome === "deny" ? decision.matchedRules[0]?.category : decision.outcome;
   const ruling = async (toolName, input) => {
-    const mapped = await mapToolCallToPolicyRequest({ toolName, input }, join(root, "project"));
+    const mapped = await mapToolCallToPolicyRequest({ toolName, input }, cwd);
     assert.ok("request" in mapped, JSON.stringify(input));
-    const decision = evaluatePolicyRequest({ policy, ...mapped });
-    return decision.outcome === "deny" ? decision.matchedRules[0]?.category : decision.outcome;
+    return category(evaluatePolicyRequest({ policy, ...mapped }));
   };
+  assert.equal(category(evaluatePolicyRequest({ policy, request: {
+    toolName: "read", action: "read", cwd,
+    targets: [{ kind: "path", raw: sudoersEntry, absolutePath: sudoersEntry, canonicalPath: sudoersEntry, exists: false }],
+  } })), "protectedCredentialPaths");
   const stores = [
     "~/.pgpass", "~/.my.cnf", "~/.mylogin.cnf", "~/.config/rclone/rclone.conf", "~/.m2/settings-security.xml",
     "~/.codex/auth.json", "~/.pi/agent/mcp-auth.json", "~/.boto", "~/.s3cfg", "~/.config/doctl/config.yaml", "~/.wrangler/config/default.toml", "~/.fly/config.yml",
-    "/etc/shadow", "/etc/sudoers", "/etc/sudoers.d/extra",
+    "/etc/shadow", "/etc/sudoers",
   ];
   for (const path of stores) {
     assert.equal(await ruling("read", { path }), "protectedCredentialPaths", path);
     assert.equal(await ruling("bash", { command: `cat ${path}` }), "protectedCredentialPaths", path);
     assert.equal(await ruling("bash", { command: `sort ${path}` }), "protectedCredentialPaths", path);
+  }
+  // Some runners cannot traverse the system directory. That must also block shell commands with a built-in allow.
+  const accessDenied = /could not safely resolve one or more tool paths \((?:EACCES|EPERM)\)\. Blocking by default\./u;
+  const sudoersRead = await mapToolCallToPolicyRequest({ toolName: "read", input: { path: sudoersEntry } }, cwd);
+  if ("error" in sudoersRead) assert.match(sudoersRead.error, accessDenied);
+  else assert.equal(category(evaluatePolicyRequest({ policy, ...sudoersRead })), "protectedCredentialPaths");
+  for (const name of ["cat", "sort"]) {
+    const mapped = await mapToolCallToPolicyRequest({ toolName: "bash", input: { command: `${name} ${sudoersEntry}` } }, cwd);
+    assert.ok("request" in mapped);
+    const decision = evaluatePolicyRequest({ policy, ...mapped });
+    assert.deepEqual([decision.outcome, decision.risk], ["deny", "hard-denied"]);
+    if ("error" in sudoersRead) assert.match(decision.reason, accessDenied);
+    else assert.equal(category(decision), "protectedCredentialPaths");
   }
   for (const path of ["/etc/passwd", "/etc/hosts", "~/.gitconfig", "~/.pi/agent/settings.json", "~/.pi/agent/mcp.json", "~/.m2/repository/a.pom", "~/.gradle/caches/a.bin", "~/.m2/settings.xml", "~/.gradle/gradle.properties", "~/.claude.json", "~/.pi/agent/models.json"]) {
     assert.equal(await ruling("read", { path }), "allow", path);

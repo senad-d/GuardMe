@@ -7,7 +7,7 @@ import type { PathTarget, PolicyAction, PolicyTarget, ShellArgument, TrackedPath
 import { type CommandClassification, type CommandPathAccess, type CommandWords, type ExecutableCommandSegment, type RuntimeFileInvocation, callWords, extractExecutableCommandSegments, nativeExecutableCandidate } from "./commands.ts";
 import { credentialScanArgs } from "./grep-args.ts";
 import { findNames, findOnlyLists, namesOnly } from "./name-words.ts";
-import { type NormalizePolicyPathOptions, type PathLookups, expandHome, isPathInside, normalizePolicyPath, pathTargetFromNormalizedPath, toPosixPath } from "./paths.ts";
+import { type NormalizePolicyPathOptions, type PathLookups, expandHome, isPathInside, isPathPermissionError, normalizePolicyPath, pathTargetFromNormalizedPath, toPosixPath } from "./paths.ts";
 import { GLOB_START, type RecursiveSearchRoot, type SearchedNames, recursiveSearchRoots, searchedNames } from "./recursive-search.ts";
 import { searchTexts } from "./search-texts.ts";
 import { braceChoices, changesPatterns, ENTERING_COMMANDS, wildcardFiles } from "./shell-patterns.ts";
@@ -267,11 +267,11 @@ function argumentFolderUse(segment: ExecutableCommandSegment, { isAssigned, isOp
 
 async function placeShellWords(words: ReadonlyMap<ShellWord, WordUse>, linked: ReadonlySet<string>, hidden: boolean, options: NormalizePolicyPathOptions): Promise<readonly ShellArgument[]> {
   const lookups: PathLookups = { roots: new Map(), entries: new Map() };
-  const placed = new Map<string, Promise<PathTarget | undefined>>();
+  const placed = new Map<string, Promise<PathTarget>>();
   const placeOf = (path: string) => {
     const known = placed.get(path);
     if (known) return known;
-    const place = normalizePolicyPath(path, { ...options, lookups }).then(pathTargetFromNormalizedPath, () => undefined);
+    const place = normalizePolicyPath(path, { ...options, lookups }).then(pathTargetFromNormalizedPath);
     placed.set(path, place);
     return place;
   };
@@ -284,7 +284,12 @@ async function placeShellWords(words: ReadonlyMap<ShellWord, WordUse>, linked: R
       const files = folderAllowed ? [] : await expandedNames(name, folder, word.dynamic, hidden || word.groupPattern === true);
       return [name, ...files].flatMap((file) => isAbsolute(file) ? [file] : [`${folder}/${file}`, resolve(folder, file)]);
     }));
-    const targets = await Promise.all([...new Set(paths.flat())].map(placeOf));
+    const literal = expandHome(word.value, options.homeDir);
+    const direct = new Set(isAbsolute(literal) ? [literal] : starts.map((folder) => `${folder}/${literal}`));
+    const targets = await Promise.all([...new Set(paths.flat())].map((path) => placeOf(path).catch((error: unknown) => {
+      if (direct.has(path) && isPathPermissionError(error)) throw error;
+      return undefined;
+    })));
     const use = { raw: word.value, ...(folderAllowed ? { folderAllowed: true as const } : {}), ...(folderNamed ? { folderNamed: true as const } : {}), ...(search ? { recursiveSearch: true, searchIncludesHidden: search.includesHidden } : {}), ...(reads ? { reads } : {}) };
     return targets.flatMap((target) => target ? [{ ...target, ...use }] : []);
   }));

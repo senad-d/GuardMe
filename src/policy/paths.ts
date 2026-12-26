@@ -672,6 +672,11 @@ function containsUnresolvedShellReference(pathValue: string): boolean {
   return pathValue.includes("$") || pathValue.includes("`") || pathValue.startsWith("~");
 }
 
+export function isPathPermissionError(error: unknown): error is NodeJS.ErrnoException {
+  if (typeof error !== "object" || error === null || !("code" in error)) return false;
+  return error.code === "EACCES" || error.code === "EPERM";
+}
+
 function isMissingPathError(error: unknown): error is NodeJS.ErrnoException {
   return typeof error === "object" && error !== null && "code" in error && (error as NodeJS.ErrnoException).code === "ENOENT";
 }

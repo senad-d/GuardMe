@@ -49,7 +49,7 @@ import {
   type InterpreterScriptExecution,
   type ScriptPathAccess,
 } from "../policy/interpreter-scripts.ts";
-import { agreesWithPiPath, expandHome, expandStableShellVariables, hideChangedHome, isPathInside, isProcessEnvironmentSearchRoot, normalizePolicyPath, pathTargetFromNormalizedPath, resolveScriptDirnameZero, type NormalizePolicyPathOptions, namedPart, toPosixPath } from "../policy/paths.ts";
+import { agreesWithPiPath, expandHome, expandStableShellVariables, hideChangedHome, isPathInside, isPathPermissionError, isProcessEnvironmentSearchRoot, normalizePolicyPath, pathTargetFromNormalizedPath, resolveScriptDirnameZero, type NormalizePolicyPathOptions, namedPart, toPosixPath } from "../policy/paths.ts";
 import { shownOutputSource } from "../policy/terraform-output.ts";
 import { changesContent, fileWrites } from "../policy/written-files.ts";
 import { expandGlob, gitIgnoredPaths, namesInEnteredFolders, namesOnlyInEnteredFolders, nativeExecutableTokens, runtimeFileOperands, scriptStartFolders, segmentFolders, sessionScratchRoots, shellArguments, trackedRemovalTargets } from "../policy/shell-target-facts.ts";
@@ -2875,10 +2875,8 @@ async function shellCommandTargets(
   const options = { cwd, shellExpansion: true, ...(homeDir ? { homeDir } : {}), ...(baseDirectory ? { baseDirectory } : {}) };
   const normalized = await normalizeShellTargets(commandClassification, words, options);
   if ("error" in normalized) return normalized;
-  const named = await shellArguments(words, options);
-  if (!named) {
-    return { error: "GuardMe cannot check this many names from this many folders in one call. Change the folder in fewer steps, or run the commands in separate calls." };
-  }
+  const named = await checkedShellArguments(words, options);
+  if ("error" in named) return named;
   const accesses = commandClassification.pathAccesses;
   const elsewhere = namesOnlyInEnteredFolders(words, accesses, options);
   const fromHere = normalized.targets.filter(({ raw }) => !elsewhere.has(raw));
@@ -2901,6 +2899,15 @@ async function shellCommandTargets(
   };
 }
 
+async function checkedShellArguments(words: CommandWords, options: NormalizePolicyPathOptions): Promise<readonly ShellArgument[] | { readonly error: string }> {
+  try {
+    return await shellArguments(words, options) ?? { error: "GuardMe cannot check this many names from this many folders in one call. Change the folder in fewer steps, or run the commands in separate calls." };
+  } catch (error) {
+    if (!isPathPermissionError(error)) throw error;
+    return { error: pathResolutionFailure(error) };
+  }
+}
+
 async function normalizeShellTargets(classified: ReturnType<typeof classifyShellCommand>, words: CommandWords, options: ShellPathOptions): Promise<{ targets: PathTarget[]; doubt?: string } | { readonly error: string }> {
   const linkEntries = linkEntryNames(classified.pathAccesses, words);
   const normalized: { targets: PathTarget[]; doubt?: string } = { targets: [] };
@@ -2910,6 +2917,8 @@ async function normalizeShellTargets(classified: ReturnType<typeof classifyShell
       normalized.targets.push(...found.targets);
       continue;
     }
+    // A shell allow must not override a path the OS prevented us from checking.
+    if (found.permissionDenied) return found;
     const accesses = classified.pathAccesses.filter((access) => access.rawPath === rawPath);
     if (accesses.some((access) => CHANGE_ACTIONS.has(access.action) && !access.byVariable)) return found;
     if (accesses.length === 0 || accesses.some((access) => !access.byVariable)) normalized.doubt ??= found.error;
@@ -3725,7 +3734,7 @@ async function normalizeTargets(
   baseDirectory?: string,
   piTool?: string,
   linkEntries?: ReadonlySet<string>,
-): Promise<{ readonly targets: readonly PathTarget[] } | { readonly error: string }> {
+): Promise<{ readonly targets: readonly PathTarget[] } | { readonly error: string; readonly permissionDenied?: true }> {
   const targets: PolicyTarget[] = [];
   for (const pathValue of pathValues) {
     try {
@@ -3737,7 +3746,7 @@ async function normalizeTargets(
       }
       targets.push(await withNamedContents(pathTargetFromNormalizedPath(normalized)));
     } catch (error) {
-      return { error: `GuardMe could not safely resolve one or more tool paths (${formatPathResolutionError(error)}). Blocking by default.` };
+      return { error: pathResolutionFailure(error), ...(isPathPermissionError(error) ? { permissionDenied: true } : {}) };
     }
   }
   return { targets: targets.filter((target): target is PathTarget => target.kind === "path") };
@@ -3772,6 +3781,10 @@ function describePolicyRequestTarget(request: PolicyRequest): string {
   }
   const targets = request.targets.map((target) => target.raw).filter(Boolean);
   return targets.length > 0 ? targets.join(", ") : `${request.toolName}:${request.action}`;
+}
+
+function pathResolutionFailure(error: unknown): string {
+  return `GuardMe could not safely resolve one or more tool paths (${formatPathResolutionError(error)}). Blocking by default.`;
 }
 
 function formatPathResolutionError(error: unknown): string {
